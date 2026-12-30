@@ -12,7 +12,9 @@ import uvicorn
 
 from cytomap.api.app import create_app
 from cytomap.core.synthetic import synthetic_sample
-from cytomap.io.flowjo import load_workspace
+from cytomap.io import csv_import, flowjo
+from cytomap.io.workspace import SUFFIX
+from cytomap.project import Project
 
 
 def static_dir() -> Path:
@@ -24,16 +26,42 @@ def static_dir() -> Path:
     sys.exit("The interface has not been built. Run: npm --prefix frontend run build")
 
 
+def open_path(project: Project, path: Path) -> None:
+    if path.suffix == SUFFIX:
+        project.open(path)
+    elif path.suffix == ".wsp":
+        project.add(flowjo.load_workspace(path))
+    else:
+        found = csv_import.inspect(path)
+        for source in found.samples:
+            sample, warnings = csv_import.load_sample(source, found.default_options())
+            project.add([sample])
+            for warning in source.warnings + warnings:
+                print(f"Note: {warning}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="cytomap", description=__doc__)
-    parser.add_argument("workspace", nargs="?", type=Path, help="FlowJo .wsp file to open")
-    parser.add_argument("--demo", type=int, default=100_000, metavar="N", help="synthetic cells")
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        help="a CytoMAP workspace, a FlowJo .wsp file, or a folder of .csv files",
+    )
+    parser.add_argument("--demo", type=int, metavar="N", help="open N synthetic cells")
     parser.add_argument("--port", type=int, default=0, help="default: any free port")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
     static = static_dir()
-    samples = load_workspace(args.workspace) if args.workspace else [synthetic_sample(args.demo)]
+    project = Project()
+    if args.demo:
+        project.add([synthetic_sample(args.demo)])
+    if args.path:
+        try:
+            open_path(project, args.path.resolve())
+        except (OSError, ValueError) as error:
+            sys.exit(f"Could not open {args.path}: {error}")
     token = secrets.token_urlsafe(32)
 
     listener = socket.create_server(("127.0.0.1", args.port))
@@ -41,7 +69,7 @@ def main() -> None:
     print(f"CytoMAP is running at {url}\nPress Ctrl+C to stop.", flush=True)
     if not args.no_browser:
         threading.Timer(0.5, webbrowser.open, [url]).start()
-    config = uvicorn.Config(create_app(samples, token, static), log_level="warning")
+    config = uvicorn.Config(create_app(project, token, static), log_level="warning")
     uvicorn.Server(config).run(sockets=[listener])
 
 

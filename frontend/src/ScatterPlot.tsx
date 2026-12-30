@@ -35,26 +35,29 @@ function initialView(positions: Float32Array) {
   }
 }
 
-function colours(count: number, members: Uint8Array | null): Uint8Array {
-  const rgba = new Uint8Array(count * 4)
-  for (let i = 0; i < count; i++) {
-    rgba.set(members?.[i] ? [213, 94, 0, 220] : [60, 100, 150, members ? 50 : 120], i * 4)
+function selectedPositions(positions: Float32Array, members: Uint8Array): Float32Array {
+  const selected = new Float32Array(2 * members.reduce((total, member) => total + member, 0))
+  let next = 0
+  for (let i = 0; i < members.length; i++) {
+    if (!members[i]) continue
+    selected[next++] = positions[2 * i]
+    selected[next++] = positions[2 * i + 1]
   }
-  return rgba
+  return selected
 }
 
+const cells = (positions: Float32Array) => ({
+  length: positions.length / 2,
+  attributes: { getPosition: { value: positions, size: 2 } },
+})
+const pixel = { radiusUnits: 'pixels', getRadius: 1, radiusMinPixels: 1 } as const
+
 export function ScatterPlot({ positions, members, vertices, closed, drawing, onAddVertex }: Props) {
-  const count = positions.length / 2
   const start = useMemo(() => initialView(positions), [positions])
-  const data = useMemo(
-    () => ({
-      length: count,
-      attributes: {
-        getPosition: { value: positions, size: 2 },
-        getFillColor: { value: colours(count, members), size: 4, normalized: true },
-      },
-    }),
-    [positions, count, members],
+  const all = useMemo(() => cells(positions), [positions])
+  const selected = useMemo(
+    () => (members ? cells(selectedPositions(positions, members)) : null),
+    [positions, members],
   )
 
   const outline = closed ? [...vertices, vertices[0]] : vertices
@@ -69,7 +72,12 @@ export function ScatterPlot({ positions, members, vertices, closed, drawing, onA
       }}
       layers={[
         new ScatterplotLayer({
-          id: 'cells', data, radiusUnits: 'pixels', getRadius: 1, radiusMinPixels: 1,
+          id: 'cells', data: all, ...pixel, getFillColor: [60, 100, 150, selected ? 50 : 120],
+          updateTriggers: { getFillColor: Boolean(selected) },
+        }),
+        // Drawn separately so that highlighted cells are never hidden under others.
+        selected && new ScatterplotLayer({
+          id: 'selected', data: selected, ...pixel, getFillColor: [213, 94, 0, 220],
         }),
         new PathLayer<Point[]>({
           id: 'outline', data: outline.length > 1 ? [outline] : [], getPath: (path) => path,

@@ -8,6 +8,7 @@ dependencies = [
     "fastapi",
     "flowkit>=1.3",
     "numpy",
+    "pandas",
     "pyarrow",
     "shapely>=2",
     "uvicorn",
@@ -47,6 +48,6 @@ packages = ["cytomap"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["flowkit.*", "pyarrow.*", "shapely.*"]
+module = ["flowkit.*", "pandas.*", "pyarrow.*", "shapely.*"]
 ignore_missing_imports = true
 follow_imports = "skip"

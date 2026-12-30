@@ -1,153 +1,135 @@
-import { useEffect, useRef, useState } from 'react'
-import { fetchPositions, fetchSamples, previewGate, type Point, type Sample } from './api'
-import { ScatterPlot } from './ScatterPlot'
+import { useEffect, useState } from 'react'
+import {
+  describeError, fetchProject, importFlowJo, inspectCsv, openProject, removeSample, saveProject,
+  type CsvInspection, type FileEntry, type Project,
+} from './api'
+import { FileBrowser } from './FileBrowser'
+import { ImportDialog } from './ImportDialog'
+import { SampleView } from './SampleView'
 
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
-/** Find a tissue position channel such as "X", "PositionX" or "X_Position". */
-const pick = (channels: string[], axis: 'x' | 'y', fallback: number) => {
-  const pattern = new RegExp(`^(position[ _]?)?${axis}$|^${axis}[ _]?position$`, 'i')
-  return channels.find((c) => pattern.test(c)) ?? channels[fallback] ?? channels[0]
-}
+const fileName = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.cytomap$/, '')
 
 export default function App() {
-  const [samples, setSamples] = useState<Sample[] | null>(null)
+  const [project, setProject] = useState<Project | null>(null)
+  const [selected, setSelected] = useState<number | null>(null)
+  const [browsing, setBrowsing] = useState<'open' | 'save' | null>(null)
+  const [inspection, setInspection] = useState<CsvInspection | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [selection, setSelection] = useState<{ id: number; x: string; y: string } | null>(null)
-  const [positions, setPositions] = useState<Float32Array | null>(null)
-  const [vertices, setVertices] = useState<Point[]>([])
-  const [members, setMembers] = useState<Uint8Array | null>(null)
-  const [drawing, setDrawing] = useState(false)
-  const gateRequest = useRef(0)
-
-  const clearGate = () => {
-    gateRequest.current++
-    setVertices([])
-    setMembers(null)
-    setDrawing(false)
-  }
-
-  const select = (sample: Sample, x?: string, y?: string) => {
-    clearGate()
-    setError(null)
-    setPositions(null)
-    setSelection({
-      id: sample.id,
-      x: x ?? pick(sample.channels, 'x', 0),
-      y: y ?? pick(sample.channels, 'y', 1),
-    })
-  }
 
   useEffect(() => {
     const abort = new AbortController()
-    fetchSamples(abort.signal).then(
-      (loaded) => {
-        setSamples(loaded)
-        if (loaded.length) select(loaded[0])
-      },
-      (reason) => abort.signal.aborted || setError(message(reason)),
-    )
+    fetchProject(abort.signal).then(setProject, (reason) => {
+      if (!abort.signal.aborted) setError(describeError(reason))
+    })
     return () => abort.abort()
   }, [])
 
-  useEffect(() => {
-    if (!selection) return
-    const abort = new AbortController()
-    fetchPositions(selection.id, selection.x, selection.y, abort.signal).then(
-      (loaded) => abort.signal.aborted || setPositions(loaded),
-      (reason) => abort.signal.aborted || setError(message(reason)),
-    )
-    return () => abort.abort()
-  }, [selection])
+  const open = async (entry: FileEntry) => {
+    if (entry.kind === 'workspace') {
+      const discard = 'Your unsaved changes will be lost. Open this workspace anyway?'
+      if (project?.unsaved && !window.confirm(discard)) throw new Error('Not opened')
+      setProject(await openProject(entry.path))
+      setSelected(null)
+    } else if (entry.kind === 'flowjo') {
+      setProject(await importFlowJo(entry.path))
+    } else {
+      setInspection(await inspectCsv(entry.path))
+    }
+    setBrowsing(null)
+  }
 
-  const applyGate = async () => {
-    if (!selection) return
-    const current = ++gateRequest.current
-    setDrawing(false)
-    setError(null)
+  const save = async (folder: string, name: string, overwrite: boolean) => {
+    setProject(await saveProject({ folder, name, overwrite }))
+    setBrowsing(null)
+  }
+
+  const remove = async (id: number, name: string) => {
+    if (!window.confirm(`Remove ${name} from this workspace? Its original files are not touched.`))
+      return
     try {
-      const result = await previewGate(selection.id, selection.x, selection.y, vertices)
-      if (current === gateRequest.current) setMembers(result)
+      setProject(await removeSample(id))
+      setError(null)
     } catch (reason) {
-      if (current === gateRequest.current) {
-        setError(message(reason))
-        setVertices([])
-      }
+      setError(describeError(reason))
     }
   }
 
-  const sample = samples?.find((s) => s.id === selection?.id)
-  const inside = members?.reduce((total, member) => total + member, 0)
+  const sample = project?.samples.find((s) => s.id === selected) ?? project?.samples[0]
 
   return (
-    <div className="layout">
+    <div className={sample ? 'layout' : 'layout empty'}>
       <aside>
         <h1>CytoMAP</h1>
-        {sample && selection && (
-          <>
-            <label>
-              Sample
-              <select value={sample.id} onChange={(e) => select(samples![Number(e.target.value)])}>
-                {samples!.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-              </select>
-            </label>
-            {(['x', 'y'] as const).map((axis) => (
-              <label key={axis}>
-                {axis === 'x' ? 'Horizontal axis' : 'Vertical axis'}
-                <select
-                  value={selection[axis]}
-                  onChange={(e) => {
-                    const next = { ...selection, [axis]: e.target.value }
-                    select(sample, next.x, next.y)
-                  }}
-                >
-                  {sample.channels.map((c) => <option key={c}>{c}</option>)}
-                </select>
-              </label>
-            ))}
-            <p>{sample.n_cells.toLocaleString()} cells</p>
-            <div className="buttons">
-              {drawing ? (
-                <button onClick={applyGate} disabled={vertices.length < 3}>Finish gate</button>
-              ) : (
-                <button onClick={() => { clearGate(); setDrawing(true) }} disabled={!positions}>
-                  Draw gate
-                </button>
-              )}
-              <button onClick={clearGate} disabled={!drawing && !vertices.length}>Clear</button>
-            </div>
-            {drawing && <p>Click the plot to place at least three corners.</p>}
-            {inside !== undefined && (
-              <p role="status">
-                {inside.toLocaleString()} cells in gate ({((100 * inside) / sample.n_cells).toFixed(1)}%)
-              </p>
-            )}
-            {sample.gates.length > 0 && (
-              <>
-                <h2>Imported gates</h2>
-                <ul>
-                  {sample.gates.map(({ path, count }) => (
-                    <li key={path.join('/')} style={{ paddingLeft: (path.length - 1) * 12 }}>
-                      <span>{path.at(-1)}</span><span>{count.toLocaleString()}</span>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-          </>
+        <div className="buttons">
+          <button onClick={() => setBrowsing('open')}>Open…</button>
+          <button onClick={() => setBrowsing('save')} disabled={!project?.samples.length}>
+            Save…
+          </button>
+        </div>
+        {project && project.samples.length > 0 && (
+          <p className="workspace">
+            {project.path ? fileName(project.path) : 'New workspace'}
+            {project.unsaved && ' (not saved)'}
+          </p>
         )}
         {error && <p role="alert">{error}</p>}
-      </aside>
-      <main>
-        {positions ? (
-          <ScatterPlot
-            positions={positions} members={members} vertices={vertices} drawing={drawing}
-            closed={!drawing && vertices.length > 2}
-            onAddVertex={(point) => setVertices((all) => [...all, point])}
-          />
-        ) : (
-          !error && <p className="loading">Loading cells…</p>
+        {project && project.warnings.length > 0 && (
+          <details className="warnings" open>
+            <summary>{project.warnings.length} notes from import</summary>
+            <ul>{project.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+          </details>
         )}
-      </main>
+        {sample && (
+          <>
+            <h2>Samples</h2>
+            <ul className="samples">
+              {project!.samples.map((s) => (
+                <li key={s.id}>
+                  <button aria-pressed={s.id === sample.id} onClick={() => setSelected(s.id)}>
+                    <span>{s.name}</span><span>{s.n_cells.toLocaleString()}</span>
+                  </button>
+                  <button aria-label={`Remove ${s.name}`} onClick={() => void remove(s.id, s.name)}>
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </aside>
+      {sample ? (
+        <SampleView key={sample.id} sample={sample} />
+      ) : (
+        project && (
+          <main className="welcome">
+            <h2>Start with your data</h2>
+            <p>
+              Open a CytoMAP workspace or FlowJo file, or import a folder of CSV files with one file
+              per cell type.
+            </p>
+            <button className="primary" onClick={() => setBrowsing('open')}>Choose files…</button>
+          </main>
+        )
+      )}
+      {browsing && (
+        <FileBrowser
+          mode={browsing} onClose={() => setBrowsing(null)} onOpen={open} onSave={save}
+          initialName={project?.path ? fileName(project.path) : ''}
+        />
+      )}
+      {inspection && (
+        <ImportDialog
+          found={inspection}
+          onClose={() => setInspection(null)}
+          onImported={(updated) => {
+            // Show the first of the newly added samples.
+            const known = new Set(project?.samples.map((s) => s.id))
+            setSelected(updated.samples.find((s) => !known.has(s.id))?.id ?? null)
+            setProject(updated)
+            setInspection(null)
+          }}
+        />
+      )}
     </div>
   )
 }

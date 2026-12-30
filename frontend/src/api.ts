@@ -1,17 +1,34 @@
 import { tableFromIPC } from 'apache-arrow'
+import type { components } from './schema'
 
-export interface Sample {
-  id: number
-  name: string
-  n_cells: number
-  channels: string[]
-  gates: { path: string[]; count: number }[]
-}
-
+type Schemas = components['schemas']
+export type Project = Schemas['ProjectInfo']
+export type Sample = Schemas['SampleInfo']
+export type FolderListing = Schemas['FolderListing']
+export type FileEntry = Schemas['FileEntry']
+export type CsvInspection = Schemas['CsvInspectionInfo']
+export type CsvImport = Schemas['CsvImportRequest']
 export type Point = [number, number]
 
+export class ApiError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+export const describeError = (error: unknown) =>
+  error instanceof Error ? error.message : String(error)
+
 async function request(url: string, init?: RequestInit): Promise<Response> {
-  const response = await fetch(url, init)
+  let response: Response
+  try {
+    response = await fetch(url, init)
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    throw new Error('CytoMAP has stopped running. Start it again to continue.')
+  }
   if (response.ok) return response
   const text = await response.text()
   let message = text
@@ -21,25 +38,52 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   } catch {
     // Not JSON: show the text as it is.
   }
-  throw new Error(message || `Request failed (${response.status})`)
+  throw new ApiError(message || `Request failed (${response.status})`, response.status)
 }
 
-async function column(response: Response): Promise<ReturnType<typeof tableFromIPC>> {
-  return tableFromIPC(new Uint8Array(await response.arrayBuffer()))
+const post = (url: string, body: unknown) =>
+  request(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
+async function arrowColumn(response: Response, ...names: string[]) {
+  const table = tableFromIPC(new Uint8Array(await response.arrayBuffer()))
+  return names.map((name) => table.getChild(name)!.toArray())
 }
 
-export async function fetchSamples(signal?: AbortSignal): Promise<Sample[]> {
-  return (await request('/api/samples', { signal })).json()
-}
+export const fetchProject = async (signal?: AbortSignal): Promise<Project> =>
+  (await request('/api/project', { signal })).json()
+
+export const openProject = async (path: string): Promise<Project> =>
+  (await post('/api/project/open', { path })).json()
+
+export const saveProject = async (body: Schemas['SaveRequest']): Promise<Project> =>
+  (await post('/api/project/save', body)).json()
+
+export const listFolder = async (path?: string, signal?: AbortSignal): Promise<FolderListing> =>
+  (await request(`/api/files${path ? `?${new URLSearchParams({ path })}` : ''}`, { signal })).json()
+
+export const inspectCsv = async (path: string): Promise<CsvInspection> =>
+  (await post('/api/import/csv/inspect', { path })).json()
+
+export const importCsv = async (body: CsvImport): Promise<Project> =>
+  (await post('/api/import/csv', body)).json()
+
+export const importFlowJo = async (path: string): Promise<Project> =>
+  (await post('/api/import/flowjo', { path })).json()
+
+export const removeSample = async (id: number): Promise<Project> =>
+  (await request(`/api/samples/${id}`, { method: 'DELETE' })).json()
 
 /** Interleaved x, y coordinates, ready to hand to the GPU. */
 export async function fetchPositions(
   id: number, x: string, y: string, signal?: AbortSignal,
 ): Promise<Float32Array> {
   const query = new URLSearchParams({ x, y })
-  const table = await column(await request(`/api/samples/${id}/points?${query}`, { signal }))
-  const xs = table.getChild('x')!.toArray() as Float32Array
-  const ys = table.getChild('y')!.toArray() as Float32Array
+  const response = await request(`/api/samples/${id}/points?${query}`, { signal })
+  const [xs, ys] = (await arrowColumn(response, 'x', 'y')) as Float32Array[]
   const positions = new Float32Array(xs.length * 2)
   for (let i = 0; i < xs.length; i++) {
     positions[2 * i] = xs[i]
@@ -52,10 +96,15 @@ export async function fetchPositions(
 export async function previewGate(
   id: number, x: string, y: string, vertices: Point[],
 ): Promise<Uint8Array> {
-  const table = await column(await request(`/api/samples/${id}/gate-preview`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ x, y, vertices }),
-  }))
-  return table.getChild('member')!.toArray() as Uint8Array
+  const [members] = await arrowColumn(
+    await post(`/api/samples/${id}/gate-preview`, { x, y, vertices }), 'member',
+  )
+  return members as Uint8Array
+}
+
+export async function fetchGateMembers(id: number, index: number): Promise<Uint8Array> {
+  const [members] = await arrowColumn(
+    await request(`/api/samples/${id}/gates/${index}/members`), 'member',
+  )
+  return members as Uint8Array
 }

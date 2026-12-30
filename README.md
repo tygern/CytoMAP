@@ -10,17 +10,25 @@ Requires [uv](https://docs.astral.sh/uv/) and Node.js.
 ```sh
 npm --prefix frontend ci
 npm --prefix frontend run build
-uv run --project backend cytomap                      # synthetic demo data
-uv run --project backend cytomap path/to/samples.wsp  # FlowJo workspace beside its .fcs files
+uv run --project backend cytomap
 ```
+
+Then choose files in the app. You can also give it a `.cytomap` workspace, a FlowJo `.wsp` file or a
+folder of `.csv` files, or try synthetic data with `--demo 100000`.
+
+A folder of `.csv` files is one sample, with one file per cell type. To import several samples at once,
+choose the folder that contains their folders.
 
 Checks:
 
 ```sh
 cd backend && uv run ruff check && uv run mypy && uv run pytest
 npm --prefix frontend run lint
-node frontend/e2e/smoke.mjs LAUNCH_URL   # drives a running CytoMAP in Chrome
+node frontend/e2e/workflow.mjs   # import, save and reopen in Chrome; accepts a data folder
+node frontend/e2e/plot.mjs       # plot 1,000,000 cells in Chrome
 ```
+
+After changing the API, run `npm --prefix frontend run types`.
 
 Build the desktop app with `uv run --group package pyinstaller packaging/cytomap.spec` from `backend/`.
 

@@ -1,15 +1,76 @@
 :root { font: 14px/1.4 system-ui, sans-serif; color: #1c2530; background: #fff; }
+* { box-sizing: border-box; }
 body { margin: 0; }
-h1 { font-size: 22px; margin: 0 0 16px; }
-h2 { font-size: 14px; margin: 20px 0 8px; }
-.layout { display: grid; grid-template-columns: 280px 1fr; height: 100vh; }
-aside { padding: 16px; overflow-y: auto; background: #f5f7f9; border-right: 1px solid #d5dbe1; }
-main { position: relative; overflow: hidden; }
-label { display: block; margin-bottom: 12px; font-weight: 600; }
-select { display: block; width: 100%; margin-top: 4px; padding: 6px; font: inherit; }
-button { padding: 6px 12px; font: inherit; }
-.buttons { display: flex; gap: 8px; }
-.loading { padding: 16px; }
+h1 { font-size: 22px; margin: 0 0 12px; }
+h2 { font-size: 14px; margin: 16px 0 6px; }
 ul { list-style: none; margin: 0; padding: 0; }
-li { display: flex; justify-content: space-between; gap: 8px; }
+button, input, select { font: inherit; color: inherit; }
+button {
+  padding: 5px 12px; border: 1px solid #b9c2cb; border-radius: 5px; background: #fff; cursor: pointer;
+}
+button:hover:not(:disabled) { background: #edf2f7; }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: #24588c; border-color: #24588c; color: #fff; }
+button.primary:hover:not(:disabled) { background: #1b466f; }
+input:not([type='checkbox']), select {
+  width: 100%; padding: 5px; border: 1px solid #b9c2cb; border-radius: 5px; background: #fff;
+}
 [role='alert'] { color: #a31515; }
+
+.layout { display: grid; grid-template-columns: 230px 250px 1fr; height: 100vh; }
+.layout.empty { grid-template-columns: 230px 1fr; }
+aside, .controls { padding: 14px; overflow-y: auto; border-right: 1px solid #d5dbe1; }
+aside { background: #f5f7f9; }
+main { position: relative; overflow: hidden; }
+.welcome { display: grid; place-content: center; justify-items: center; text-align: center; }
+.welcome h2 { font-size: 20px; }
+.welcome p { max-width: 380px; margin: 0 0 16px; }
+.loading { padding: 16px; }
+.workspace { margin: 10px 0 0; color: #4c5967; overflow-wrap: anywhere; }
+.buttons { display: flex; gap: 8px; }
+.controls label { display: block; margin-bottom: 10px; font-weight: 600; }
+.controls select { margin-top: 3px; font-weight: 400; }
+
+.samples li { display: flex; }
+.samples button, .gates button, .files button { border-color: transparent; background: none; }
+.samples li > :first-child, .gates button, .files button {
+  display: flex; flex: 1; justify-content: space-between; gap: 8px; width: 100%;
+  padding: 3px 6px; text-align: left; overflow-wrap: anywhere;
+}
+.samples li > :last-child { padding: 3px 6px; color: #66727f; }
+button > span + span { flex-shrink: 0; white-space: nowrap; }
+button[aria-pressed='true'], button[aria-pressed='true']:hover:not(:disabled) { background: #dbe7f3; }
+
+.warnings { margin: 10px 0; padding: 8px 10px; background: #fff6dc; border-radius: 5px; }
+.warnings summary { font-weight: 600; cursor: pointer; }
+.warnings li { margin-top: 5px; overflow-wrap: anywhere; }
+
+dialog {
+  width: min(900px, 94vw); max-height: 90vh; padding: 16px; border: 1px solid #b9c2cb;
+  border-radius: 8px; color: inherit;
+}
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgb(20 30 40 / 45%); }
+dialog header { display: flex; justify-content: space-between; margin-bottom: 10px; }
+dialog header h2 { margin: 0; font-size: 17px; }
+dialog footer {
+  display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 12px;
+}
+dialog footer form { display: flex; flex: 1; gap: 8px; }
+.path { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.path button { flex-shrink: 0; }
+.files { height: 50vh; overflow-y: auto; border: 1px solid #d5dbe1; border-radius: 5px; }
+.files small { color: #66727f; }
+.files .empty { padding: 12px; color: #66727f; }
+
+.import { overflow-y: auto; }
+fieldset { min-width: 0; margin: 0 0 12px; border: 1px solid #d5dbe1; border-radius: 5px; }
+legend { font-weight: 600; }
+table { width: 100%; border-spacing: 6px 3px; }
+th { text-align: left; font-weight: 500; }
+td:nth-child(3), td:nth-child(4) { width: 100px; }
+.positions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.replace { display: flex; gap: 6px; margin-bottom: 8px; }
+.choices { max-height: 240px; overflow-y: auto; }
+.choices div { display: flex; gap: 6px; margin-bottom: 3px; }

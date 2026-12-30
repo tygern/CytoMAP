@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "types": "uv run --project ../backend python -m cytomap.api.schema > openapi.json && npm exec --yes --package=typescript@5.9 --package=openapi-typescript@7.13 -- openapi-typescript openapi.json -o src/schema.ts"
   },
   "dependencies": {
     "@deck.gl/core": "^10.0.0",
