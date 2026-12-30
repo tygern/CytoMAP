@@ -9,12 +9,13 @@ import numpy as np
 
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import fill_missing, labels_for_cells
+from cytomap.core.prepare import IntensityNormalisation, Normalisation
 from cytomap.core.progress import silent
 from cytomap.core.provenance import (
     densities_of,
     inputs_of,
-    measures_in,
-    mode_in,
+    lasting,
+    measured_in,
     names_used,
     parents,
     record,
@@ -22,8 +23,20 @@ from cytomap.core.provenance import (
 )
 from cytomap.core.sample import AXES, CELL_COUNT, Neighbourhoods, Sample, Table
 
-RULES = 4
+RULES = 5
 """Goes up when the same settings start to give different results. Files without it have 1."""
+
+RUNS = re.compile(
+    "(UMAP|t-SNE|PHATE|Principal components|TSCAN|(L|Hessian l)ocally linear embedding) [12]"
+)
+"""What the results of a dimensionality reduction are called unless somebody chose a name."""
+COMPARED = {
+    IntensityNormalisation.STANDARDISED,
+    IntensityNormalisation.MAXIMUM,
+    IntensityNormalisation.FOLD_CHANGE,
+    IntensityNormalisation.BINARY,
+}
+"""Ways to normalise that use averages if a scan has them, rather than totals."""
 
 EMPTIES = "it put neighbourhoods without any cells in its regions"
 ZEROS = "it left out rows that measure 0, which are now used"
@@ -31,6 +44,7 @@ UNKNOWN = "it may have left out rows that measure 0, or used neighbourhoods with
 DENSITIES = "an earlier version did not keep the units and sizes behind its densities"
 TOTALS = "it may have been drawn on the total of a channel, and plots now show the average"
 SOURCES = "an earlier version did not keep which regions it was made from"
+KINDS = "an earlier version did not keep what kind of measurements it was found from"
 MEANS = "its averages counted cells without a value as 0, and those are now left out"
 
 
@@ -40,7 +54,9 @@ def upgrade(samples: list[Sample], models: dict[str, Model], rules: int) -> list
     Models that cannot be corrected are marked as outdated, which is saved with them.
     """
     notes = _correct(samples, models, rules) if rules < 3 else []
-    _start_recording(samples, models)
+    if rules < 4:
+        _start_recording(samples, models)
+    _keep_with_models(samples, models, rules)
     return notes
 
 
@@ -49,14 +65,17 @@ def _start_recording(samples: list[Sample], models: dict[str, Model]) -> None:
     there now."""
     for model in models.values():
         found = _tables(samples, model)
-        usual = [s for s in samples if model.data == "cells" or model.data in s.neighbourhoods]
-        for sample in [s for s, _ in found] or usual[:1]:
-            measures = measures_in(sample, model.data, model.options)
-            model.measures = model.measures or measures
-            model.mode = model.mode or (mode_in(sample, model.data, model.options) if found else "")
+        if not model.trained_on and _all_here(found, model):
+            trained = model.options["samples"]
+            model.trained_on = {s.id: s.microns for s, _ in found if s.name in trained}
+        for sample, _ in found[:1]:
+            # Without any regions, what other samples have now does not say what was used.
+            measures, _, mode = measured_in(sample, model.data, model.options)
+            model.measures, model.mode = model.measures or measures, model.mode or mode
         names = names_used(model.options)
+        usual = "value" if model.data == "cells" else ""
         model.measures = [
-            "label" if name in models else measure
+            "label" if name in models else measure or usual
             for name, measure in zip_longest(names, model.measures, fillvalue="")
         ]
         gone = [
@@ -77,9 +96,70 @@ def _start_recording(samples: list[Sample], models: dict[str, Model]) -> None:
     before = None
     while before != (now := [dict(t.origins) for s in samples for t in _all_tables(s)]):
         before = now
+        for model in models.values():
+            model.trained_from = {}
         for sample in samples:
             for model in models.values():
                 record(sample, model)
+
+
+def _keep_with_models(samples: list[Sample], models: dict[str, Model], rules: int) -> None:
+    """Files only said what regions were found from for as long as there were any."""
+    for sample in samples:
+        for table in _all_tables(sample):
+            table.runs = {name: "?" for name in table.channels if RUNS.fullmatch(name)}
+    for model in models.values():
+        options, found = model.options, _tables(samples, model)
+        names = names_used(options)
+        model.runs = ["?" if RUNS.fullmatch(name) else "" for name in names]
+        # Only versions before the one with these rules kept settings that had no effect.
+        guessed = rules < 4 or {"number", "reach"} <= options.keys()
+        fitted = model.centres is not None or model.mixture is not None
+        kinds = {*names} - {*AXES, CELL_COUNT, *models}
+        kinds |= densities_of(model) & {Normalisation.CORRECTED_DENSITY}
+        unknown = guessed and fitted and not found and model.data != "cells" and kinds
+        if not model.outdated:
+            _mark(model, KINDS if unknown else "", _slow_averages(found, model) if fitted else "")
+        for name in _without_effect(options):
+            options.pop(name, None)
+        for sample in samples:
+            if sample.id in model.trained_on and sample.id not in model.trained_from:
+                known = next((t.origins.get(model.name) for s, t in found if s is sample), None)
+                now = {u: c for u, c in inputs_of(sample, model).items() if c}
+                model.trained_from[sample.id] = lasting(known or now)
+    # Signatures now have more in them.
+    for _ in models:
+        for model in models.values():
+            model.came_from = {p: models[p].signature for p in parents(model) if p in models}
+
+
+def _slow_averages(found: list[tuple[Sample, Table]], model: Model) -> str:
+    """Whether averages that are now over the cells with a value used to be over all of them."""
+    names = [chosen["name"] for chosen in model.options.get("channels") or []]
+    how = model.options.get("intensities")
+    for sample, table in found:
+        blank = [n for n in names if n in sample.channels and np.isnan(sample.channels[n]).any()]
+        if isinstance(table, Neighbourhoods) and table.averaged and blank and how in COMPARED:
+            return MEANS
+    return ""
+
+
+def _without_effect(options: dict[str, object]) -> set[str]:
+    """Settings that a model has but did not use, given the others."""
+    unused = {"number", "n_clusters"} if options.get("algorithm") == "DBSCAN" else set[str]()
+    if options.get("algorithm") and not unused:
+        unused = {"reach", "min_points"}
+        if options.get("number") != "Choose myself":
+            unused.add("n_clusters")
+    if options.get("algorithm") and options.get("data") == "cells":
+        unused.add("counts")
+    for how, name in (
+        ("One cell type or channel", "order_name"),
+        ("An equation", "order_equation"),
+    ):
+        if options.get("order_by") != how:
+            unused.add(name)
+    return unused
 
 
 def _all_tables(sample: Sample) -> list[Table]:

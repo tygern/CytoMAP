@@ -31,12 +31,12 @@ from cytomap.core.editing import (
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
 from cytomap.core.provenance import (
-    FROM_CELLS,
+    follow,
     mark_outdated,
-    measures_in,
+    measured_in,
     remember,
-    rename_column,
-    rename_used,
+    rename_inputs,
+    renaming,
     set_regions,
 )
 from cytomap.core.sample import (
@@ -45,6 +45,7 @@ from cytomap.core.sample import (
     Drawing,
     GatePath,
     GateShape,
+    Input,
     Neighbourhoods,
     Sample,
 )
@@ -103,35 +104,11 @@ def editing_routes(
             samples = find_all(request.samples)
             if clash := [s.name for s in samples if new in s.gates and new != old]:
                 raise ValueError(f"{clash[0]} already has a cell type called {'/'.join(new)}")
-            elsewhere = new != old and any(new in s.gates for s in project.samples.values())
-            for sample in samples:
+            changed = [s for s in samples if old in s.gates and new != old]
+            for sample in changed:
                 rename_gate(sample, old, new)
-            # Saved regions remember cell types by name. Follow the new name only if it now means
-            # the same in every sample.
-            follow = not elsewhere and not any(old in s.gates for s in project.samples.values())
-            kept = []
-            for model in project.models.values():
-                for chosen in model.options.get("cell_types", []):
-                    if tuple(chosen["path"][: len(old)]) != old:
-                        continue
-                    if follow:
-                        chosen["path"] = [*new, *chosen["path"][len(old) :]]
-                    elif model.name not in kept and new != old:
-                        kept.append(model.name)
-                if follow:
-                    paths = {tuple(axis.split("/")): axis for axis in model.options.get("axes", [])}
-                    moved = {
-                        axis: "/".join((*new, *path[len(old) :]))
-                        for path, axis in paths.items()
-                        if path[: len(old)] == old
-                    }
-                    rename_used(model, {"gate"}, moved)
-            if not kept:
-                return []
-            return [
-                f"{', '.join(kept)} still uses the cell type called {'/'.join(old)}, because not "
-                "every sample has the new name"
-            ]
+            was, now = Input("cells", "gate", old), Input("cells", "gate", new)
+            return follow(project.models, project.samples.values(), changed, was, now)
 
         return change(work, request.revision)
 
@@ -154,29 +131,8 @@ def editing_routes(
         def work() -> list[str]:
             samples = find_all(request.samples)
             notes: list[str] = []
-            tables = [
-                table for s in project.samples.values() for table in (s, *s.neighbourhoods.values())
-            ]
-            elsewhere = any(new in table.column_names() for table in tables)
-
-            def follow(kinds: set[str], left: bool) -> None:
-                """Saved regions remember channels by name, to be used on other samples."""
-                kept = []
-                for model in project.models.values() if new else ():
-                    if "own" in kinds and model.data != request.data:
-                        continue
-                    if left or elsewhere:
-                        # Only find out whether it is used.
-                        if rename_used(model, kinds, {request.name: request.name}):
-                            kept.append(model.name)
-                    else:
-                        rename_used(model, kinds, {request.name: str(new)})
-                if kept:
-                    notes.append(
-                        f"{', '.join(kept)} still uses the channel called {request.name}, because "
-                        "the new name does not mean the same everywhere"
-                    )
-
+            old = Input(request.data, "channel", (request.name,))
+            now = Input(request.data, "channel", (new or "",))
             if request.data != "cells":
                 for sample in samples:
                     table = sample.table(request.data)
@@ -189,6 +145,9 @@ def editing_routes(
                         )
                     if new and (new in table.column_names() or new in sample.channels):
                         raise ValueError(f"There is already a channel called {new}")
+                    run = table.runs.pop(request.name, None)
+                    if new and run:
+                        table.runs[new] = run
                     if isinstance(table, Neighbourhoods):
                         table.own = (table.own - {request.name}) | ({new} if new else set())
                         if request.name in table.unchecked:
@@ -201,19 +160,12 @@ def editing_routes(
                         if new or k != request.name
                     }
                     if new:
-                        rename_column(sample, request.data, request.name, new)
-                follow(
-                    {"own"},
-                    any(
-                        request.name in s.neighbourhoods[request.data].own
-                        for s in project.samples.values()
-                        if request.data in s.neighbourhoods
-                    ),
-                )
+                        rename_inputs(sample, renaming(old, now))
+                if new:
+                    notes += follow(project.models, project.samples.values(), samples, old, now)
                 return notes
-            for sample in samples:
-                if request.name not in sample.channels:
-                    continue
+            changed = [sample for sample in samples if request.name in sample.channels]
+            for sample in changed:
                 if new:
                     rename_channel(sample, request.name, new)
                 else:
@@ -223,7 +175,8 @@ def editing_routes(
                             f"{sample.name}: {', '.join(lost)} kept the same cells, but can no "
                             f"longer be adjusted without {request.name}"
                         )
-            follow(FROM_CELLS, any(request.name in s.channels for s in project.samples.values()))
+            if new:
+                notes += follow(project.models, project.samples.values(), changed, old, now)
             return notes
 
         return change(work, request.revision)
@@ -358,11 +311,13 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
     for sample in project.samples.values():
         for table in (sample, *sample.neighbourhoods.values()):
             table.labels.pop(name, None)
-    measures = measures_in(samples[0], gate.data, options)
+    measures, runs, mode = measured_in(samples[0], gate.data, options)
     for i, axis in enumerate((gate.x, gate.y)):
         if axis.kind != "channel":  # Something else can have the same name.
-            measures[i] = axis.kind
-    model = Model(name, "Drawn", gate.data, options, 1, names=[name], measures=measures)
+            measures[i], runs[i] = axis.kind, ""
+    model = Model(
+        name, "Drawn", gate.data, options, 1, names=[name], measures=measures, runs=runs, mode=mode
+    )
     remember(model, samples, project.models)
     for sample, labels in found:
         set_regions(sample, model, labels)

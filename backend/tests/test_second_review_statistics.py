@@ -743,3 +743,37 @@ def test_maps_of_a_type_that_a_sample_lacks_are_blank() -> None:
     first, second = (np.array(f["data"][0]["z"], dtype=float) for f in result["figures"])
     assert np.isnan(first).all() and np.nanmax(second) == 1
     assert any("V in One is 0 everywhere" in note for note in result["notes"])
+
+
+def test_the_dbscan_distance_does_not_depend_on_the_order_of_rows() -> None:
+    values = np.concatenate([np.zeros(1800), np.ones(1800), np.arange(2, 402)])[:, None] / 401
+    reach = clustering.suggest_reach(values, 10)
+    for moved in (400, -400, 1700):
+        assert clustering.suggest_reach(np.roll(values, moved, axis=0), 10) == reach
+    labels = DBSCAN(eps=reach, min_samples=10).fit_predict(values)
+    assert np.bincount(labels + 1).tolist() == [400, 1800, 1800]
+
+
+def test_partly_measured_neighbourhoods_are_not_diluted_in_a_slow_scan() -> None:
+    measured = [4, *[math.nan] * 3, *[4] * 4]
+    app = App(cells(gates={"All": [1] * 8}, X=[0, 1, 2, 3, 50, 51, 52, 53], M=measured))
+    settings = {"method": "Centred on cells", "calculation": "MATLAB slow"}
+    app.ok("neighbourhoods.neighbourhoods", radius=10, **settings)
+    for how in ("Fraction of maximum", "More than 1", "Average per cell"):
+        result = app.ok(
+            "statistics.pseudospace", data="cell", channels=named("M"), intensities=how,
+            sort_channels=named("X"), smoothing=1,
+        )  # fmt: skip
+        assert len({row[1] for row in result["tables"][0]["rows"]}) == 1
+
+
+@pytest.mark.parametrize("channels", [[], ["V"]])
+def test_logarithms_do_not_tie_negative_values_to_arrange_by(channels: list[str]) -> None:
+    app = App(cells(gates={"T": [0, 0, 1, 0, 0, 0]}, X=range(6), V=[3, 2, 1, 4, 5, 6]))
+    result = app.ok(
+        "statistics.pseudospace", data="cells", cell_types=kinds("T"), channels=named(*channels),
+        intensities="Standardised", scale="Log", log_order=True, sort_channels=named("V"),
+        smoothing=1,
+    )  # fmt: skip
+    assert column(result["tables"][0], "T").index(1) == 0
+    assert any("logarithms were not used" in note for note in result["notes"])

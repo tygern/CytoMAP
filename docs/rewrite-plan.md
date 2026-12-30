@@ -61,6 +61,7 @@ Neighbourhoods and regions
   between spheres and columns, so nearly identical sections could differ.
 - Cells without a value for a marker are left out of its averages, instead of counting as 0. A neighbourhood
   where no cell has a value is blank, even in scans that otherwise repeat MATLAB's averages.
+- The automatic distance for DBSCAN is the same whatever order the cells are listed in.
 - Plots, gates and tables of neighbourhoods show the average of a channel for each cell. MATLAB's "Fast"
   scan showed sums there, and its "Slow" scan showed averages.
 - "Present or absent" works. In MATLAB it did nothing, because of a spelling difference.

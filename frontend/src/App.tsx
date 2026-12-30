@@ -4,8 +4,9 @@ import {
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
 import { AnalysisForm, type Submitted } from './AnalysisForm'
-import { ask, differences, listed, Outdated, started, workspaceName } from './edits'
+import { ask, differences, listed, Outdated, sourceOf, started, workspaceName, type Care, type Source } from './edits'
 import { Explorer } from './Explorer'
+import type { SpotsDraft } from './ExplorerParts'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
 import { changeLook, TEXT_SIZES, THEMES, useLook, type Look } from './look'
@@ -38,8 +39,11 @@ interface Tab {
   analysis?: Analysis
   job?: Job
   submitted?: Submitted
-  /** The workspace that it belongs to, if another has been opened since. */
-  from?: string
+  /** The workspace that it was made from. A plot always shows the one that is open. */
+  source?: Source
+  /** Start without the last settings used. */
+  fresh?: boolean
+  spots?: SpotsDraft | null
 }
 let nextTab = 1
 const newPlot = (): Tab => ({ id: nextTab, kind: 'plot', title: `Plot ${nextTab++}` })
@@ -71,10 +75,9 @@ export default function App() {
   if (project && (known?.instance !== project.instance || known.name !== workspaceName(project))) {
     const next = { instance: project.instance, name: workspaceName(project) }
     if (known && known.instance !== next.instance) {
-      // Somebody opened it from another window. Nothing here belongs to it, so say what comes from where.
-      setTabs((all) => all.map((t) => (t.kind === 'plot' ? t : { ...t, from: t.from ?? known.name })))
-      setReplaced(`Another workspace, ${next.name}, was opened from another window. Earlier results and settings now say that they are from ${known.name}. `
-        + 'Plots have started again, and anything that was being drawn in them was not saved.')
+      // Somebody opened it from another window, and nothing here belongs to it.
+      setReplaced(`Another workspace, ${next.name}, was opened from another window. Earlier results and settings now say which workspace they are from. `
+        + 'Plots have started again, and any outline being drawn was not saved.')
     }
     setKnown(next)
   }
@@ -89,7 +92,7 @@ export default function App() {
   const update = (next: Project) => {
     hear(next)
     if (next.job) follow(next.job.id)
-    const news = next.warnings.filter((note) => !next.notes.includes(note))
+    const news = next.warnings.filter((note) => !next.notes.some(({ text }) => text === note))
     if (news.length) setNotes(news)
   }
 
@@ -101,7 +104,7 @@ export default function App() {
       // The page may have been closed or loaded again while an analysis was running.
       const { job } = found
       if (!job) return
-      const tab: Tab = { id: nextTab++, kind: 'job', title: job.title, job }
+      const tab: Tab = { id: nextTab++, kind: 'job', title: job.title, job, source: job.source }
       setTabs((all) => [...all, tab])
       setActive(tab.id)
     }, failed)
@@ -159,11 +162,11 @@ export default function App() {
 
   /** Do something to the workspace as it was when somebody chose to. If anything they could see is different now,
    * show how things are, and leave them to choose again. */
-  const decide = async (done: string, action: (revision: number, seen: Project) => Promise<Project | null>) => {
+  const decide = async (done: string, action: (revision: number, seen: Project) => Promise<Project | null>, care?: Care) => {
     for (;;) {
       const seen = looked.current!
       try {
-        return await ask(seen.revision, (revision) => action(revision, seen))
+        return await ask(seen, (revision) => action(revision, seen), care)
       } catch (reason) {
         if (!(reason instanceof Outdated)) throw reason
         hear(reason.project)
@@ -178,7 +181,7 @@ export default function App() {
   const openInstead = async (entry: FileEntry) => {
     // People agree to lose only the changes that they can see.
     const next = await decide('opened', async (revision, { unsaved }) =>
-      (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?') ? null : openProject(entry.path, unsaved, revision)))
+      (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?') ? null : openProject(entry.path, unsaved, revision)), { about: 'everything' })
     if (!next) return
     setNotes([])
     setReplaced('')
@@ -206,8 +209,11 @@ export default function App() {
     update((await decide('saved', (revision) => saveProject({ folder, name, overwrite, revision })))!)
     setBrowsing(null)
   }
-  const dismiss = () => dismissNotes(project!.notes).then(hear, (reason) => setError(describeError(reason)))
+  const dismiss = () => dismissNotes(project!.notes.map((note) => note.id)).then(hear, (reason) => setError(describeError(reason)))
 
+  const change = (id: number, next: Partial<Tab>) => setTabs((all) => all.map((t) => (t.id === id ? { ...t, ...next } : t)))
+  /** Where a tab is from, if another workspace has been opened since. */
+  const earlier = ({ source }: Tab) => (source && source.instance !== project?.instance ? source : undefined)
   const analysisOf = (tab: Tab) => tab.analysis ?? analyses.find((a) => a.title === tab.title)
   const ready = project !== null && project.samples.length > 0
   const sections = [...new Set(analyses.map((a) => a.section))].toSorted((a, b) => place(a) - place(b))
@@ -248,7 +254,7 @@ export default function App() {
             key={section} value="" aria-label={section}
             onChange={(e) => {
               const analysis = analyses.find((a) => a.id === e.target.value)!
-              add({ id: nextTab++, kind: 'form', title: analysis.title, analysis })
+              add({ id: nextTab++, kind: 'form', title: analysis.title, analysis, source: sourceOf(project) })
             }}
           >
             <option value="" hidden>{section}</option>
@@ -268,7 +274,7 @@ export default function App() {
           {replaced} <button onClick={() => setReplaced('')} aria-label="Dismiss">✕</button>
         </p>
       )}
-      {project && <Notes about="your data" notes={project.notes} onDismiss={() => void dismiss()} />}
+      {project && <Notes about="your data" notes={project.notes.map((note) => note.text)} onDismiss={() => void dismiss()} />}
       <Notes about="your last change" notes={notes} onDismiss={() => setNotes([])} />
       {ready ? (
         <>
@@ -276,7 +282,7 @@ export default function App() {
             {tabs.map((tab) => (
               <div key={tab.id} className={tab.id === active ? 'tab active' : 'tab'}>
                 <button role="tab" aria-selected={tab.id === active} onClick={() => setActive(tab.id)}>
-                  {tab.title}{tab.from !== undefined && ` (earlier workspace: ${tab.from})`}{tab.job?.status === 'running' && ' …'}
+                  {tab.title}{earlier(tab) && ` (earlier workspace: ${workspaceName(earlier(tab)!)})`}{tab.job?.status === 'running' && ' …'}
                 </button>
                 <button aria-label={`Close ${tab.title}`} onClick={() => close(tab.id)}>✕</button>
               </div>
@@ -288,21 +294,21 @@ export default function App() {
             {tabs.map((tab) => (
               // Other tabs stay alive but hidden, so that nothing is lost when switching.
               <div key={tab.id} className="pane" hidden={tab.id !== active}>
-                {tab.kind === 'plot' && <Explorer key={project.instance} project={project} onProject={update} onError={setError} showing={tab.id === active} />}
+                {tab.kind === 'plot' && <Explorer key={project.instance} project={project} onProject={update} onError={setError} showing={tab.id === active} spots={tab.spots ?? null} onSpots={(spots) => change(tab.id, { spots })} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
-                    analysis={tab.analysis!} project={project} initial={tab.submitted} from={tab.from} onProject={update}
-                    onUse={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, from: undefined } : t)))}
+                    analysis={tab.analysis!} project={project} initial={tab.submitted} fresh={tab.fresh} from={earlier(tab) && workspaceName(earlier(tab)!)} onProject={update}
+                    onUse={() => change(tab.id, { source: sourceOf(project) })}
                     onRestart={() => {
-                      const fresh: Tab = { id: nextTab++, kind: 'form', title: tab.title, analysis: tab.analysis }
+                      const fresh: Tab = { id: nextTab++, kind: 'form', title: tab.title, analysis: tab.analysis, source: sourceOf(project), fresh: true }
                       setTabs((all) => all.map((t) => (t.id === tab.id ? fresh : t)))
                       setActive(fresh.id)
                     }}
                     onStarted={(job, submitted, edited) => {
                       started(job)
                       // Keep whatever people have typed since.
-                      if (edited) add({ id: nextTab++, kind: 'job', title: tab.title, analysis: tab.analysis, job, submitted })
-                      else setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, submitted } : t)))
+                      if (edited) add({ id: nextTab++, kind: 'job', title: tab.title, analysis: tab.analysis, job, submitted, source: job.source })
+                      else change(tab.id, { kind: 'job', job, submitted, source: job.source })
                       setProject((now) => now && { ...now, job })
                       follow(job.id)
                     }}
@@ -313,12 +319,12 @@ export default function App() {
                     {tab.job!.status !== 'running' && analysisOf(tab) && (
                       <button
                         className="again"
-                        onClick={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'form', analysis: analysisOf(tab) } : t)))}
+                        onClick={() => change(tab.id, { kind: 'form', analysis: analysisOf(tab) })}
                       >
                         {tab.submitted ? 'Change settings' : 'Run again…'}
                       </button>
                     )}
-                    <Suspense fallback={<p className="loading">Loading…</p>}><JobView job={tab.job!} from={tab.from} /></Suspense>
+                    <Suspense fallback={<p className="loading">Loading…</p>}><JobView job={tab.job!} from={earlier(tab)} /></Suspense>
                   </>
                 )}
               </div>

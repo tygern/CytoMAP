@@ -151,22 +151,56 @@ def test_analyses_say_which_changes_were_theirs(app: App) -> None:
 
 
 def test_notes_about_files_last_until_they_are_dismissed(app: App, tmp_path: Path) -> None:
-    Project([tissue("Other")]).save(tmp_path / "other.cytomap")
-    app.project.notes = ["First"]
+    def texts(project: dict[str, Any]) -> list[str]:
+        return [note["text"] for note in project["notes"]]
+
+    app.project.keep(["Same", "Same"])
     # A model of the same name is added under another, which is worth a note.
     other = Project([tissue("Other")])
+    other.save(tmp_path / "other.cytomap")
     other.models["Classes"] = Model("Classes", "Test", "cells", {}, 2, names=["Low", "High"])
     other.save(tmp_path / "same.cytomap")
     added = app.client.post("/api/project/add", json={"path": str(tmp_path / "same.cytomap")})
     [news] = added.json()["warnings"]
     changed = app.client.patch("/api/samples/0", json={"group": 5}).json()
-    assert (changed["warnings"], changed["notes"]) == ([], ["First", news])
-    assert state(app)["notes"] == ["First", news]
-    # Only those that were seen are dismissed.
-    left = app.client.post("/api/project/notes/dismiss", json={"notes": ["First"]}).json()
-    assert left["notes"] == state(app)["notes"] == [news]
+    assert (changed["warnings"], texts(changed)) == ([], ["Same", "Same", news])
+    # Only those that were seen are dismissed, though another says the same.
+    seen = {"ids": [state(app)["notes"][0]["id"]]}
+    left = app.client.post("/api/project/notes/dismiss", json=seen).json()
+    assert texts(left) == texts(state(app)) == ["Same", news]
     body = {"path": str(tmp_path / "other.cytomap"), "discard": True}
     assert app.client.post("/api/project/open", json=body).json()["notes"] == []
+
+
+def test_import_notes_name_the_sample_as_it_is_here(app: App, tmp_path: Path) -> None:
+    folder = tmp_path / "G"
+    folder.mkdir()
+    (folder / "G_All.csv").write_text("X,Y,CD3,Note\n10,10,1,a\n10,10,9,b\n20,20,5,c\n")
+    (folder / "G_Positive.csv").write_text("X,Y,CD8\n10,10,8\n20,20,4\n")
+    found = app.client.post("/api/import/csv/inspect", json={"path": str(folder)}).json()
+    types = {name: name for name in found["cell_types"]}
+    choice = {"path": found["samples"][0]["path"], "name": "A"}
+    body = {"path": str(folder), "samples": [choice], "cell_types": types}
+    body |= {"channels": {"CD3": "CD3", "CD8": "CD8"}, "positions": found["positions"]}
+    added = app.client.post("/api/import/csv", json=body).json()
+    # Two folders can be called the same, and so can what is said about their samples.
+    again = {**body, "samples": [{**choice, "name": "C"}]}
+    more = app.client.post("/api/import/csv", json=again).json()["notes"]
+    assert any(note["text"].startswith("C: 2 cells are in the same place") for note in more)
+    texts = [note["text"] for note in added["notes"]]
+    assert any(text.startswith("A (2): 2 cells are in the same place") for text in texts)
+    assert any(text.startswith("A (2): G/G_All.csv: ignored 'Note'") for text in texts)
+
+
+def test_results_say_which_workspace_they_were_made_from(app: App, tmp_path: Path) -> None:
+    app.project.save(tmp_path / "Control.cytomap")
+    app.client.patch("/api/samples/0", json={"microns": 2})
+    app.ok("manage.move", samples=[0], x=5)
+    source = app.client.get("/api/jobs/1").json()["source"]
+    app.project.save(tmp_path / "Later.cytomap")
+    assert Path(source.pop("path")).name == "Control.cytomap"
+    assert source == {"instance": app.project.instance, "unsaved": True}
+    assert app.client.get("/api/jobs/1").json()["source"]["path"].endswith("Control.cytomap")
 
 
 def test_samples_say_which_channels_to_check(app: App) -> None:

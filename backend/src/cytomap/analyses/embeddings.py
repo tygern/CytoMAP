@@ -1,5 +1,6 @@
 """Draw similar cells or neighbourhoods close together."""
 
+import hashlib
 from typing import Annotated, Literal
 
 import numpy as np
@@ -184,6 +185,11 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
     context.progress(0.95, "Saving")
     full = np.full((len(values), 2), np.nan)
     full[rows] = placed
+    # The same values arranged the same way are the same measurement, whenever that was done.
+    runs = [
+        hashlib.blake2b(chosen.tobytes() + full[:, axis].tobytes(), digest_size=8).hexdigest()
+        for axis in (0, 1)
+    ]
     for i, sample in enumerate(samples):
         table = sample.table(options.data)
         own = data.sample_of_row == i
@@ -195,6 +201,7 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
                 table.set_own(channel, column)
             else:
                 note_detached(result, sample, channel, set_channel(sample, channel, column))
+            table.runs[channel] = runs[axis]
     few = plots.thin(len(placed), 10_000)
     owner = data.sample_of_row[rows]
     traces: list[dict[str, object]] = []

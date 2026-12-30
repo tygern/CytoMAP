@@ -31,6 +31,7 @@ from cytomap.core.sample import (
     Drawing,
     GateShape,
     Input,
+    Inputs,
     Neighbourhoods,
     Sample,
     Surface,
@@ -78,6 +79,7 @@ class _SavedInput(_Saved):
     place: Literal["cells", "raster", "cell"]
     kind: Literal["channel", "gate", "label", "scale"]
     name: list[str]
+    among: list[list[str]] = []
     content: str
 
 
@@ -87,6 +89,7 @@ class _SavedTable(_Saved):
     gates: Annotated[list[list[str]], AfterValidator(_all_different)]
     labels: _Names = []
     inputs: dict[str, list[_SavedInput]] = {}
+    runs: dict[str, str] = {}
     unchecked: _Names = []
 
 
@@ -104,6 +107,8 @@ class _SavedHoods(_SavedTable):
     dimensions: Literal[2, 3]
     averaged: bool
     mode: str = ""
+    centres: list[_SavedInput] = []
+    outdated: str = ""
     measured: _Names = []
     own: _Names = []
 
@@ -131,6 +136,7 @@ class _SavedSample(_SavedTable):
     shapes: list[_SavedShape] = []
     neighbourhoods: dict[Literal["raster", "cell"], _SavedHoods] = {}
     surfaces: dict[str, _SavedSurface] = {}
+    notes: list[str] = []
 
 
 class _SavedModel(_Saved):
@@ -146,8 +152,11 @@ class _SavedModel(_Saved):
     flat: bool | None = None
     outdated: str = ""
     measures: list[str] = []
+    runs: list[str] = []
     mode: str = ""
     trained_on: dict[str, float] = {}
+    trained_from: dict[str, list[_SavedInput]] = {}
+    renamed: dict[str, list[_Two[_SavedInput]]] = {}
     came_from: dict[str, str] = {}
 
 
@@ -354,9 +363,10 @@ def _save_sample(archive: zipfile.ZipFile | None, place: str, sample: Sample) ->
         extra |= {f"m{i}": table.measured[name] for i, name in enumerate(measured)}
         hoods[scan] = _save_table(archive, f"{place}/{scan}", table, extra) | {
             key: getattr(table, key)
-            for key in ("size", "flat", "radius", "dimensions", "averaged", "mode")
+            for key in ("size", "flat", "radius", "dimensions", "averaged", "mode", "outdated")
         }
         hoods[scan] |= {"measured": measured, "own": sorted(table.own)}
+        hoods[scan]["centres"] = _save_inputs(table.centres)
     surfaces = {}
     for i, (name, surface) in enumerate(sample.surfaces.items()):
         surfaces[name] = {
@@ -381,6 +391,7 @@ def _save_sample(archive: zipfile.ZipFile | None, place: str, sample: Sample) ->
         ],
         "neighbourhoods": hoods,
         "surfaces": surfaces,
+        "notes": sample.notes,
     }
 
 
@@ -390,6 +401,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
         group=entry["group"],
         annotation=entry["annotation"],
         microns=float(entry.get("microns", 1)),
+        notes=list(entry.get("notes", [])),
         **_load_table(archive, entry)[0],
     )
     sample.id = entry.get("id") or sample.id
@@ -412,6 +424,8 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
             **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
             mode=saved.get("mode", ""),
+            centres=_load_inputs(saved.get("centres", [])),
+            outdated=saved.get("outdated", ""),
         )
         _check_neighbourhoods(sample.neighbourhoods[scan])
     for name, saved in entry.get("surfaces", {}).items():
@@ -458,14 +472,28 @@ def _save_table(
         "gates": [list(gate) for gate in table.gates],
         "labels": list(table.labels),
         "inputs": {
-            name: [
-                {**used._asdict(), "name": list(used.name), "content": content}
-                for used, content in inputs.items()
-            ]
+            name: _save_inputs(inputs)
             for name, inputs in table.origins.items()
             if name in table.labels
         },
+        "runs": {name: run for name, run in table.runs.items() if name in table.channels},
         "unchecked": sorted(table.unchecked & table.channels.keys()),
+    }
+
+
+def _save_inputs(inputs: Inputs) -> list[dict[str, Any]]:
+    return [{**used._asdict(), "content": content} for used, content in inputs.items()]
+
+
+def _load_inputs(saved: list[dict[str, Any]]) -> Inputs:
+    return {
+        Input(
+            used["place"],
+            used["kind"],
+            tuple(used["name"]),
+            tuple(tuple(path) for path in used.get("among", [])),
+        ): used["content"]
+        for used in saved
     }
 
 
@@ -486,13 +514,8 @@ def _load_table(
             "channels": {name: column(f"c{i}") for i, name in enumerate(entry["channels"])},
             "gates": {tuple(gate): column(f"g{i}") for i, gate in enumerate(entry["gates"])},
             "labels": {name: column(f"l{i}") for i, name in enumerate(entry.get("labels", []))},
-            "origins": {
-                name: {
-                    Input(used["place"], used["kind"], tuple(used["name"])): used["content"]
-                    for used in inputs
-                }
-                for name, inputs in entry.get("inputs", {}).items()
-            },
+            "origins": {name: _load_inputs(i) for name, i in entry.get("inputs", {}).items()},
+            "runs": dict(entry.get("runs", {})),
             "unchecked": set(entry.get("unchecked", [])),
         },
         {
@@ -504,7 +527,12 @@ def _load_table(
 
 
 def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> dict[str, Any]:
-    entry = asdict(model)
+    entry = {each.name: getattr(model, each.name) for each in fields(Model)}
+    entry["trained_from"] = {key: _save_inputs(i) for key, i in model.trained_from.items()}
+    entry["renamed"] = {
+        key: [_save_inputs({used: "", now: ""}) for used, now in names.items()]
+        for key, names in model.renamed.items()
+    }
     if model.centres is not None:
         entry["centres"] = _save_array(archive, f"{place}-centres", model.centres)
     if model.mixture is not None:
@@ -517,6 +545,11 @@ def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> di
 
 def _load_model(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Model:
     model = Model(**_known(Model, entry))
+    model.trained_from = {k: _load_inputs(v) for k, v in entry.get("trained_from", {}).items()}
+    model.renamed = {
+        key: {Input(*used): Input(*now) for used, now in (_load_inputs(p) for p in pairs)}
+        for key, pairs in entry.get("renamed", {}).items()
+    }
     if entry.get("centres") is not None:
         model.centres = _load_array(archive, entry["centres"])
     if entry.get("mixture") is not None:

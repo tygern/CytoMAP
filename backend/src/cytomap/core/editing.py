@@ -9,11 +9,12 @@ import numpy as np
 import pandas as pd
 
 from cytomap.core.gating import cells_in_shape
-from cytomap.core.provenance import before_rows_change, carry_over, rename_column, rename_inputs
+from cytomap.core.provenance import before_rows_change, carry_over, rename_inputs, renaming
 from cytomap.core.sample import (
     AXES,
     GatePath,
     GateShape,
+    Input,
     Neighbourhoods,
     Sample,
     Scan,
@@ -80,6 +81,7 @@ def set_channel(sample: Sample, name: str, values: np.ndarray) -> list[str]:
         )
     replaced = name in sample.channels
     sample.unchecked.discard(name)
+    sample.runs.pop(name, None)
     values = np.asarray(values, dtype=np.float64)
     sample.channels[name] = np.where(np.isfinite(values), values, np.nan)
     for table in sample.neighbourhoods.values():
@@ -118,12 +120,15 @@ def rename_channel(sample: Sample, old: str, new: str) -> None:
             raise ValueError(f"{sample.name} already has a channel called {new}")
     sample.channels = {new if k == old else k: v for k, v in sample.channels.items()}
     sample.unchecked = {new if k == old else k for k in sample.unchecked}
+    sample.runs = {new if k == old else k: v for k, v in sample.runs.items()}
     for table in sample.neighbourhoods.values():
         if old in table.own:
             continue
         table.channels = {new if k == old else k: v for k, v in table.channels.items()}
         table.measured = {new if k == old else k: v for k, v in table.measured.items()}
-    rename_column(sample, "cells", old, new)
+    rename_inputs(
+        sample, renaming(Input("cells", "channel", (old,)), Input("cells", "channel", (new,)))
+    )
     _rename_axis(sample, old, new)
     for path, shape in sample.shapes.items():
         if old in shape.axes:
@@ -135,6 +140,7 @@ def remove_channel(sample: Sample, name: str) -> list[str]:
     """Returns gates that were drawn on it. They keep their cells but lose their outline."""
     sample.channels.pop(name, None)
     sample.unchecked.discard(name)
+    sample.runs.pop(name, None)
     for table in sample.neighbourhoods.values():
         table.forget(channel=name)
     return _detach(sample, name)
@@ -168,16 +174,15 @@ def rename_gate(sample: Sample, old: GatePath, new: GatePath) -> None:
     if new in sample.gates:
         raise ValueError(f"{sample.name} already has a cell type called {'/'.join(new)}")
 
+    follow = renaming(Input("cells", "gate", old), Input("cells", "gate", new))
+
     def moved(path: GatePath) -> GatePath:
-        return new + path[len(old) :] if path[: len(old)] == old else path
+        return follow(Input("cells", "gate", path)).name
 
     for table in (sample, *sample.neighbourhoods.values()):
         table.gates = {moved(path): values for path, values in table.gates.items()}
     sample.shapes = {moved(path): shape for path, shape in sample.shapes.items()}
-    rename_inputs(
-        sample,
-        lambda used: used._replace(name=moved(used.name)) if used.kind == "gate" else used,
-    )
+    rename_inputs(sample, follow)
 
 
 def remove_gate(sample: Sample, gone: GatePath) -> None:
@@ -213,6 +218,8 @@ def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
         gates={k: v[rows] for k, v in sample.gates.items()},
         labels={k: v[rows] for k, v in lasting_labels(sample).items()},
         unchecked=set(sample.unchecked),
+        runs=dict(sample.runs),
+        notes=list(sample.notes),
         shapes=dict(sample.shapes),
         group=sample.group,
         annotation=sample.annotation,
@@ -264,6 +271,12 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         gates={p: np.concatenate([flags(s, p) for s in samples]) for p in gates},
         labels={m: np.concatenate([s.labels[m] for s in samples]) for m in labels},
         unchecked={c for s in samples for c in s.unchecked if c in channels},
+        runs={
+            c: ", ".join(sorted(runs))
+            for c in channels
+            if any(runs := {s.runs.get(c, "") for s in samples})
+        },
+        notes=list(dict.fromkeys(note for s in samples for note in s.notes)),
         group=samples[0].group,
         annotation=samples[0].annotation,
         microns=samples[0].microns,

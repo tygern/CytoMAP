@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { describeError, editSample, importModels, orderSamples, removeDrawing, removeModel, removeSample, removeSurface, editChannel, type Project, type Sample, type SampleChange } from './api'
-import { edit, Outdated } from './edits'
+import { edit, Outdated, type Chosen } from './edits'
 import { FileBrowser } from './FileBrowser'
 import { Modal } from './Modal'
 import { asTree, key, outdatedNote, readNumber, SavedInput } from './widgets'
@@ -17,11 +17,11 @@ export function SampleTable({ project, onProject, onClose }: {
   const [unsaved, setUnsaved] = useState<Record<string, { id: number; name: string; what: string; typed: string }>>({})
   const waiting = useRef(new Set<Promise<boolean>>())
   /** Make a change. Answers whether it was made. `what` was typed, and stays if not. */
-  const act = (action: (revision: number) => Promise<Project>, what?: string) => {
+  const act = (action: (revision: number) => Promise<Project>, what?: string, about?: Chosen) => {
     const work = async () => {
       setError(null)
       try {
-        onProject(await edit(project.revision, action))
+        onProject(await edit(project, action, { about }))
         return true
       } catch (reason) {
         if (reason instanceof Outdated) onProject(reason.project)
@@ -74,8 +74,8 @@ export function SampleTable({ project, onProject, onClose }: {
   })
   /** Typed for samples that are gone, so there is no box to keep it in. */
   const orphaned = Object.values(unsaved).filter(({ id }) => !project.samples.some((s) => s.id === id))
-  const remove = (what: string, action: (revision: number) => Promise<Project>) => {
-    if (window.confirm(`Remove ${what}?`)) void act(action)
+  const remove = (what: string, action: (revision: number) => Promise<Project>, about: Chosen) => {
+    if (window.confirm(`Remove ${what}?`)) void act(action, undefined, about)
   }
   const { samples } = project
   const ids = samples.map((s) => s.id)
@@ -125,7 +125,7 @@ export function SampleTable({ project, onProject, onClose }: {
                     >
                       ↑
                     </button>
-                    <button aria-label={`Remove ${s.name} from the workspace`} onClick={() => remove(`${s.name} from this workspace`, (revision) => removeSample(s.id, revision))}>✕</button>
+                    <button aria-label={`Remove ${s.name} from the workspace`} onClick={() => remove(`${s.name} from this workspace`, (revision) => removeSample(s.id, revision), { samples: [s.id] })}>✕</button>
                   </td>
                 </tr>
               ))}
@@ -171,7 +171,7 @@ export function SampleTable({ project, onProject, onClose }: {
             <details key={m.name}>
               <summary>
                 {m.name}: {m.n_clusters}, {m.algorithm}{m.outdated && ' (out of date)'}
-                <button onClick={(e) => { e.preventDefault(); remove(`${m.name} from every sample`, (revision) => removeModel(m.name, revision)) }}>Remove</button>
+                <button onClick={(e) => { e.preventDefault(); remove(`${m.name} from every sample`, (revision) => removeModel(m.name, revision), { models: [m.name] }) }}>Remove</button>
               </summary>
               {m.outdated && <p className="hint">{outdatedNote(m)}</p>}
               <dl>
@@ -188,10 +188,10 @@ export function SampleTable({ project, onProject, onClose }: {
           {samples.flatMap((s) => s.warnings).map((warning) => <p key={warning} className="hint">{warning}</p>)}
           <div className="tags">
             {samples.flatMap((s) => s.surfaces.map((x) => (
-              <button key={`${s.id}/${x.name}`} onClick={() => remove(`the surface ${x.name} from ${s.name}`, (revision) => removeSurface(s.id, x.name, revision))}>{s.name}: {x.name} ✕</button>
+              <button key={`${s.id}/${x.name}`} onClick={() => remove(`the surface ${x.name} from ${s.name}`, (revision) => removeSurface(s.id, x.name, revision), { samples: [s.id] })}>{s.name}: {x.name} ✕</button>
             )))}
             {Object.keys(project.drawings).map((d) => (
-              <button key={d} onClick={() => remove(`the drawing ${d}`, (revision) => removeDrawing(d, revision))}>{d} ✕</button>
+              <button key={d} onClick={() => remove(`the drawing ${d}`, (revision) => removeDrawing(d, revision), { drawings: [d] })}>{d} ✕</button>
             ))}
             {made.map((name) => (
               <button
@@ -200,9 +200,11 @@ export function SampleTable({ project, onProject, onClose }: {
                   const next = window.prompt(`New name for ${name}. Clear the name to delete the channel.`, name)
                   if (next === null || next === name) return
                   if (!next.trim() && !window.confirm(`Delete ${name} from every sample?`)) return
-                  void act((revision) => editChannel({
-                    samples: samples.filter((s) => s.channels.includes(name)).map((s) => s.id), data: 'cells', name, new_name: next.trim() || null, revision,
-                  }))
+                  const having = samples.filter((s) => s.channels.includes(name)).map((s) => s.id)
+                  void act(
+                    (revision) => editChannel({ samples: having, data: 'cells', name, new_name: next.trim() || null, revision }),
+                    `The name of ${name} (${next.trim() || 'nothing'})`, { samples: having },
+                  )
                 }}
               >
                 {name} ✎

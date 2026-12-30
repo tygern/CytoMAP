@@ -139,10 +139,12 @@ def prepare(
         gate_values = _columns(sample, counted, list(gates), "cell type", len(table))
         read = table.column
         if isinstance(table, Neighbourhoods):
-            if intensities == IntensityNormalisation.AVERAGE:
+            if intensities == IntensityNormalisation.AVERAGE or (
+                table.averaged and as_counts not in _NEED_TOTALS  # MATLAB's slow scan had averages.
+            ):
                 read = table.average
-            elif not table.averaged or as_counts in _NEED_TOTALS:
-                read = table.total  # Otherwise repeat MATLAB, whose slow scan had averages.
+            else:
+                read = table.total
         columns = {name: read(name) for name in table.column_names() if name in channels}
         if isinstance(table, Neighbourhoods):
             for name in columns.keys() & table.channels.keys() - table.own - {*AXES}:

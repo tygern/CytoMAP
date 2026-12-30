@@ -467,9 +467,10 @@ def add_cells(sample: Sample, channels: dict[str, np.ndarray], gate: tuple[str, 
         if parent:
             inside &= sample.gates[parent]
         sample.gates[path][old:] = inside[old:]
+    carry_over(sample, before)
+    # Afterwards, so that regions within those of the neighbourhoods are out of date without them.
     for scan in list(sample.neighbourhoods):
         set_neighbourhoods(sample, scan, None)
-    carry_over(sample, before)
 
 
 def make_cell_type(sample: Sample, path: GatePath, member: np.ndarray, replace: bool) -> None:

@@ -3,8 +3,8 @@ import {
   ApiError, describeError, editSurface, fetchPoints, fetchProject, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
   saveGate, type Column, type DataType, type Gate, type Point, type Project, type Sample,
 } from './api'
-import { differences, edit as submit, Outdated } from './edits'
-import { ColumnPicker, GateMenu, SaveDialog, SpotsDialog } from './ExplorerParts'
+import { differences, edit as submit, Outdated, type Care } from './edits'
+import { ColumnPicker, GateMenu, SaveDialog, SpotsDialog, spotsDraft, type SpotsDraft } from './ExplorerParts'
 import { ImagePanel, type ImageLayer } from './ImagePanel'
 import { useLook } from './look'
 import { MARKERS, PlotCanvas, type Marker, type Outline, type Series, type Shape } from './PlotCanvas'
@@ -57,8 +57,8 @@ interface Edit {
   x: string
   y: string
   what: string
-  /** The newest version of the workspace that it is known to suit. */
-  revision: number
+  /** The newest workspace that it is known to suit. */
+  seen: Project
   /** The points it was last shown over. */
   over: Item[] | null
   /** The saved gate or drawing being adjusted, as it was. */
@@ -98,10 +98,13 @@ interface Props {
   onError: (message: string | null) => void
   /** Whether this plot's tab is the one on screen. */
   showing: boolean
+  /** Spots being typed. */
+  spots: SpotsDraft | null
+  onSpots: (draft: SpotsDraft | null) => void
 }
 
 /** A plot of cells or neighbourhoods, with its own choice of samples and axes. */
-export function Explorer({ project, onProject, onError, showing }: Props) {
+export function Explorer({ project, onProject, onError, showing, spots, onSpots }: Props) {
   const [settings, setSettings] = useState<Settings>(() => ({
     samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [], names: [],
     x: X, y: Y, z: Z, in3d: false, colour: '', filterBy: '',
@@ -139,7 +142,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const [editing, setEditing] = useState<string[] | null>(null)
   /** The saved outlines being adjusted. */
   const [redrawing, setRedrawing] = useState<string | null>(null)
-  const [spots, setSpots] = useState<{ name: string; spots: number[][] } | null>(null)
+  /** The name last given to an outline that is not saved yet. */
+  const [naming, setNaming] = useState('')
   const [saving, setSaving] = useState(false)
   const [count, setCount] = useState<{ question: string; answer: { inside: number; total: number } | string } | null>(null)
   /** The chosen point, and its place among everything that was loaded. */
@@ -489,12 +493,12 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   ]
 
   const stop = () => {
-    setTool(null); setVertices([]); setParts([]); setEdit(null); setEditing(null); setRedrawing(null); setSaving(false)
+    setTool(null); setVertices([]); setParts([]); setEdit(null); setEditing(null); setRedrawing(null); setSaving(false); setNaming('')
   }
   // Their order makes no difference to what is drawn on them.
   const ids = samples.map((s) => s.id).toSorted((a, b) => a - b)
   const bind = (what: string, [x, y] = [names.x, names.y], change: Partial<Edit> = {}) =>
-    setEdit({ samples: ids, data, x, y, revision: project.revision, what, over: null, saved: '', ...change })
+    setEdit({ samples: ids, data, x, y, seen: project, what, over: null, saved: '', ...change })
   /** Distances are measured in straight lines, so a drawing for them needs plain axes to look right. */
   const drawOnTissue = () => {
     set({ x: X, y: Y, in3d: false })
@@ -520,16 +524,16 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
         : editing && savedGate(samples, editing) !== edit.saved ? `${editing.at(-1)} changed`
           : redrawing && savedDrawing(project, redrawing) !== edit.saved ? `${redrawing} changed`
             // Other changes do not matter, as long as the same cells arrive in the same places.
-            : ready && edit.revision !== project.revision && edit.over && !samePlaces(edit.over, front) ? 'the cells on the plot changed' : null
+            : ready && edit.seen !== project && edit.over && !samePlaces(edit.over, front) ? 'the cells on the plot changed' : null
   // Before anything is shown, so that nothing can be saved in between.
   useLayoutEffect(() => {
     if (moved) {
       onError(`CytoMAP stopped ${edit!.what}, because ${moved}. Nothing was saved.`)
       stop()
-    } else if (edit && ready && (edit.over !== front || edit.revision !== project.revision)) {
-      setEdit({ ...edit, over: front, revision: project.revision })
+    } else if (edit && ready && (edit.over !== front || edit.seen !== project)) {
+      setEdit({ ...edit, over: front, seen: project })
     }
-  }, [moved, edit, ready, front, project.revision]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [moved, edit, ready, front, project]) // eslint-disable-line react-hooks/exhaustive-deps
   const corners = tool === 'rectangle' && vertices.length === 2
     ? rectangle(vertices[0], vertices[1]) : vertices
   const closed = !tool && vertices.length > 2
@@ -602,27 +606,27 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     } else setVertices((all) => [...all, point])
   }
 
-  /** Make a change to what was on screen at `revision`. If something has changed since, without this page having
+  /** Make a change to what was on screen, as in `seen`. `what` would not be done otherwise. If something has changed since, without this page having
    * heard, the server refuses. Then show the change, which keeps an outline over the same cells or stops it. */
   const upToDate = async (
-    revision: number, action: (revision: number) => Promise<Project>, strict = false,
+    seen: Project, what: string, action: (revision: number) => Promise<Project>, care?: Care,
   ): Promise<Project | null> => {
     try {
-      return await submit(revision, action, strict)
+      return await submit(seen, action, care)
     } catch (reason) {
       if (!(reason instanceof Outdated)) throw reason
       onProject(reason.project)
       // The dialog for typing spots stays open, and shows this itself.
       if (spots) throw reason
       setSaving(false)
-      onError(reason.message)
+      onError(`${what}. ${reason.message}`)
       return null
     }
   }
 
-  const tryTo = (action: (revision: number) => Promise<Project>) => {
+  const tryTo = (what: string, action: (revision: number) => Promise<Project>, about?: Care['about']) => {
     onError(null)
-    upToDate(project.revision, action).then((next) => next && onProject(next), (reason) => onError(describeError(reason)))
+    upToDate(project, what, action, { about }).then((next) => next && onProject(next), (reason) => onError(describeError(reason)))
   }
 
   const editShape = (chosen: Gate) => {
@@ -651,7 +655,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const editDrawing = (name: string) => {
     const drawing = project.drawings[name]!
     stop()
-    if (drawing.kind === 'spots') setSpots({ name, spots: drawing.parts.flat() })
+    if (drawing.kind === 'spots') onSpots(spotsDraft(project, name, drawing.parts.flat()))
     else {
       drawOnTissue()
       bind(`adjusting ${name}`, [X, Y], { saved: savedDrawing(project, name) })
@@ -665,7 +669,9 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const keepDrawing = async (name: string, kind: 'spots' | 'outlines', drawn: number[][][], known: string | null) => {
     if (project.drawings[name] && name !== known && !window.confirm(`Replace ${name}?`)) return false
     const colour = project.drawings[known ?? name]?.colour ?? ''
-    const next = await upToDate(edit?.revision ?? project.revision, (revision) => saveDrawing(name, { kind, parts: drawn, colour, revision }), edit !== null)
+    const next = await upToDate(edit?.seen ?? project, `${name} was not saved`, (revision) => saveDrawing(name, { kind, parts: drawn, colour, revision }), {
+      about: { samples: edit ? ids : [], drawings: [name] }, after: edit ? 'untouched' : 'edits',
+    })
     if (!next) return false
     stop()
     onProject(next)
@@ -680,7 +686,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       for (const sample of samples) {
         const own = sample.surfaces.find((x) => x.name === name)
         if (!own) continue
-        const next = await upToDate(project.revision, (revision) =>
+        const next = await upToDate(project, `${name} was not changed`, (revision) =>
           editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...look, revision }))
         if (!next) return false
         onProject(next)
@@ -704,6 +710,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       items: [
         ...(colourModel ? [...colourModel.names.map((name, i) => ({ name, colour: colourModel.colours[i] })), { name: 'None', colour: noRegion }] : []),
         ...legend,
+        ...samples.flatMap((s) => s.always).flatMap((text) => text.match(/.{1,60}(\s|$)/g) ?? []).map((name) => ({ name, colour: '' })),
       ],
     }
     savePicture('CytoMAP plot', kind, sharedDeck.current, axes.current, dark, legendKey)
@@ -762,10 +769,12 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     /** Each series has its own ranking, so a cell in several has no single density. */
     const ranked = loaded!.colour === DENSITY ? colourAt : -1
     let blank = false
+    const checks = samples.some((s) => s.always.length)
     const write = (series: string, item: Item, at: number, several = false) => lines.push([
       quote(series), item.rows[at] + 1,
       ...item.columns.map((c, i) => (Number.isFinite(c[at]) && !(several && i === ranked) ? c[at] : '')),
       ...(once ? [] : [hasPlace(item, at) ? 'Yes' : 'No']),
+      ...(checks ? [quote(chosenSamples(project, [item.sample]).flatMap((s) => s.always).join('; '))] : []),
     ].join(','))
     for (const sample of new Set(visible.map((l) => l.sample))) {
       const own = visible.filter((l) => l.sample === sample)
@@ -789,7 +798,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     }
     const named = loaded!.titles.map((title, i) =>
       (blank && i === ranked ? `${title} (blank for cells in several series, which have one in each)` : title))
-    lines[0] = ['Series', 'Row in sample', ...named, ...(once ? [] : ['On the plot'])].map(quote).join(',')
+    lines[0] = ['Series', 'Row in sample', ...named, ...(once ? [] : ['On the plot']), ...(checks ? ['Check'] : [])].map(quote).join(',')
     saveText(once ? `CytoMAP plotted ${what}.csv` : 'CytoMAP rows of each series.csv', lines.join('\n'))
   }
 
@@ -841,7 +850,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                     onEdit={() => editShape(drawn!)}
                     onRename={() => {
                       const name = window.prompt(`New name for ${path.at(-1)} in ${samples.length === 1 ? samples[0].name : `${samples.length} samples`}`, path.at(-1))
-                      if (name) tryTo((revision) => renameGate(samples.map((s) => s.id), path, name, revision))
+                      if (name) tryTo(`${path.at(-1)} was not renamed ${name}`, (revision) => renameGate(ids, path, name, revision), { samples: ids })
                     }}
                     onRemove={() => {
                       // Some may be in only one of the samples, and so not in the list here.
@@ -853,7 +862,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                       if (inner.length > 10) all.push(`${inner.length - 10} more`)
                       const more = inner.length ? `, and everything inside it: ${all.join(', ')}` : ''
                       if (window.confirm(`Remove ${path.at(-1)} from ${samples.length === 1 ? samples[0].name : `${samples.length} samples`}${more}? The cells are kept.`))
-                        tryTo((revision) => removeGate(samples.map((s) => s.id), path, revision))
+                        tryTo(`${path.at(-1)} was not removed`, (revision) => removeGate(ids, path, revision), { samples: ids })
                     }}
                   />
                 </li>
@@ -1112,10 +1121,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 <span className="tools">
                   <ColourInput
                     label={`Colour of ${name}`} value={own.colour || OUTLINE_COLOUR}
-                    onChange={(colour) => tryTo((revision) => saveDrawing(name, { ...own, colour, revision }))}
+                    onChange={(colour) => tryTo(`${name} was not changed`, (revision) => saveDrawing(name, { ...own, colour, revision }), { drawings: [name] })}
                   />
                   <button aria-label={`Edit ${name}`} title="Edit" onClick={() => editDrawing(name)}>✎</button>
-                  <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo((revision) => removeDrawing(name, revision))}>✕</button>
+                  <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo(`${name} was not removed`, (revision) => removeDrawing(name, revision), { drawings: [name] })}>✕</button>
                 </span>
               )
             }}
@@ -1125,7 +1134,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           <div className="buttons">
             <button onClick={() => begin('spots')}>Draw spots</button>
             <button onClick={() => begin('outlines')}>Draw outlines</button>
-            <button onClick={() => { stop(); setSpots({ name: '', spots: [] }) }}>Type spots…</button>
+            <button onClick={() => { stop(); onSpots(spotsDraft(project, '', [])) }}>Type spots…</button>
           </div>
           <h3>Microscope image</h3>
           <ImagePanel onChange={setImage} onWaiting={setImageWaiting} />
@@ -1156,7 +1165,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 <button onClick={() => { setParts([...parts, vertices]); setVertices([]); setTool('outlines') }}>Add another</button>
               )}
               {tool === 'spots' && vertices.length > 0 && (
-                <button onClick={() => { setSpots({ name: '', spots: vertices }); stop() }}>Edit positions…</button>
+                <button onClick={() => { onSpots(spotsDraft(project, '', vertices)); stop() }}>Edit positions…</button>
               )}
               {tool && vertices.length > 0 && <button onClick={() => setVertices(vertices.slice(0, -1))}>Undo</button>}
               {(closed || tool === 'spots' || tool === 'outlines') && (
@@ -1201,8 +1210,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             />
           )
         })}
-        {samples.filter((s) => loaded && [...loaded.axes, loaded.colour, loaded.filterBy].some((id) => unsureOf(s, id)))
-          .flatMap((s) => s.warnings).map((warning) => <p key={warning} role="note" className="notes">{warning}</p>)}
+        {(loaded ? samples : []).flatMap((s) => ([...loaded!.axes, loaded!.colour, loaded!.filterBy].some((id) => unsureOf(s, id)) ? s.warnings : s.always))
+          .map((warning) => <p key={warning} role="note" className="notes">{warning}</p>)}
         <div className="plot" ref={holder} data-ready={ready || undefined}>
           {complete && box.width > 0 && (
             <PlotCanvas
@@ -1273,14 +1282,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       </div>
       {spots && (
         <SpotsDialog
-          {...spots} saved={project.drawings[spots.name]?.parts.flat()} onClose={() => setSpots(null)}
-          onSave={async (name, typed) => { if (await keepDrawing(name, 'spots', [typed], spots.name || null)) setSpots(null) }}
+          draft={spots} saved={project.drawings[spots.editing]?.parts.flat()} project={project} onChange={onSpots} onClose={() => onSpots(null)}
+          onSave={async (name, typed) => { if (await keepDrawing(name, 'spots', [typed], spots.editing || null)) onSpots(null) }}
         />
       )}
       {saving && (
         <SaveDialog
           title={drawingOnly ? 'Save drawing' : data === 'cells' ? 'Save as a cell type' : 'Save as a region'}
-          initial={redrawing ?? editing?.at(-1) ?? ''}
+          initial={naming || (redrawing ?? editing?.at(-1) ?? '')}
           about={[
             drawingOnly ? 'Used for measuring distances in every sample.'
               : data === 'cells'
@@ -1292,6 +1301,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           problem={!drawingOnly && typeof inside === 'string' ? `CytoMAP could not count the ${what} inside: ${inside}` : undefined}
           onClose={() => setSaving(false)}
           onSave={async (name) => {
+            setNaming(name)
             if (drawingOnly) {
               const kind = tool === 'spots' ? 'spots' : 'outlines'
               const drawn = kind === 'spots' ? [vertices] : [...parts, ...(vertices.length > 2 ? [vertices] : [])]
@@ -1307,8 +1317,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 + 'To keep it there, cancel and choose another name.' : ''
               if (exists && name !== editing?.at(-1) && !window.confirm(`Replace ${name}?${also}`)) return
               const { samples: chosen } = edit!
-              const next = await upToDate(edit!.revision, (revision) =>
-                saveGate({ ...gate, samples: chosen, name, replace: exists, revision }), true)
+              const next = await upToDate(edit!.seen, `${name} was not saved`, (revision) =>
+                saveGate({ ...gate, samples: chosen, name, replace: exists, revision }), {
+                about: { samples: data === 'cells' ? chosen : project.samples.map((s) => s.id), models: data === 'cells' ? [] : [name] }, after: 'untouched',
+              })
               if (!next) return
               // Finish before hearing about the change, which would stop it.
               stop()

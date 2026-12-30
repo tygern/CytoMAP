@@ -1,10 +1,11 @@
 import Plotly from 'plotly.js-dist-min'
 import { useEffect, useRef, useState } from 'react'
+import { workspaceName, type Source } from './edits'
 import { cancelJob, fetchTable, type Job, type Result } from './api'
 import { NumberInput, Toggle } from './widgets'
 
 /** `from` is the workspace that it was made from, if another has been opened since. */
-export function JobView({ job, from }: { job: Job; from?: string }) {
+export function JobView({ job, from }: { job: Job; from?: Source }) {
   if (job.status === 'running') {
     return (
       <div className="running">
@@ -26,13 +27,13 @@ export function JobView({ job, from }: { job: Job; from?: string }) {
   return <ResultView job={job} result={job.result} from={from} />
 }
 
-function ResultView({ job, result, from }: { job: Job; result: Result; from?: string }) {
+function ResultView({ job, result, from }: { job: Job; result: Result; from?: Source }) {
   const empty = !result.figures.length && !result.tables.length && !result.notes.length
   // CytoMAP keeps only the latest results, so keep whole tables here for as long as this one is open.
   const [files, setFiles] = useState<({ url: string; name: string } | null)[]>([])
   const count = result.tables.length
   /** For the names of saved files. */
-  const prefix = from === undefined ? '' : `Earlier workspace ${from} - `
+  const prefix = from === undefined ? '' : `Earlier workspace ${workspaceName(from)} - `
   useEffect(() => {
     let current = true
     const made: string[] = []
@@ -49,7 +50,7 @@ function ResultView({ job, result, from }: { job: Job; result: Result; from?: st
   return (
     <div className="results">
       <h2>{job.title}</h2>
-      {from !== undefined && <p role="note" className="notes">This is from an earlier workspace, {from}, and not from the one that is open now.</p>}
+      {from !== undefined && <p role="note" className="notes">This is from an earlier workspace, {workspaceName(from)}{from.unsaved && ', with changes that were not saved then'}. It is not from the one that is open now.</p>}
       {result.notes.length > 0 && <ul className="notes">{result.notes.map((n) => <li key={n}>{n}</li>)}</ul>}
       {empty && <p>Done.</p>}
       <div className="figures">

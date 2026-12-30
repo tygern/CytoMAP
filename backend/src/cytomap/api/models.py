@@ -59,6 +59,8 @@ class ModelInfo(BaseModel):
     """Whether it can be applied to other samples."""
     outdated: str
     """Why it must be found or drawn again before relying on it, or empty."""
+    version: str
+    """Differs if it was found again and would find other regions."""
 
 
 class DrawingInfo(BaseModel):
@@ -83,10 +85,17 @@ class SampleInfo(BaseModel):
     warnings: list[str]
     """What to know before relying on its values."""
     unchecked: list[str]
-    """The channels that those warnings are about."""
+    """The channels that some of those warnings are about."""
+    always: list[str]
+    """Those of the warnings that may matter whatever is used."""
     contents: int
     """Goes up when its cells, cell types, regions or surfaces change, which may not show in the
     rest, such as when cells move."""
+
+
+class NoteInfo(BaseModel):
+    id: str
+    text: str
 
 
 class ProjectInfo(BaseModel):
@@ -97,7 +106,7 @@ class ProjectInfo(BaseModel):
     samples: list[SampleInfo]
     warnings: list[str]
     """What to know about the change that was just made."""
-    notes: list[str]
+    notes: list[NoteInfo]
     """What to know about the files that this came from, until somebody dismisses it."""
     models: list[ModelInfo]
     drawings: dict[str, DrawingInfo]
@@ -130,7 +139,7 @@ class AddRequest(PathRequest, Edit):
 
 
 class NotesRequest(BaseModel):
-    notes: list[str]
+    ids: list[str]
     """The ones that somebody has seen."""
 
 
@@ -291,6 +300,15 @@ class ResultInfo(BaseModel):
     changed: bool
 
 
+class SourceInfo(BaseModel):
+    """The workspace that something was made from, as it was then."""
+
+    instance: str
+    path: str | None
+    unsaved: bool
+    """Whether the file did not have everything that was used."""
+
+
 class JobInfo(BaseModel):
     id: int
     title: str
@@ -298,6 +316,7 @@ class JobInfo(BaseModel):
     fraction: float
     message: str
     result: ResultInfo | None
+    source: SourceInfo
 
 
 class ImageChannelInfo(BaseModel):

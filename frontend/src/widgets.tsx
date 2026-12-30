@@ -140,7 +140,7 @@ export function SavedInput({ value, save, label, placeholder, number, onTyped }:
     setRefused(false)
     onTyped?.(text)
   }
-  const matches = typed !== null && (typed === value || (number === true && typed.trim() !== '' && Number(typed) === Number(value)))
+  const matches = typed !== null && (typed === value || (number === true && [typed, value].every((text) => text.trim() !== '') && Number(typed) === Number(value)))
   useEffect(() => {
     // Somebody else saved the same.
     if (refused && matches) type(null)

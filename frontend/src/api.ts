@@ -95,8 +95,8 @@ export const saveProject = async (body: Schemas['SaveRequest']): Promise<Project
   (await post('/api/project/save', body)).json()
 
 /** Stop showing notes that somebody has seen. */
-export const dismissNotes = async (notes: string[]): Promise<Project> =>
-  (await post('/api/project/notes/dismiss', { notes })).json()
+export const dismissNotes = async (ids: string[]): Promise<Project> =>
+  (await post('/api/project/notes/dismiss', { ids })).json()
 
 export const listFolder = async (path?: string, signal?: AbortSignal): Promise<FolderListing> =>
   (await request(`/api/files${path ? `?${new URLSearchParams({ path })}` : ''}`, { signal })).json()

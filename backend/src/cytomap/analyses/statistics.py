@@ -1373,11 +1373,20 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
     )
     result.notes[:] = dict.fromkeys(result.notes)  # The same one can be plotted and arranged by.
     logged = options.scale == "Log" and can_log(kinds, result.notes)
+    kinds = [str(counts)] * bool(options.sort_types)
+    kinds += [str(options.intensities)] * bool(options.sort_channels)
+    log_order = options.scale == "Log" and options.log_order
+    if log_order and not can_log(kinds, []):
+        log_order = False
+        result.notes.append(
+            "The values to arrange by can be negative, or are only ever yes or no, so logarithms "
+            "were not used to arrange them"
+        )
     how = "All samples together" if options.layout == "All samples together" else "Each sample"
     for title, indices in sample_groups(samples, how):
         rows = np.isin(shown.sample_of_row, indices)
         by = order.values
-        if logged and options.log_order:
+        if log_order:
             by = _log_with_zeros(by, rows)
         known = np.isfinite(by).all(axis=1)
         if empty := sum(int((~filled[i]).sum()) for i in indices):

@@ -70,8 +70,9 @@ def main(data: Path, out: Path, image: Path) -> None:
 
     print("Surfaces")
     cells, points = samples[0].positions(), read("surface-points")
-    inside = read("surfaces-inside").astype(bool)
-    for i, (radius, piece, hole, deep, size, edge) in enumerate(read("surfaces")):
+    inside, tried = read("surfaces-inside"), read("surfaces")
+    report("surfaces: settings tried", [12, 12], [len(tried), inside.shape[1]])
+    for i, (radius, piece, hole, deep, size, edge) in enumerate(tried):
         n = 3 if deep else 2
         what = f"{n}D, radius {radius:g}, pieces over {piece:g}, holes up to {hole:g}"
         try:
@@ -100,6 +101,11 @@ def main(data: Path, out: Path, image: Path) -> None:
         done = run("Ripley's clustering", cell_types=gates, start=5, stop=105, steps=25, repeats=0,
                    window=window, surface="Tissue" if area == "Tissue" else "")  # fmt: skip
         table = pd.DataFrame(done.tables[0].rows, columns=done.tables[0].columns)
+        # Each type should have every sample, in order, with the same distances.
+        for path, own in table.groupby("Cell type"):
+            wanted = np.repeat([s.name for s in samples], len(own) // len(samples))
+            right = np.array_equal(own["Sample"].to_numpy(), wanted)
+            report(f"{path}, {window.lower()}: every sample in order", [1], [right])
         lines = pd.read_csv(out / f"ripley-{area}.csv", header=None)
         # It writes the type from Type1CD3.csv as All/1CD3. Its window loses the last type if there
         # are as many as samples.

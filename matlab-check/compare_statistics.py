@@ -255,7 +255,16 @@ def main(data: Path, out: Path, radius: float) -> None:
             saved = len(list(out.glob(f"correlation-{label}-{method}-map*.csv")))
             what = f"{method}, {label.lower()}"
             report(f"{what}: number of maps", [expected] * 2, [saved, min(len(done), expected)])
-            for number, (title, table) in enumerate(list(done.items())[:expected], 1):
+            chosen_maps = list(done.items())[:expected]
+            if label == "Individual":  # Each sample has its own, in order.
+                each = expected // len(samples)
+                owners = [s.name for s in samples for _ in range(each)]
+                right = [
+                    title.startswith(f"{owner}, ") and " minus " not in title
+                    for owner, (title, _) in zip(owners, chosen_maps, strict=False)
+                ]
+                report(f"{what}: whose maps", [1] * expected, right)
+            for number, (title, table) in enumerate(chosen_maps, 1):
                 theirs = read(f"correlation-{label}-{method}-map{number}")
                 mine = table.iloc[:, 1:].to_numpy(float)
                 known, within = "", np.inf

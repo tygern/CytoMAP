@@ -13,7 +13,6 @@ import numpy as np
 
 from cytomap.core.model import Model
 from cytomap.core.provenance import (
-    PARENTS,
     mark_outdated,
     parents,
     rename_inputs,
@@ -38,6 +37,22 @@ class Conflict(Exception):
         """Whether to go ahead if they ask for the file to be replaced."""
 
 
+@dataclass(frozen=True)
+class Note:
+    """Something to know about the files that the samples came from. Two can say the same."""
+
+    text: str
+    id: str = field(default_factory=lambda: uuid4().hex)
+
+
+def call_it(name: str, before: str, note: str) -> str:
+    """A note about a sample, which starts with the name that it had, using its name now."""
+    if name == before:
+        return note
+    rest = note.removeprefix(before)
+    return name + rest if rest.startswith((": ", " is ")) else f"{name}: {note}"
+
+
 @dataclass
 class Draft:
     """A copy to work on, which nobody else sees until it is committed."""
@@ -59,8 +74,8 @@ class Project:
         self.revision = 0
         self.instance = uuid4().hex
         """Changes when another workspace is opened, but not when one is added to this."""
-        self.notes: list[str] = []
-        """What to know about the files that this came from, until somebody dismisses it."""
+        self.notes: list[Note] = []
+        """Kept until somebody dismisses them."""
         self._on_disk: object = None
         """What the file held when it was last opened or saved here."""
         self._views: dict[int, tuple[int, Sample]] = {}
@@ -74,6 +89,11 @@ class Project:
                 self.samples[self._next_id] = sample
                 self._next_id += 1
                 self.changed()
+
+    def keep(self, notes: Iterable[str]) -> None:
+        """Go on showing these until somebody dismisses them."""
+        with self.lock:
+            self.notes = [*self.notes, *map(Note, notes)]
 
     def remove(self, sample_id: int) -> None:
         with self.lock:
@@ -199,8 +219,9 @@ class Project:
             self.instance = uuid4().hex
             self.unsaved = False
         stale = [m.warning for m in contents.models.values() if m.outdated and contents.older]
-        self.notes = _update_notes(path, [*contents.notes, *stale]) + _sample_warnings(contents)
-        return list(self.notes)
+        notes = _update_notes(path, [*contents.notes, *stale]) + _sample_warnings(contents)
+        self.notes = [Note(text) for text in notes]
+        return notes
 
     def combine(
         self, path: Path, check: Callable[["Project"], object] = lambda new: None
@@ -242,6 +263,8 @@ class Project:
             sample.id = fresh.get(sample.id, sample.id)
         for model in contents.models.values():
             model.trained_on = {fresh.get(k, k): v for k, v in model.trained_on.items()}
+            model.trained_from = {fresh.get(k, k): v for k, v in model.trained_from.items()}
+            model.renamed = {fresh.get(k, k): v for k, v in model.renamed.items()}
 
     def _renamed(self, contents: workspace.Contents) -> tuple[dict[str, Model], list[str]]:
         """Give incoming regions names that nothing else has, wherever those names are used."""
@@ -265,9 +288,9 @@ class Project:
         renamed = names | absent
 
         def moved(used: Input) -> Input:
-            if used.kind != "label":
+            if used.kind != "label" or used.name[0] not in renamed:
                 return used
-            return used._replace(name=(renamed.get(used.name[0], used.name[0]),))
+            return used._replace(name=(renamed[used.name[0]],))
 
         for sample in contents.samples:
             rename_inputs(sample, moved)
@@ -277,13 +300,7 @@ class Project:
         for model in incoming.values():
             model.name = names[model.name]
             model.came_from = {renamed.get(k, k): v for k, v in model.came_from.items()}
-            rename_used(model, {"label"}, renamed)
-            for key in PARENTS:
-                used = model.options.get(key)
-                if isinstance(used, str):
-                    model.options[key] = renamed.get(used, used)
-                elif isinstance(used, list):
-                    model.options[key] = [renamed.get(name, name) for name in used]
+            rename_used(model, moved)
         notes = [f"{old} was added as {new}" for old, new in names.items() if old != new]
         notes += [model.warning for model in incoming.values() if model.outdated]
         return {model.name: model for model in incoming.values()}, notes
@@ -391,11 +408,13 @@ def copy_columns(sample: Sample) -> Sample:
             labels=dict(table.labels),
             origins=dict(table.origins),
             unchecked=set(table.unchecked),
+            runs=dict(table.runs),
             **extra,
         )
 
     copied = own(sample)
     copied.shapes, copied.surfaces = dict(sample.shapes), dict(sample.surfaces)
+    copied.notes = list(sample.notes)
     copied.neighbourhoods = {scan: own(table) for scan, table in sample.neighbourhoods.items()}
     return copied
 

@@ -54,8 +54,13 @@ await write('B', 'Other', 'X,Y,CD8', ['0,0,1', '0,0,2'])
 try {
   await withApp([], async (page) => {
     const questions = []
-
-    page.on('dialog', async (d) => { if (d.type() !== 'beforeunload') questions.push(d.message()); await d.accept() })
+    /** What to say to questions. Text is typed in. */
+    let answer = true
+    page.on('dialog', async (d) => {
+      if (d.type() === 'beforeunload') return d.accept()
+      questions.push(d.message())
+      return answer === false ? d.dismiss() : d.accept(answer === true ? undefined : answer)
+    })
     const pane = page.locator('.pane:visible')
     const dialog = page.getByRole('dialog')
     const button = (name) => pane.getByRole('button', { name, exact: true })
@@ -91,6 +96,18 @@ try {
       })
       return { bodies, waiting, release, done: () => page.unroute(url) }
     }
+    /** Keep back news that analyses have finished. */
+    const hush = async () => {
+      let quiet = true
+      const url = '**/api/jobs/*'
+      await page.route(url, async (route) => {
+        const response = await route.fetch()
+        const job = await response.json()
+        await route.fulfill({ response, json: quiet ? { ...job, status: 'running', result: null } : job })
+      })
+      return async () => { quiet = false; await page.unroute(url) }
+    }
+    const idle = () => until('it finishes', async () => (await project()).job === null)
     const until = async (what, check) => {
       for (let i = 0; !await check(); i++) { assert.ok(i < 100, what); await page.waitForTimeout(50) }
     }
@@ -162,6 +179,14 @@ try {
     await unit('A').fill('1')
     await unit('A').press('Enter')
     await until('it is saved', async () => (await project()).samples[0].microns === 1)
+    // Nothing typed is not the same as zero
+    const value = dialog.getByLabel('Value of A')
+    for (const [typed, saved] of [['0', 0], ['', null], ['0', 0]]) {
+      await value.fill(typed)
+      await value.press('Enter')
+      await until(`${typed} is saved`, async () => (await project()).samples[0].annotation === saved)
+      assert.equal(await value.inputValue(), typed)
+    }
     await page.keyboard.press('Escape')
     await closed()
     assert.deepEqual(questions, [])
@@ -237,20 +262,76 @@ try {
     assert.deepEqual((await csv()).map((l) => l[1]), before)
     step('limits on regions are checked')
 
+    // An analysis does not rely on what another from this window has just changed, before anybody has seen it
+    const cluster = async () => {
+      const fields = await form('Neighbourhoods and regions', 'Find regions or clusters')
+      await samplesOf(fields)('B').uncheck()
+      await fields.getByRole('group', { name: 'Channels' }).getByRole('checkbox', { name: 'M', exact: true }).check()
+      await fields.getByLabel('Method').selectOption('k-means')
+      await fields.getByLabel('How many regions').selectOption('Choose myself')
+      await fields.getByLabel('Number of regions').fill('2')
+      await fields.getByRole('textbox', { name: 'Name for the result' }).fill('Subset')
+      return fields
+    }
+    await cluster()
+    await button('Run').click()
+    await pane.locator('.results').waitFor()
+    await button('Change settings').click()
+    await pane.getByRole('checkbox', { name: /^Replace/ }).check()
+    const share = await form('Statistics', 'Region prevalence against sample values')
+    await share.getByLabel('Model', { exact: true }).selectOption('Classes')
+    await share.getByLabel('Divide by these regions').fill('1')
+    const reuse = await form('Neighbourhoods and regions', 'Use earlier regions on other samples')
+    await reuse.getByLabel('Model', { exact: true }).selectOption('Subset')
+    await samplesOf(reuse)('A').uncheck()
+    let tell = await hush()
+    await button('Run').click()
+    await pane.locator('.running').waitFor()
+    await idle()
+    answer = false
+    await page.getByRole('tab', { name: 'Find regions or clusters' }).click()
+    await button('Run').click()
+    await until('it asks', () => questions.length)
+    answer = true
+    assert.match(questions.pop(), /^Replace Subset\? It will also be removed from B/)
+    assert.ok((await project()).samples[1].labels.includes('Subset'))
+    const naming = await form('Neighbourhoods and regions', 'Name, colour and combine regions')
+    await naming.getByLabel('Model', { exact: true }).selectOption('Halves')
+    await naming.getByLabel('Name 1').fill('Low')
+    await naming.getByLabel('Name 2').fill('High')
+    await naming.getByRole('textbox', { name: 'Name for the result' }).fill('Classes')
+    await naming.getByRole('checkbox', { name: /^Replace/ }).check()
+    await button('Run').click()
+    await pane.locator('.running').waitFor()
+    await idle()
+    await page.getByRole('tab', { name: 'Region prevalence' }).click()
+    await button('Run').click()
+    await share.getByText(/^Nothing was run, because .*the regions of Classes changed from High, Low to Low, High/).waitFor()
+    await share.getByText('Now: 1 Low, 2 High').waitFor()
+    // A change to something else that it does not use does not stop it
+    await button('I have checked the numbers').click()
+    await tell()
+    await button('Run').click()
+    await pane.locator('.results').waitFor()
+    step('analyses do not trust what nobody has seen')
+
     // Values that may be wrong say so on the plot and in what is saved from it
     await page.route('**/api/project', async (route) => {
       const response = await route.fetch()
       const now = await response.json()
-      Object.assign(now.samples[0], { unchecked: ['M'], warnings: ['A: M came from an earlier version'] })
+      Object.assign(now.samples[0], { unchecked: ['M'], warnings: ['A: M came from an earlier version', 'A: a guess'], always: ['A: a guess'] })
       await route.fulfill({ response, json: now })
     })
     await page.reload()
     await loaded()
     assert.equal(await pane.getByText('M came from an earlier version').count(), 0)
+    await pane.getByText('A: a guess').waitFor()
     await pane.getByLabel('Vertical axis').selectOption({ label: 'M' })
     await pane.getByText('A: M came from an earlier version').waitFor()
     await loaded()
-    assert.match((await csv())[0].at(-1), /^M \(undefined values may have been counted as 0 or 1\)/)
+    const checked = await csv()
+    assert.deepEqual([checked[0].at(-1), checked[1].at(-1)], ['Check', 'A: a guess'])
+    assert.match(checked[0].at(-2), /^M \(undefined values may have been counted as 0 or 1\)/)
     await page.unroute('**/api/project')
 
     // Saving writes what was on screen. Changes of one's own do not get in the way, even an analysis that just finished
@@ -264,20 +345,13 @@ try {
     await loaded()
     const move = await form('Samples', 'Rotate or move positions')
     await move.getByLabel('Then add to X').fill('5')
-    // Nobody hears that this has finished
-    let quiet = true
-    await page.route('**/api/jobs/*', async (route) => {
-      const response = await route.fetch()
-      const job = await response.json()
-      await route.fulfill({ response, json: quiet ? { ...job, status: 'running', result: null } : job })
-    })
+    tell = await hush()
     await move.getByRole('button', { name: 'Run', exact: true }).click()
     await pane.locator('.running').waitFor()
-    await until('it finishes', async () => (await project()).job === null)
+    await idle()
     await save('Control')
     await closed()
-    quiet = false
-    await page.unroute('**/api/jobs/*')
+    await tell()
     await pane.locator('.results').waitFor()
     // The same again after quick changes, and then somebody else's
     await table.click()
@@ -299,16 +373,106 @@ try {
     await closed()
     step('saving writes what was on screen')
 
+    // Fast work in one window, with answers that arrive late and out of order, ends as it was meant to
+    let seed = 1
+    const late = () => { seed = (seed * 16807) % 2147483647; return seed % 250 }
+    await page.route('**/api/**', async (route) => {
+      const response = await route.fetch().catch(() => null)
+      await new Promise((next) => { setTimeout(next, late()) })
+      await (response ? route.fulfill({ response }) : route.abort()).catch(() => {})
+    })
+    await page.getByRole('tab', { name: /^Plot/ }).first().click()
+    const { length: asked } = questions
+    let low = 'Low'
+    for (const round of [1, 2, 3]) {
+      // Nothing here waits for an answer, except to find what the next step needs.
+      const fast = await form('Samples', 'Rotate or move positions')
+      await samplesOf(fast)('A').uncheck()
+      await fast.getByLabel('Then add to X').fill(String(round))
+      await button('Run').click()
+      await table.click()
+      await dialog.getByLabel('Group of A').fill(String(10 + round))
+      await dialog.getByLabel('Value of A').fill(String(round - 1))
+      await unit('A').fill(String(round))
+      await dialog.getByLabel('Name of B').fill(`B${round}`)
+      await dialog.getByLabel('Name of B').fill('B')
+      await dialog.getByLabel('Group of B').fill(String(20 + round))
+      await unit('B').fill('9')
+      await unit('B').press('Enter')
+      await unit('B').fill(String(2 * round))
+      await page.keyboard.press('Escape')
+      await closed()
+      await page.getByRole('tab', { name: /^Plot/ }).first().click()
+      answer = `Low${round}`
+      await pane.getByRole('combobox', { name: `Change ${low}` }).selectOption({ label: 'Rename…' })
+      await until('it asks for a name', () => questions.length === asked + round)
+      answer = true
+      low = `Low${round}`
+      await save('Mixed')
+      await closed()
+      const last = await form('Neighbourhoods and regions', 'Make neighbourhoods')
+      await samplesOf(last)('A').check()
+      await samplesOf(last)('B').check()
+      await last.getByLabel('Radius').fill(String(round))
+      await button('Run').click()
+      await pane.locator('.results').waitFor()
+      const now = await project()
+      const [a, b] = ['A', 'B'].map((name) => now.samples.find((s) => s.name === name))
+      assert.deepEqual([a.group, a.annotation, a.microns, a.name], [10 + round, round - 1, round, 'A'])
+      assert.deepEqual([b.group, b.microns, b.name], [20 + round, 2 * round, 'B'])
+      assert.deepEqual([a.raster.radius, b.raster.radius], [round, round])
+      assert.ok(a.gates.some((g) => g.path[0] === low) && !a.gates.some((g) => g.path[0] === 'Low'))
+      await table.click()
+      assert.deepEqual(
+        [await dialog.getByLabel('Group of A').inputValue(), await dialog.getByLabel('Value of A').inputValue(), await unit('B').inputValue()],
+        [a.group, a.annotation, b.microns].map(String),
+      )
+      await page.keyboard.press('Escape')
+      await closed()
+      assert.deepEqual(await page.getByRole('alert').allInnerTexts(), [])
+      await page.getByRole('tab', { name: /^Plot/ }).first().click()
+    }
+    assert.equal(questions.length, asked + 3)
+    await page.unrouteAll({ behavior: 'wait' })
+    step('fast work ends as it was meant to')
+    await save('Fresh')
+    await closed()
+
     // Results from before another workspace was opened elsewhere say where they are from
     const cells = await form('Statistics', 'Cellularity')
-    await cells.getByRole('checkbox', { name: 'Low', exact: true }).check()
+    await samplesOf(cells)('B').uncheck()
+    await cells.getByRole('checkbox', { name: low, exact: true }).check()
     await button('Run').click()
     await pane.locator('.results a[href^="blob:"]').first().waitFor({ state: 'attached' })
     const typed = await form('Neighbourhoods and regions', 'Make neighbourhoods')
     await typed.getByLabel('Radius').fill('7')
-    await behind('POST', '/api/project/open', { path: join(temporary, 'Control.cytomap'), discard: true })
+    const equation = await form('Cell types and channels', 'Make a channel from an equation')
+    await equation.getByLabel('Name for the new channel').fill('Q')
+    await equation.getByLabel('Equation', { exact: true }).fill('[M] > 5')
+    await equation.getByRole('checkbox', { name: /^Replace/ }).check()
+    await button('Run').click()
+    await pane.locator('.results').waitFor()
+    await button('Change settings').click()
+    // The result keeps the name that its workspace had, whatever it is called later
+    await save('Later')
+    await closed()
     await page.getByRole('tab', { name: /^Plot/ }).first().click()
-    await pane.getByLabel('Horizontal axis').selectOption({ label: 'M' })
+    await pane.locator('summary', { hasText: 'Surfaces, drawings and images' }).click()
+    await button('Type spots…').click()
+    const positions = dialog.getByRole('textbox', { name: 'Positions' })
+    await positions.fill('1, 2\n4, 3')
+    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('Centroids')
+    await behind('POST', '/api/project/open', { path: join(temporary, 'Control.cytomap'), discard: true })
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    // What was typed is still there, but only goes into this workspace if people choose that
+    await dialog.getByText('You typed these for an earlier workspace, Later').waitFor()
+    assert.equal(await positions.inputValue(), '1, 2\n4, 3')
+    assert.ok(await dialog.getByRole('button', { name: 'Save' }).isDisabled())
+    await dialog.getByRole('button', { name: 'Use them in this workspace' }).click()
+    assert.deepEqual((await project()).drawings, {})
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    await closed()
+    assert.deepEqual((await project()).drawings.Centroids.parts, [[[1, 2], [4, 3]]])
     await page.getByText('Another workspace, Control, was opened from another window').waitFor()
     await loaded()
     assert.equal(await pane.getByLabel('Horizontal axis').locator('option:checked').innerText(), 'X')
@@ -325,6 +489,13 @@ try {
     assert.equal(await typed.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { checked: true }).count(), 0)
     await button('Run').click()
     await typed.getByText('Choose at least one sample').waitFor()
+    // Starting again uses nothing from before, and nobody has agreed to replace anything here
+    await page.getByRole('tab', { name: 'Make a channel from an equation (earlier workspace: Fresh)' }).click()
+    await button('Start again').click()
+    assert.equal(await equation.getByLabel('Equation', { exact: true }).inputValue(), '')
+    assert.ok(!await equation.getByRole('checkbox', { name: /^Replace/ }).isChecked())
+    const another = await form('Cell types and channels', 'Make a channel from an equation')
+    assert.ok(!await another.getByRole('checkbox', { name: /^Replace/ }).isChecked())
     step('results say which workspace they are from')
   }, { expected: /409/ })
 } finally {

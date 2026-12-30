@@ -88,7 +88,11 @@ def _densities(data: DataType, settings: Mapping[str, Any]) -> set[str]:
     return {str(how) for how in used} & {Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY}
 
 
-def measures_in(sample: Sample, data: DataType, settings: Mapping[str, Any]) -> list[str]:
+type Measured = tuple[list[str], list[str], str]
+"""The ``measures``, ``runs`` and ``mode`` of a model."""
+
+
+def measured_in(sample: Sample, data: DataType, settings: Mapping[str, Any]) -> Measured:
     """What each channel or axis means in a sample. Two things can have the same name."""
     table = sample.table(data)
 
@@ -109,87 +113,236 @@ def measures_in(sample: Sample, data: DataType, settings: Mapping[str, Any]) -> 
         drawn = settings.get("axes") and name in {"/".join(path) for path in sample.gates}
         return "gate" if drawn else ""
 
-    return [measure(name) for name in names_used(settings)]
+    measures = [measure(name) for name in names_used(settings)]
+    runs = [
+        (table if kind == "own" else sample).runs.get(name, "") if kind in _WORDS else ""
+        for name, kind in zip(names_used(settings), measures, strict=True)
+    ]
+    mode = ""
+    if isinstance(table, Neighbourhoods):
+        inside = Normalisation.CORRECTED_DENSITY in _densities(data, settings)
+        mode = (table.mode or "Corrected") if inside else ""
+    return measures, runs, mode
 
 
-def mode_in(sample: Sample, data: DataType, settings: Mapping[str, Any]) -> str:
-    """How the parts of neighbourhoods inside the tissue were measured, if that was used."""
-    table = sample.table(data)
-    if not isinstance(table, Neighbourhoods):
-        return ""
-    used = Normalisation.CORRECTED_DENSITY in _densities(data, settings)
-    return (table.mode or "Corrected") if used else ""
-
-
-def check_measures(
+def check_measured(
     first: str,
-    names: list[str],
-    measures: list[str],
-    mode: str,
+    was: Measured,
     samples: Iterable[Sample],
     data: DataType,
     settings: Mapping[str, Any],
-) -> None:
-    """Refuse samples where the same names or densities mean something else than they did."""
+) -> list[str]:
+    """Refuse samples where the same names or densities mean something else than they did.
+
+    Returns notes about what cannot be known.
+    """
+    names, notes = names_used(settings), []
     for sample in samples:
-        now = measures_in(sample, data, settings)
-        for name, was, found in zip(names, measures, now, strict=False):
-            if was and found and was != found:
+        now = measured_in(sample, data, settings)
+        for name, before, found in zip(names, was[0], now[0], strict=False):
+            if before and found and before != found:
                 raise ValueError(
-                    f"{first} {_WORDS[was].format(name)}, but {sample.name} has "
+                    f"{first} {_WORDS[before].format(name)}, but {sample.name} has "
                     f"{_WORDS[found].format(name)}. Make {name} the same way there, or give one of "
                     "them another name and find the regions again"
                 )
-        found = mode_in(sample, data, settings)
-        if mode and found != mode:
+        for name, before, found in zip(names, was[1], now[1], strict=False):
+            if before != found:
+                raise ValueError(
+                    f"{first} {name} from another run than {sample.name} has, and the numbers of "
+                    "separate runs do not mean the same. Make it for all of the samples together, "
+                    "then find the regions again"
+                )
+            if found == "?":
+                notes.append(
+                    f"An earlier version did not keep which run {name} came from. If it was not "
+                    "made for all of these samples together, make it again and find the regions "
+                    "again, because the numbers of separate runs do not mean the same"
+                )
+        if was[2] and now[2] != was[2]:
             raise ValueError(
-                f"{first} densities in “{mode}” neighbourhoods, but {sample.name} has “{found}” "
+                f"{first} densities in “{was[2]}” neighbourhoods, but {sample.name} has “{now[2]}” "
                 "ones, which measure the space inside the tissue differently. Make its "
-                f"neighbourhoods again with “{mode}”, or find the regions again"
+                f"neighbourhoods again with “{was[2]}”, or find the regions again"
             )
+    return list(dict.fromkeys(notes))
 
 
-def rename_used(model: Model, kinds: Iterable[str], names: Mapping[str, str]) -> bool:
-    """Follow new names of what a model uses. Returns whether it used any of them."""
-    options, kinds, changed = model.options, set(kinds), {}
-    now = names_used(options)
-    for i, (name, measure) in enumerate(zip_longest(now, model.measures[: len(now)], fillvalue="")):
-        if measure in kinds and name in names:
-            now[i] = changed[name] = names[name]
+def _as_input(name: str, measure: str, data: DataType) -> Input:
+    if measure == "gate":
+        return Input("cells", "gate", tuple(name.split("/")))
+    if measure == "label":
+        return Input(data, "label", (name,))
+    return Input(data if measure == "own" else "cells", "channel", (name,))
+
+
+def uses(model: Model) -> list[Input]:
+    """The cell types, channels and axes of a model, by the names that it has for them."""
+    names = zip_longest(names_used(model.options), model.measures, fillvalue="")
+    types = [tuple(chosen["path"]) for chosen in model.options.get("cell_types") or []]
+    return [
+        *(Input("cells", "gate", path) for path in types),
+        *(_as_input(name, measure, model.data) for name, measure in names),
+    ]
+
+
+# New names
+
+
+def renaming(old: Input, new: Input) -> Callable[[Input], Input]:
+    """Gives something its new name, along with any cell types inside it."""
+
+    def path(name: tuple[str, ...]) -> tuple[str, ...]:
+        n = len(old.name)
+        return new.name + name[n:] if name[:n] == old.name else name
+
+    def moved(used: Input) -> Input:
+        if old.kind == "gate":
+            used = used._replace(among=tuple(map(path, used.among)))
+        same = (used.place, used.kind) == (old.place, old.kind)
+        return used._replace(name=path(used.name)) if same else used
+
+    return moved
+
+
+def rename_used(model: Model, moved: Callable[[Input], Input]) -> None:
+    """Change the names that a model has for what it uses."""
+    options = model.options
+    for chosen in options.get("cell_types") or []:
+        chosen["path"] = list(moved(Input("cells", "gate", tuple(chosen["path"]))).name)
+    old = names_used(options)
+    kinds = zip_longest(old, model.measures, fillvalue="")
+    now = ["/".join(moved(_as_input(n, kind, model.data)).name) for n, kind in kinds]
     if options.get("axes"):
         options["axes"] = now
-    else:
-        for chosen, name in zip(options.get("channels") or [], now, strict=True):
-            chosen["name"] = name
-    for old, new in changed.items():
-        if options.get("order_name") == old:
-            options["order_name"] = new
+    for chosen, name in zip(options.get("channels") or [], now, strict=False):
+        chosen["name"] = name
+    for was, name in zip(old, now, strict=False):
+        if options.get("order_name") == was:
+            options["order_name"] = name
         if options.get("order_equation"):
-            options["order_equation"] = options["order_equation"].replace(f"[{old}]", f"[{new}]")
-    return bool(changed)
+            options["order_equation"] = options["order_equation"].replace(f"[{was}]", f"[{name}]")
+
+    def parent(name: str) -> str:
+        return moved(Input(model.data, "label", (name,))).name[0]
+
+    for key in PARENTS:
+        if isinstance(named := options.get(key), str) and named:
+            options[key] = parent(named)
+        elif isinstance(named, list):
+            options[key] = [parent(name) for name in named]
+
+
+def follow(
+    models: Mapping[str, Model],
+    samples: Iterable[Sample],
+    changed: Iterable[Sample],
+    old: Input,
+    new: Input,
+) -> list[str]:
+    """Models go on using what was renamed in some samples, and use its new name if all agree.
+
+    Returns a note about those that cannot use it yet.
+    """
+    moved, back, waiting = renaming(old, new), renaming(new, old), []
+    for model in models.values():
+        renamed = dict(model.renamed)
+        for sample in changed:
+            if was := model.trained_from.get(sample.id):
+                now = {moved(used): content for used, content in was.items()}
+                model.trained_from = model.trained_from | {sample.id: now}
+            names = dict(renamed.get(sample.id, {}))
+            for used in uses(model):
+                here = names.get(used, used)
+                if here != moved(here) and _has(sample, moved(here)):
+                    names[used] = moved(here)
+            renamed[sample.id] = {used: here for used, here in names.items() if used != here}
+        model.renamed = {key: names for key, names in renamed.items() if names}
+    _agree(samples, models)
+    for model in models.values():
+        for sample in changed:
+            if any(back(here) != here for here in model.renamed.get(sample.id, {}).values()):
+                waiting.append(model.name)
+                break
+    if not waiting:
+        return []
+    kind = "cell type" if old.kind == "gate" else "channel"
+    return [
+        f"{', '.join(waiting)} still uses the {kind} called {'/'.join(old.name)}, because not "
+        "every sample has the new name for it"
+    ]
+
+
+def _agree(samples: Iterable[Sample], models: Mapping[str, Model]) -> None:
+    """Use new names in models once every sample that has the old thing calls it the same."""
+    samples = list(samples)
+    if not any(model.renamed for model in models.values()):
+        return
+    before = {name: model.signature for name, model in models.items()}
+    for model in models.values():
+        for used in {used for names in model.renamed.values() for used in names}:
+            here = {s.id: model.renamed.get(s.id, {}).get(used, used) for s in samples}
+            found = {here[s.id] for s in samples if _has(s, here[s.id])}
+            if len(found) != 1 or used in found:
+                continue
+            [new] = found
+            rename_used(model, renaming(used, new))
+            left = {
+                key: {old: name for old, name in names.items() if old != used}
+                for key, names in model.renamed.items()
+            }
+            model.renamed = {key: names for key, names in left.items() if names}
+    # A new name does not make regions different from what others came from.
+    same = [
+        (model, parent)
+        for model in models.values()
+        for parent, was in model.came_from.items()
+        if before.get(parent) == was
+    ]
+    for _ in models:
+        for model, parent in same:
+            model.came_from = model.came_from | {parent: models[parent].signature}
+
+
+def _has(sample: Sample, used: Input) -> bool:
+    if used.kind == "gate":
+        return used.name in sample.gates
+    if used.place == "cells":
+        return used.name[0] in sample.channels
+    table = sample.neighbourhoods.get(used.place)
+    return table is not None and used.name[0] in table.own
 
 
 # What regions in a table were found from
 
 
-_fingerprints: dict[tuple[int, str], tuple[Any, str]] = {}
+_fingerprints: dict[tuple[int, ...], tuple[Any, str]] = {}
 """Columns are replaced, never edited in place, so each needs to be read only once."""
 
 
-def _fingerprint(values: np.ndarray, kind: str) -> str:
-    key = (id(values), kind)
-    if (known := _fingerprints.get(key)) and known[0]() is values:
+def _fingerprint(kind: str, values: np.ndarray, *among: np.ndarray) -> str:
+    columns = (values, *among)
+    key = (*map(id, columns), ord(kind[0]))
+    if (known := _fingerprints.get(key)) and all(
+        ref() is column for ref, column in zip(known[0], columns, strict=True)
+    ):
         return known[1]
+    if among:
+        values = values[np.any([member > 0 for member in among], axis=0)]
     if kind == "channel":  # There are many ways to write a blank or 0.
         same = np.where(np.isnan(values), np.nan, values) + 0.0
     else:
         same = values.astype(np.bool_ if kind == "gate" else np.int32)
     found = hashlib.blake2b(same.tobytes(), digest_size=16).hexdigest()
-    _fingerprints[key] = weakref.ref(values, lambda _: _fingerprints.pop(key, None)), found
+
+    def gone(_: object) -> None:
+        _fingerprints.pop(key, None)
+
+    _fingerprints[key] = [weakref.ref(column, gone) for column in columns], found
     return found
 
 
-def _content(sample: Sample, used: Input) -> str:
+def content_of(sample: Sample, used: Input) -> str:
     """A fingerprint of what a sample holds now, or blank if it has no such thing."""
     if used == SCALE:
         return repr(float(sample.microns))
@@ -204,27 +357,26 @@ def _content(sample: Sample, used: Input) -> str:
     elif isinstance(table, Neighbourhoods):
         held = {**table.channels, CELL_COUNT: table.counts}
     values = held.get(used.name if used.kind == "gate" else used.name[0])
-    return "" if values is None else _fingerprint(values, used.kind)
+    if values is None or any(path not in sample.gates for path in used.among):
+        return ""
+    return _fingerprint(used.kind, values, *(sample.gates[path] for path in used.among))
 
 
 def inputs_of(sample: Sample, model: Model) -> Inputs:
     """Everything that finding these regions in a sample uses, whether or not it is there."""
-    data = model.data
-    used = [Input("cells", "gate", tuple(c["path"])) for c in model.options.get("cell_types") or []]
-    paths = {"/".join(path): path for path in sample.gates}
-    for name, measure in zip_longest(names_used(model.options), model.measures, fillvalue=""):
-        if measure == "gate":
-            used.append(Input("cells", "gate", paths.get(name, (name,))))
-        elif measure == "own":
-            used.append(Input(data, "channel", (name,)))
-        elif measure != "label":
-            used.append(Input("cells", "channel", (name,)))
-    used += [Input(data, "label", (name,)) for name in parents(model)]
+    data, renamed = model.data, model.renamed.get(sample.id, {})
+    own = [renamed.get(each, each) for each in uses(model) if each.kind != "label"]
+    if data == "cells":
+        # Values for cells of other types make no difference, not even to how these are normalised.
+        among = tuple(each.name for each in own if each.kind == "gate")
+        own = [e._replace(among=among) if e.kind == "channel" else e for e in own]
+    own += [Input(data, "label", (name,)) for name in parents(model)]
     if data != "cells":
-        used += [Input("cells", "channel", (axis,)) for axis in AXES]
+        own += [Input("cells", "channel", (axis,)) for axis in AXES]
     if densities_of(model):
-        used.append(SCALE)
-    return {each: _content(sample, each) for each in used}
+        own.append(SCALE)
+    chosen = sample.neighbourhoods[data].centres if data in sample.neighbourhoods else {}
+    return {each: content_of(sample, each) for each in own} | chosen
 
 
 def record(sample: Sample, model: Model, also: Inputs | None = None) -> None:
@@ -238,7 +390,17 @@ def record(sample: Sample, model: Model, also: Inputs | None = None) -> None:
     table.origins[model.name] = inputs | (also or {})
     if table is not sample and model.name in sample.labels:
         itself = Input(model.data, "label", (model.name,))
-        sample.origins[model.name] = table.origins[model.name] | {itself: _content(sample, itself)}
+        sample.origins[model.name] = table.origins[model.name] | {
+            itself: content_of(sample, itself)
+        }
+    if sample.id in model.trained_on and sample.id not in model.trained_from:
+        of_cells = lasting(table.origins[model.name])
+        model.trained_from = model.trained_from | {sample.id: of_cells}
+
+
+def lasting(inputs: Inputs) -> Inputs:
+    """What can still be compared after neighbourhoods are made again."""
+    return {u: was for u, was in inputs.items() if u.place == "cells" and u.kind != "label"}
 
 
 def set_regions(sample: Sample, model: Model, labels: np.ndarray) -> None:
@@ -251,22 +413,19 @@ def set_regions(sample: Sample, model: Model, labels: np.ndarray) -> None:
 
 
 def rename_inputs(sample: Sample, moved: Callable[[Input], Input]) -> None:
+    def follow(inputs: Inputs) -> Inputs:
+        return {moved(used): content for used, content in inputs.items()}
+
     for table in _tables(sample).values():
-        table.origins = {
-            name: {moved(used): content for used, content in inputs.items()}
-            for name, inputs in table.origins.items()
-        }
-
-
-def rename_column(sample: Sample, place: DataType, old: str, new: str) -> None:
-    was, now = Input(place, "channel", (old,)), Input(place, "channel", (new,))
-    rename_inputs(sample, lambda used: now if used == was else used)
+        table.origins = {name: follow(inputs) for name, inputs in table.origins.items()}
+        if isinstance(table, Neighbourhoods):
+            table.centres = follow(table.centres)
 
 
 def before_rows_change(sample: Sample) -> dict[str, Inputs]:
     """What regions of cells no longer match. The rest are blank. Give this to ``carry_over``."""
     return {
-        name: {used: "" if _content(sample, used) == was else was for used, was in inputs.items()}
+        name: {used: "" if content_of(sample, used) == was else was for used, was in inputs.items()}
         for name, inputs in sample.origins.items()
     }
 
@@ -279,7 +438,7 @@ def carry_over(sample: Sample, *before: dict[str, Inputs]) -> None:
         for held in before:
             for used, was in held.get(name, {}).items():
                 # Nothing can change any more in a column that was left out.
-                if was or (used not in found and (was := _content(sample, used))):
+                if was or (used not in found and (was := content_of(sample, used))):
                     found[used] = was
         if any(name in held for held in before):
             sample.origins[name] = found
@@ -288,9 +447,20 @@ def carry_over(sample: Sample, *before: dict[str, Inputs]) -> None:
 def settle(
     before: Mapping[int, Sample], after: Mapping[int, Sample], models: Mapping[str, Model]
 ) -> None:
-    """Record regions that an extension put in a table itself, and forget those that are gone."""
+    """Record regions that an extension put in a table itself, and forget those that are gone.
+
+    Cells may have been added to samples or left out of them. What matched models still does.
+    """
     for key, sample in after.items():
         was = _tables(before[key]) if key in before else {}
+        if key in before and len(before[key]) != len(sample):
+            for trained in models.values():
+                inputs = {
+                    used: content_of(sample, used) if content_of(before[key], used) == old else old
+                    for used, old in trained.trained_from.get(sample.id, {}).items()
+                }
+                if inputs:
+                    trained.trained_from = trained.trained_from | {sample.id: inputs}
         for data, table in _tables(sample).items():
             table.origins = {n: o for n, o in table.origins.items() if n in table.labels}
             for name, labels in table.labels.items():
@@ -304,7 +474,10 @@ def settle(
                     and not np.array_equal(old.labels[name], labels)
                 )
                 if name not in table.origins or replaced:
-                    model.measures = model.measures or measures_in(sample, data, model.options)
+                    if not model.measures:
+                        model.measures, model.runs, model.mode = measured_in(
+                            sample, data, model.options
+                        )
                     record(sample, model)
 
 
@@ -314,6 +487,7 @@ def settle(
 def remember(model: Model, samples: Iterable[Sample], models: Mapping[str, Model]) -> None:
     """Record the scales and models that a new model is being found from."""
     model.trained_on = {sample.id: sample.microns for sample in samples}
+    model.trained_from = {}
     model.came_from = {p: models[p].signature for p in parents(model) if p in models}
 
 
@@ -323,6 +497,15 @@ def mark_outdated(samples: Iterable[Sample], models: Mapping[str, Model]) -> lis
     Only finding or drawing regions again makes them current, by replacing the model.
     """
     samples = list(samples)
+    _agree(samples, models)
+    notes = []
+    for sample in samples:
+        for scan, scanned in sample.neighbourhoods.items():
+            changed = [u for u, was in scanned.centres.items() if content_of(sample, u) != was]
+            if changed and not scanned.outdated:
+                name = "/".join(changed[0].name)
+                scanned.outdated = f"{name}, which chose their centres, has changed"
+                notes.append(sample.scan_note(scan))
     current = [model for model in models.values() if not model.outdated]
     for model in current:
         model.outdated = _change(samples, models, model)
@@ -334,29 +517,30 @@ def mark_outdated(samples: Iterable[Sample], models: Mapping[str, Model]) -> lis
             if stale and not model.outdated:
                 model.outdated = f"it came from {stale[0]}, which is out of date"
                 spreading = True
-    return [model.warning for model in current if model.outdated]
+    return [*notes, *(model.warning for model in current if model.outdated)]
 
 
 def _change(samples: list[Sample], models: Mapping[str, Model], model: Model) -> str:
     for name in within(model):
         if name not in models:
             return f"{name}, which it is within, is missing"
-    scaled, divided = bool(densities_of(model)), False
+    divided = False
     for sample in samples:
-        if scaled and model.trained_on.get(sample.id, sample.microns) != sample.microns:
-            return _what_changed(sample, SCALE, True)
+        found_from = [model.trained_from.get(sample.id, {})]
         table = _tables(sample).get(model.data)
-        if table is None or model.name not in table.labels:
-            continue
-        divided = True
-        for used, was in table.origins.get(model.name, {}).items():
+        if table is not None and model.name in table.labels:
+            divided = True
+            found_from.append(table.origins.get(model.name, {}))
+        for used, was in [each for inputs in found_from for each in inputs.items()]:
             if used.kind == "label" and used.name[0] not in models:
                 continue  # Regions made from others are complete without them.
-            if (now := _content(sample, used)) != was:
+            if (now := content_of(sample, used)) != was:
                 return _what_changed(sample, used, bool(now))
     # Without any regions to compare, go by how the others would be found.
     for name, signature in model.came_from.items():
-        if not divided and name in models and models[name].signature != signature:
+        if divided or name == model.name or name not in models:
+            continue
+        if models[name].signature != signature:
             return f"{name}, which it came from, has changed"
     return ""
 

@@ -129,6 +129,7 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
     _check_names(options)
 
     warnings: list[str] = []
+    lasting: list[str] = []
     tables = [_read(file, warnings) for file in wanted]
     tables = [
         table.rename(columns=_position_columns(file, table, options))
@@ -146,9 +147,9 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
     if repeats:
         warnings.append(f"{source.name}: ignored {repeats:,} rows repeated within a single file")
     if guessed:
-        warnings.append(
-            f"{source.name}: {guessed:,} cells are in the same place as another cell, so matching "
-            "them between files that have different columns was a guess"
+        lasting.append(
+            f"{guessed:,} cells are in the same place as another cell, so matching them between "
+            "files that have different columns was a guess"
         )
 
     def per_cell(channel: str) -> np.ndarray:
@@ -166,12 +167,15 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
 
     if unplaced := int((~np.isfinite(columns["X"]) | ~np.isfinite(columns["Y"])).sum()):
         warnings.append(f"{source.name}: {unplaced:,} cells have no position")
+    if without_z := int((np.isnan(columns["Z"]) & np.isfinite(columns["X"])).sum()):
+        lasting.append(f"{without_z:,} cells have no Z position, so no neighbourhood counts them")
     gates: dict[GatePath, np.ndarray] = {}
     for index, file in enumerate(wanted):
         members = np.zeros(n_cells, dtype=np.bool_)
         members[cell_of_row[file_of_row == index]] = True
         gates[(options.cell_types[file.cell_type],)] = members
-    return Sample(name=source.name, channels=columns, gates=gates), warnings
+    warnings += [f"{source.name}: {note}" for note in lasting]
+    return Sample(name=source.name, channels=columns, gates=gates, notes=lasting), warnings
 
 
 def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndarray, int]:

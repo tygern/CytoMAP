@@ -20,6 +20,7 @@ from cytomap.api.models import (
     DrawingInfo,
     FolderListing,
     GateInfo,
+    NoteInfo,
     NotesRequest,
     OpenRequest,
     PathRequest,
@@ -36,7 +37,7 @@ from cytomap.io import csv_import, flowjo
 from cytomap.io.problems import RESERVED, explain
 from cytomap.io.workspace import SUFFIX
 from cytomap.jobs import Busy, Job, Jobs
-from cytomap.project import Conflict, Project
+from cytomap.project import Conflict, Note, Project, call_it
 
 COOKIE = "cytomap_session"
 
@@ -48,7 +49,7 @@ def create_app(
     notes: list[str] | None = None,
 ) -> FastAPI:
     """`notes` are shown until somebody dismisses them, whichever workspace is open."""
-    launch_notes = list(notes or [])
+    launch_notes = [Note(text) for text in notes or []]
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
     jobs = app.state.jobs = Jobs()
     contents = Contents()
@@ -108,18 +109,18 @@ def create_app(
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
             now = describe_project(project, warnings, jobs.running(), contents.revisions(project))
-            now.notes = [*launch_notes, *now.notes]
+            now.notes = [*_describe_notes(launch_notes), *now.notes]
             now.runs = {j.id: j.revisions for j in list(jobs.jobs.values()) if j.revisions}
             return now
 
-    def keep(notes: list[str]) -> None:
-        """Go on showing these, even if the page is loaded again."""
-        with project.lock:
-            project.notes = [*project.notes, *notes]
-
-    def import_samples(samples: list[Sample], notes: list[str]) -> None:
-        project.add(samples)
-        keep(notes)
+    def import_samples(found: list[tuple[Sample, str, list[str]]], general: list[str]) -> list[str]:
+        """Add samples, each with the name that its notes call it. Returns every note."""
+        project.add([sample for sample, _, _ in found])
+        notes = [
+            call_it(sample.name, name, note) for sample, name, about in found for note in about
+        ]
+        project.keep([*notes, *general])
+        return [*notes, *general]
 
     def at[T](revision: int | None, action: Callable[[], T]) -> T:
         """Change the workspace that was on screen, and no other."""
@@ -151,7 +152,7 @@ def create_app(
         """Others may have been added since, and nobody has seen those."""
         with project.lock:
             for notes in (launch_notes, project.notes):
-                notes[:] = [note for note in notes if note not in request.notes]
+                notes[:] = [note for note in notes if note.id not in request.ids]
         return describe()
 
     @app.post("/api/project/open")
@@ -173,7 +174,7 @@ def create_app(
 
         def work() -> list[str]:
             notes = project.combine(path, describe_project)
-            keep(notes)
+            project.keep(notes)
             return notes
 
         return describe(at(request.revision, work))
@@ -215,7 +216,7 @@ def create_app(
             missing_value=request.missing_value,
         )
         sources = {str(s.path): s for s in csv_import.inspect(Path(request.path)).samples}
-        samples, warnings = [], []
+        samples = []
         for choice in request.samples:
             if choice.path not in sources:
                 raise ValueError(f"{choice.name} can no longer be found")
@@ -223,16 +224,24 @@ def create_app(
             sample.name = choice.name.strip() or sample.name
             sample.group, sample.annotation = choice.group, choice.annotation
             sample.microns = choice.microns or 1
-            samples.append(sample)
-            warnings += notes
-        at(request.revision, lambda: import_samples(samples, warnings))
-        return describe(warnings)
+            samples.append((sample, sources[choice.path].name, notes))
+        return describe(at(request.revision, lambda: import_samples(samples, [])))
 
     @app.post("/api/import/flowjo")
     def import_flowjo(request: AddRequest) -> ProjectInfo:
         samples, notes = flowjo.load_workspace(Path(request.path))
-        at(request.revision, lambda: import_samples(samples, notes))
-        return describe(notes)
+        # The names in a FlowJo workspace are all different.
+        about = [
+            (
+                s,
+                s.name,
+                [note for note in notes if note.startswith((f"{s.name}: ", f"{s.name} is "))],
+            )
+            for s in samples
+        ]
+        named = {note for _, _, some in about for note in some}
+        general = [note for note in notes if note not in named]
+        return describe(at(request.revision, lambda: import_samples(about, general)))
 
     @app.delete("/api/samples/{sample_id}")
     def remove_sample(sample_id: int, revision: int | None = None) -> ProjectInfo:
@@ -243,7 +252,7 @@ def create_app(
         at(revision, work)
         return describe()
 
-    app.include_router(analysis_routes(project, jobs, describe, keep))
+    app.include_router(analysis_routes(project, jobs, describe))
     app.include_router(editing_routes(project, jobs, find, describe))
     # Plots are drawn from copies, so they wait for each other but never for an analysis.
     app.include_router(plotting_routes(Jobs(patience=-1), view))
@@ -320,15 +329,15 @@ def describe_project(
     job: Job | None = None,
     contents: dict[int, int] | None = None,
 ) -> ProjectInfo:
-    versions = contents or {}
+    versions, samples = contents or {}, list(project.samples.values())
     return ProjectInfo(
         path=str(project.path) if project.path else None,
         instance=project.instance,
         unsaved=project.unsaved,
         samples=[_describe(i, s, versions.get(i, 0)) for i, s in list(project.samples.items())],
         warnings=warnings or [],
-        notes=list(project.notes),
-        models=[describe_model(model) for model in list(project.models.values())],
+        notes=_describe_notes(project.notes),
+        models=[describe_model(m, samples) for m in list(project.models.values())],
         drawings={
             name: DrawingInfo(kind=drawing.kind, parts=drawing.parts, colour=drawing.colour)
             for name, drawing in list(project.drawings.items())
@@ -338,8 +347,14 @@ def describe_project(
     )
 
 
+def _describe_notes(notes: list[Note]) -> list[NoteInfo]:
+    return [NoteInfo(id=note.id, text=note.text) for note in notes]
+
+
 def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
     shapes = sample.shapes
+    tables = (sample, *sample.neighbourhoods.values())
+    unchecked = sorted({name for table in tables for name in table.unchecked})
     return SampleInfo(
         id=sample_id,
         name=sample.name,
@@ -372,9 +387,8 @@ def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
             for name, surface in list(sample.surfaces.items())
         ],
         warnings=sample.warnings,
-        unchecked=sorted(
-            {n for t in (sample, *sample.neighbourhoods.values()) for n in t.unchecked}
-        ),
+        unchecked=unchecked,
+        always=[text for text in sample.warnings if text != sample.unchecked_note(unchecked)],
         contents=contents,
     )
 

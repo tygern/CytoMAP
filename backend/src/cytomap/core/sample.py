@@ -27,6 +27,8 @@ class Input(NamedTuple):
     """The table that holds it. What neighbourhoods add up from the cells is held by the cells."""
     kind: Literal["channel", "gate", "label", "scale"]
     name: tuple[str, ...]
+    among: tuple[GatePath, ...] = ()
+    """If only the values for cells of these types were used."""
 
 
 Inputs = dict[Input, str]
@@ -45,6 +47,9 @@ class Table:
     """Cluster or region number given by each model; 0 means none."""
     origins: dict[str, Inputs] = field(default_factory=dict, kw_only=True)
     """What the regions in ``labels`` were found from."""
+    runs: dict[str, str] = field(default_factory=dict, kw_only=True)
+    """Which run made each channel that means nothing beside those of other runs, such as principal
+    components. "?" for ones from earlier versions, which did not say."""
     unchecked: set[str] = field(default_factory=set, kw_only=True)
     """Columns of 0 and 1 from earlier versions. If an equation made them, blanks may be wrong."""
 
@@ -89,6 +94,10 @@ class Neighbourhoods(Table):
     mode: str = ""
     """How they were made: Corrected, MATLAB fast or MATLAB slow. Blank if an older file did not
     say."""
+    centres: Inputs = field(default_factory=dict)
+    """The cell types that were put at the centres, if any were chosen, as they were then."""
+    outdated: str = ""
+    """Why they should be made again, such as "T, which chose their centres, has changed"."""
     averaged: bool = False
     """Channels hold averages rather than sums, as MATLAB's slow scan did. It counted cells without
     a value as 0, so only ``column`` gives what it showed."""
@@ -130,6 +139,7 @@ class Neighbourhoods(Table):
             raise ValueError("A channel needs one value for every neighbourhood")
         self.channels[name] = np.where(np.isfinite(values), values, np.nan)
         self.measured.pop(name, None)
+        self.runs.pop(name, None)
         self.unchecked.discard(name)
         self.own.add(name)
 
@@ -196,6 +206,8 @@ class Sample(Table):
     """Drawn gates only: others came from the imported files."""
     neighbourhoods: dict[Scan, Neighbourhoods] = field(default_factory=dict)
     surfaces: dict[str, Surface] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    """What to know about its cells for as long as it is used, such as that some were a guess."""
     id: str = field(default_factory=lambda: uuid4().hex)
     """Stays the same when the sample is renamed, changed or saved."""
 
@@ -208,7 +220,21 @@ class Sample(Table):
         """What to say wherever its values are used."""
         tables = (self, *self.neighbourhoods.values())
         names = sorted({name for table in tables for name in table.unchecked})
-        return [self.unchecked_note(names)] if names else []
+        return [
+            *(f"{self.name}: {note}" for note in self.notes),
+            *(
+                self.scan_note(scan)
+                for scan, table in self.neighbourhoods.items()
+                if table.outdated
+            ),
+            *([self.unchecked_note(names)] if names else []),
+        ]
+
+    def scan_note(self, scan: Scan) -> str:
+        return (
+            f"{self.name}: its {SCAN_NAMES[scan]} are out of date, because "
+            f"{self.neighbourhoods[scan].outdated}. Make them again"
+        )
 
     def unchecked_note(self, names: Iterable[str]) -> str:
         return (

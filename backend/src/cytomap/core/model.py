@@ -2,18 +2,21 @@
 
 import hashlib
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Any
 
 import numpy as np
 
-from cytomap.core.sample import DataType
+from cytomap.core.sample import DataType, Input, Inputs, Sample
 
 _ONLY_NAMES = {
     "samples", "axes", "cell_types", "channels", "within", "within_model", "made_from",
     "order_by", "order_name", "order_equation", "number", "n_clusters",
 }  # fmt: skip
-"""Settings that can change without other regions being found, such as when something is renamed."""
+"""Settings that do not matter to which regions are found, or that a signature has another way."""
+ELSEWHERE = "a sample that is not here"
 
 
 @dataclass
@@ -35,10 +38,17 @@ class Model:
     """Whether it was found from densities of areas, not volumes. None if it did not use either."""
     measures: list[str] = field(default_factory=list)
     """What each of its channels or axes was, such as "own" or "total". See ``measures_in``."""
+    runs: list[str] = field(default_factory=list)
+    """Which run made each of its channels or axes, if that matters. See ``Table.runs``."""
     mode: str = ""
     """How the neighbourhoods were made, if it uses their density inside the tissue."""
     trained_on: dict[str, float] = field(default_factory=dict)
     """The id of each sample that it was found from, and its micrometres per unit at the time."""
+    trained_from: dict[str, Inputs] = field(default_factory=dict)
+    """What it used of the cells in each of those samples, even if their regions have gone since."""
+    renamed: dict[str, dict[Input, Input]] = field(default_factory=dict)
+    """What samples, by id, call something now that this still has the old name for, because not
+    every sample has the new one."""
     came_from: dict[str, str] = field(default_factory=dict)
     """The signature that each model it is within or made from had at the time."""
     outdated: str = ""
@@ -54,13 +64,32 @@ class Model:
 
     @property
     def signature(self) -> str:
-        """Differs if other regions would be found. Names and colours do not matter."""
+        """Differs if other regions would be found. Names and colours of regions do not matter."""
         settings = {k: v for k, v in self.options.items() if k not in _ONLY_NAMES}
+        compared = [c["name"] for c in self.options.get("channels") or []]
+        names = [
+            self.came_from.get(name, "") if measure == "label" else name
+            for name, measure in zip_longest(
+                self.options.get("axes") or compared, self.measures, fillvalue=""
+            )
+        ]
+        chosen = [*(self.options.get(kind) or [] for kind in ("cell_types", "channels"))]
+        weights = [[each.get("weight", 1) for each in kind] for kind in chosen]
+        types = [each["path"] for each in chosen[0]]
         numbers = {"centres": self.centres} | (self.mixture or {})
         parts = [self.algorithm, self.data, self.n_clusters, self.scaling, settings]
+        parts += [types, names, weights, self.measures, self.runs, self.mode, self.flat]
+        parts += [list(self.came_from.values())]
         parts += [[k, v.dtype.str, v.tolist()] for k, v in numbers.items() if v is not None]
         text = json.dumps(parts, sort_keys=True, default=str)
         return hashlib.blake2b(text.encode(), digest_size=16).hexdigest()
+
+    def trained_names(self, samples: Iterable[Sample]) -> list[str]:
+        """What the samples that it was found from are called now."""
+        now = {sample.id: sample.name for sample in samples}
+        if not self.trained_on:  # Earlier versions only kept what they were called then.
+            return list(self.options.get("samples") or [])
+        return list(dict.fromkeys(now.get(each, ELSEWHERE) for each in self.trained_on))
 
     @property
     def warning(self) -> str:

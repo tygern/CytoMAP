@@ -17,7 +17,7 @@ from cytomap.io import csv_import, flowjo
 from cytomap.io.problems import explain
 from cytomap.io.workspace import SUFFIX
 from cytomap.launcher import show_window
-from cytomap.project import Project
+from cytomap.project import Project, call_it
 
 
 def static_dir() -> Path:
@@ -37,12 +37,16 @@ def open_path(project: Project, path: Path) -> list[str]:
     elif path.suffix.lower() == ".wsp":
         samples, notes = flowjo.load_workspace(path)
         project.add(samples)
+        project.keep(notes)
     else:
         found = csv_import.inspect(path)
         for source in found.samples:
             sample, warnings = csv_import.load_sample(source, found.default_options())
             project.add([sample])
-            notes += source.warnings + warnings
+            notes += [
+                call_it(sample.name, source.name, note) for note in source.warnings + warnings
+            ]
+        project.keep(notes)
     return notes
 
 
@@ -77,7 +81,6 @@ def main(window: bool = False, logged: bool = False) -> None:
             sys.exit(f"Could not open {args.path}: {reason}")
         for note in notes:
             print(f"Note: {note}")
-        project.notes = notes
     token = secrets.token_urlsafe(32)
 
     try:

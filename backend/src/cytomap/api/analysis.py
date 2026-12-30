@@ -3,7 +3,7 @@
 import csv
 import io
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import numpy as np
@@ -22,10 +22,12 @@ from cytomap.api.models import (
     ProjectInfo,
     ResultInfo,
     RunRequest,
+    SourceInfo,
     TableInfo,
 )
 from cytomap.core.model import Model
-from cytomap.jobs import Job, Jobs
+from cytomap.core.sample import Sample
+from cytomap.jobs import Job, Jobs, Source
 from cytomap.project import Project, check_draft, outdate_within
 
 SHOWN_ROWS = 500
@@ -33,10 +35,7 @@ TOO_LATE = "It was too late to stop this, so its changes were made"
 
 
 def analysis_routes(
-    project: Project,
-    jobs: Jobs,
-    describe: Callable[..., ProjectInfo],
-    keep: Callable[[list[str]], object],
+    project: Project, jobs: Jobs, describe: Callable[..., ProjectInfo]
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
 
@@ -78,7 +77,12 @@ def analysis_routes(
             job.revisions = before, project.revision
             return result
 
-        job = jobs.start(chosen.title, work, lambda: project.must_be_at(request.revision))
+        def check() -> Source:
+            project.must_be_at(request.revision)
+            path = str(project.path) if project.path else None
+            return Source(project.instance, path, project.unsaved)
+
+        job = jobs.start(chosen.title, work, check)
         started = describe_job(job, with_result=False)
         # It may have finished already. Say it is running, so that the result is asked for.
         return started.model_copy(update={"status": "running"})
@@ -131,7 +135,7 @@ def analysis_routes(
             return project.import_models(request.path)
 
         added, notes = jobs.exclusively(work)
-        keep(notes)
+        project.keep(notes)
         return describe(
             [f"Added {', '.join(added)}" if added else "That file has no saved regions", *notes]
         )
@@ -144,7 +148,7 @@ def _check_result(result: Result) -> None:
     if not isinstance(result, Result):
         raise ValueError("This extension did not return a Result")
     try:
-        job = Job(0, "", "done", result=result)
+        job = Job(0, "", status="done", result=result)
         to_json(describe_job(job))
     except Exception as error:
         raise ValueError(f"This extension returned something that cannot be shown: {error}") from (
@@ -152,7 +156,10 @@ def _check_result(result: Result) -> None:
         )
 
 
-def describe_model(model: Model) -> ModelInfo:
+def describe_model(model: Model, samples: Iterable[Sample]) -> ModelInfo:
+    settings = model.options
+    if "samples" in settings:
+        settings = settings | {"samples": model.trained_names(samples)}
     return ModelInfo(
         name=model.name,
         algorithm=model.algorithm,
@@ -160,9 +167,10 @@ def describe_model(model: Model) -> ModelInfo:
         n_clusters=model.n_clusters,
         colours=model.colours,
         names=model.names,
-        settings=model.options,
+        settings=settings,
         reusable=not model.outdated and (model.centres is not None or model.mixture is not None),
         outdated=model.outdated,
+        version=model.signature,
     )
 
 
@@ -191,6 +199,7 @@ def describe_job(job: Job, with_result: bool = True) -> JobInfo:
         fraction=job.fraction,
         message=job.message,
         result=result,
+        source=SourceInfo.model_validate(job.source, from_attributes=True),
     )
 
 

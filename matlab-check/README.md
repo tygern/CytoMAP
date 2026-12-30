@@ -29,7 +29,7 @@ own MATLAB version, because its usual one needs Java, which newer versions of MA
 
 `same` means equal to nine digits, and `known` is a difference that we expect, with the reason and a limit. The
 commands fail if there is any other difference, if values are blank in only one of them, or if something is
-missing from either program. Each column is judged by its own size. Correlations are also compared on values rounded to nine decimals, because rounding can split ties.
+missing from either program. They also check that every sample, map and surface setting is there. Each column is judged by its own size. Correlations are also compared on values rounded to nine decimals, because rounding can split ties.
 
 `updated_copy.m` changes one expression that newer versions of MATLAB refuse, in a temporary copy, and
 `stand-ins` replaces a function that is only used for colours, and the window for choosing a file. Nothing in `legacy/` is changed.

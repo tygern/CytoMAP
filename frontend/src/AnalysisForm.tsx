@@ -58,11 +58,13 @@ interface Attempt {
   agreed: string
 }
 
-export function AnalysisForm({ analysis, project, initial, from, onUse, onRestart, onProject, onStarted }: {
+export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, onRestart, onProject, onStarted }: {
   analysis: Analysis
   project: Project
   /** What made a result, to change it. Otherwise, the last settings used are offered. */
   initial?: Submitted
+  /** Leave out the last settings used. */
+  fresh?: boolean
   /** The workspace that the settings were made for, if another has been opened since. */
   from?: string
   onUse: () => void
@@ -81,15 +83,16 @@ export function AnalysisForm({ analysis, project, initial, from, onUse, onRestar
     }
     // Never swap the samples behind a result for others that nobody chose.
     if (initial) return { ...start, ...initial.values }
-    const last = { ...remembered.get(analysis.id)?.values }
-    // Another workspace has other samples, so start with all of them.
-    if (!chosenSamples(project, (last.samples ?? []) as number[]).length || remembered.get(analysis.id)?.instance !== project.instance) delete last.samples
+    const last = { ...(!fresh && remembered.get(analysis.id)?.values) }
+    if (!chosenSamples(project, (last.samples ?? []) as number[]).length) delete last.samples
+    // Another workspace has other samples, and nobody has agreed to replace anything there.
+    if (remembered.get(analysis.id)?.instance !== project.instance) for (const name of ['samples', 'replace']) delete last[name]
     return { ...start, ...last }
   })
   const namesOf = (name: unknown) => project.models.find((m) => m.name === name)?.names ?? []
   /** What the regions were when their numbers were last looked at. */
   const [seen, setSeen] = useState<Seen>(() => {
-    const before = initial?.seen ?? remembered.get(analysis.id)?.seen
+    const before = initial?.seen ?? (fresh ? undefined : remembered.get(analysis.id)?.seen)
     // Rows that nobody changed start as the regions are now, so there is nothing to compare.
     const untouched = 'groups' in values && values.groups === undefined
     return Object.fromEntries(fields.filter(([, f]) => f.widget === 'model').map(([name]) => {
@@ -179,7 +182,7 @@ export function AnalysisForm({ analysis, project, initial, from, onUse, onRestar
       if (question && question !== attempt.agreed && !window.confirm(question)) return
       attempt.agreed = question
       try {
-        const job = await ask(now.revision, (revision) => runAnalysis(analysis.id, attempt.body, revision))
+        const job = await ask(now, (revision) => runAnalysis(analysis.id, attempt.body, revision), { after: 'never' })
         remembered.set(analysis.id, { ...attempt.submitted, instance: now.instance })
         onStarted(job, attempt.submitted, current.current !== form)
         return
@@ -244,7 +247,10 @@ export function AnalysisForm({ analysis, project, initial, from, onUse, onRestar
     await start({
       body, project, agreed: '',
       submitted: { values: used, samples: samples.map(({ id, name }) => ({ id, name })), seen },
-      uses: { samples: samples.map((s) => s.id), models: named(['model', 'models']), drawings: named(['drawings']) },
+      uses: {
+        samples: samples.map((s) => s.id), models: [...named(['model', 'models']), ...(MAKES_REGIONS.has(analysis.id) && body.replace ? [String(body.name).trim()] : [])],
+        drawings: named(['drawings']),
+      },
       making: (usesSamples ? samples : holding(project.samples, String(chosen.model))).map((s) => s.id),
     })
     setStarting(false)
@@ -395,7 +401,7 @@ export function AnalysisForm({ analysis, project, initial, from, onUse, onRestar
         <div role="note" className="notes">
           <p>These settings were made for another workspace, {from}. The samples, cell types and regions here are not the same ones, even if their names are.</p>
           <div className="buttons">
-            <button type="button" onClick={onUse}>Use these settings here</button>
+            <button type="button" onClick={() => { if ('replace' in values) change('replace', false); onUse() }}>Use these settings here</button>
             <button type="button" onClick={onRestart}>Start again</button>
           </div>
         </div>

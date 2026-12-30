@@ -17,10 +17,20 @@ log = logging.getLogger(__name__)
 KEPT = 50
 
 
+@dataclass(frozen=True)
+class Source:
+    """The workspace that a job started from, as it was then."""
+
+    instance: str = ""
+    path: str | None = None
+    unsaved: bool = False
+
+
 @dataclass
 class Job:
     id: int
     title: str
+    source: Source = Source()
     status: Literal["running", "done", "failed", "cancelled"] = "running"
     fraction: float = 0
     message: str = ""
@@ -78,18 +88,18 @@ class Jobs:
             self._working.release()
 
     def start(
-        self, title: str, work: Callable[[Job], Result], check: Callable[[], object] = lambda: None
+        self, title: str, work: Callable[[Job], Result], check: Callable[[], Source] = Source
     ) -> Job:
-        """``check`` may refuse to start. Nothing else can change the samples between it and
-        ``work``."""
+        """``check`` may refuse to start, or says where it starts from. Nothing else can change the
+        samples between it and ``work``."""
         if not self._working.acquire(timeout=self.patience):
             raise Busy("Another analysis is still running")
         try:
-            check()
+            source = check()
         except BaseException:
             self._working.release()
             raise
-        job = Job(next(self._ids), title)
+        job = Job(next(self._ids), title, source)
         self.jobs[job.id] = job
         for old in list(self.jobs)[:-KEPT]:
             del self.jobs[old]

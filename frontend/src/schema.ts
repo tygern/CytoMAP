@@ -746,6 +746,7 @@ export interface components {
             /** Message */
             message: string;
             result: components["schemas"]["ResultInfo"] | null;
+            source: components["schemas"]["SourceInfo"];
         };
         /** ModelInfo */
         ModelInfo: {
@@ -772,6 +773,8 @@ export interface components {
             reusable: boolean;
             /** Outdated */
             outdated: string;
+            /** Version */
+            version: string;
         };
         /** NewGate */
         NewGate: {
@@ -817,10 +820,17 @@ export interface components {
              */
             replace: boolean;
         };
+        /** NoteInfo */
+        NoteInfo: {
+            /** Id */
+            id: string;
+            /** Text */
+            text: string;
+        };
         /** NotesRequest */
         NotesRequest: {
-            /** Notes */
-            notes: string[];
+            /** Ids */
+            ids: string[];
         };
         /** OpenRequest */
         OpenRequest: {
@@ -912,7 +922,7 @@ export interface components {
             /** Warnings */
             warnings: string[];
             /** Notes */
-            notes: string[];
+            notes: components["schemas"]["NoteInfo"][];
             /** Models */
             models: components["schemas"]["ModelInfo"][];
             /** Drawings */
@@ -1014,6 +1024,8 @@ export interface components {
             warnings: string[];
             /** Unchecked */
             unchecked: string[];
+            /** Always */
+            always: string[];
             /** Contents */
             contents: number;
         };
@@ -1052,6 +1064,18 @@ export interface components {
             low: number;
             /** High */
             high: number;
+        };
+        /**
+         * SourceInfo
+         * @description The workspace that something was made from, as it was then.
+         */
+        SourceInfo: {
+            /** Instance */
+            instance: string;
+            /** Path */
+            path: string | null;
+            /** Unsaved */
+            unsaved: boolean;
         };
         /** SurfaceChange */
         SurfaceChange: {
