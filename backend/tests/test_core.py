@@ -25,9 +25,15 @@ def test_clusters_separate_groups(algorithm: Algorithm) -> None:
     np.testing.assert_array_equal(clustering.predict(model, BLOBS), turned.labels + 1)
 
 
-@pytest.mark.parametrize("k", [1, 2, 7])
-def test_self_organising_map_numbers(k: int) -> None:
-    assert clustering.fit(BLOBS, Algorithm.SOM, k).labels.max() == k - 1
+@pytest.mark.parametrize("k", [1, 2, 5, 7, 10, 24])
+def test_self_organising_map_uses_every_number(k: int) -> None:
+    labels = clustering.fit(BLOBS, Algorithm.SOM, k).labels
+    np.testing.assert_array_equal(np.unique(labels), np.arange(k))
+
+
+def test_self_organising_map_with_few_different_rows() -> None:
+    labels = clustering.fit(np.repeat(np.eye(3), 5, axis=0), Algorithm.SOM, 6).labels
+    assert len(np.unique(labels)) == 3
 
 
 @pytest.mark.parametrize(

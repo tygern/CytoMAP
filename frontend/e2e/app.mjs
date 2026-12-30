@@ -61,8 +61,6 @@ export async function outlineCells(page) {
   await page.getByRole('button', { name: 'Draw outline', exact: true }).click()
   for (const [x, y] of [[0.3, 0.3], [0.7, 0.32], [0.72, 0.7], [0.32, 0.68]]) {
     await page.mouse.click(box.x + x * box.width, box.y + y * box.height)
-    // deck.gl waits this long to rule out a double click.
-    await page.waitForTimeout(350)
   }
   await page.getByRole('button', { name: 'Finish outline' }).click()
   const status = page.getByRole('status').filter({ hasText: '%' })

@@ -2,7 +2,7 @@ import { OrbitView, OrthographicView, type Deck, type Layer } from '@deck.gl/cor
 import { BitmapLayer, LineLayer, PathLayer, ScatterplotLayer, SolidPolygonLayer, TextLayer } from '@deck.gl/layers'
 import { DeckGL } from '@deck.gl/react'
 import type { MjolnirGestureEvent } from 'mjolnir.js'
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from 'react'
 import type { Point } from './api'
 import { rgba, ticks, type Scale } from './plotMath'
 
@@ -154,10 +154,27 @@ export function PlotCanvas(props: Props) {
     return [view.target[axis] - half, view.target[axis] + half]
   }
   const [dragging, setDragging] = useState(false)
+  // deck.gl holds back clicks to look for double clicks, and loses some on slow computers. Corners
+  // must never go missing, so drawing uses the browser's own clicks.
+  const pressed = useRef<Point | null>(null)
+  const draw = (event: MouseEvent<HTMLDivElement>) => {
+    const from = pressed.current
+    if (!drawing || !from || Math.hypot(event.clientX - from[0], event.clientY - from[1]) > 5) return
+    const box = event.currentTarget.getBoundingClientRect()
+    const scale = 2 ** view.zoom
+    props.onClick([
+      view.target[0] + (event.clientX - box.left - width / 2) / scale,
+      view.target[1] - (event.clientY - box.top - height / 2) / scale,
+    ])
+  }
   return (
     <div className="canvas" style={{ background: dark ? '#0c0c0f' : '#fff' }}>
-      <div style={{ position: 'absolute', left: in3d ? 0 : LEFT, top: in3d ? 0 : EDGE,
-        width: in3d ? size.width : width, height: in3d ? size.height : height }}>
+      <div
+        onPointerDown={(event) => { pressed.current = [event.clientX, event.clientY] }}
+        onClick={draw}
+        style={{ position: 'absolute', left: in3d ? 0 : LEFT, top: in3d ? 0 : EDGE,
+        width: in3d ? size.width : width, height: in3d ? size.height : height }}
+      >
         <DeckGL
           ref={deck}
           views={in3d ? orbit : flat}
@@ -171,9 +188,8 @@ export function PlotCanvas(props: Props) {
             if (dragging) props.onMovedVertex()
             setDragging(false)
           }}
-          onClick={({ coordinate, layer, index }) => {
-            if (drawing && coordinate) props.onClick([coordinate[0], coordinate[1]])
-            else if (layer?.id.startsWith('points-')) props.onPick(layer.id.slice(7), index)
+          onClick={({ layer, index }) => {
+            if (!drawing && layer?.id.startsWith('points-')) props.onPick(layer.id.slice(7), index)
           }}
           layers={layers}
         />

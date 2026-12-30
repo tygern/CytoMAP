@@ -7,7 +7,12 @@ from enum import StrEnum
 import numpy as np
 from scipy.linalg import solve_triangular
 from sklearn.cluster import DBSCAN, KMeans
-from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, pairwise_distances_argmin
+from sklearn.metrics import (
+    calinski_harabasz_score,
+    davies_bouldin_score,
+    pairwise_distances_argmin,
+    pairwise_distances_argmin_min,
+)
 from sklearn.mixture import GaussianMixture
 
 from cytomap.core.model import Model
@@ -204,6 +209,35 @@ def _self_organising_map(values: np.ndarray, k: int, epochs: int = 200) -> np.nd
         used = weight > 0
         units = units.copy()
         units[used] = (near @ sums)[used] / weight[used, None]
+    return _use_every_unit(values, units)
+
+
+def _use_every_unit(values: np.ndarray, units: np.ndarray, rounds: int = 20) -> np.ndarray:
+    """Clear gaps in the data can leave units without rows, and people without the regions that they
+    asked for. Move each of those to the row that is worst served, then settle the units again."""
+    if len(np.unique(pairwise_distances_argmin(values, units))) == len(units):
+        return units
+    for _ in range(rounds):
+        units = _fill(values, units)
+        winners = pairwise_distances_argmin(values, units)
+        for unit in np.unique(winners):
+            units[unit] = values[winners == unit].mean(axis=0)
+    return _fill(values, units)
+
+
+def _fill(values: np.ndarray, units: np.ndarray) -> np.ndarray:
+    units = units.copy()
+    for _ in range(len(units)):
+        winners, distance = pairwise_distances_argmin_min(values, units)
+        empty = np.setdiff1d(np.arange(len(units)), winners)
+        if not len(empty):
+            break
+        for unit in empty:
+            furthest = int(distance.argmax())
+            if distance[furthest] == 0:  # There are fewer different rows than units.
+                return units
+            units[unit] = values[furthest]
+            distance = np.minimum(distance, np.linalg.norm(values - units[unit], axis=1))
     return units
 
 
