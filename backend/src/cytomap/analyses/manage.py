@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.csv as pa_csv
 from pydantic import Field
 from scipy.sparse import csr_array
-from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
+from scipy.sparse.csgraph import connected_components, min_weight_full_bipartite_matching
 
 from cytomap.analyses import plots
 from cytomap.analyses.base import (
@@ -249,52 +249,31 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     if (name,) in sample.gates:
         raise ValueError(f"{sample.name} already has a cell type called {name}")
     incoming, notes = read_cells(Path(options.file))
-    shared = [c for c in sample.channels if c in incoming]
-    if not {"X", "Y"} <= set(shared):
+    if not {"X", "Y"} <= incoming.keys():
         raise ValueError("The file has no X and Y positions that match the sample")
     if unplaced := int((np.isnan(incoming["X"]) | np.isnan(incoming["Y"])).sum()):
         raise ValueError(f"{unplaced:,} cells in the file have no position")
+    without_z = "Z" not in incoming
+    depth = incoming.get("Z", np.full(len(incoming["X"]), np.nan))
+    levels = np.unique(sample.channels["Z"][np.isfinite(sample.channels["Z"])])
+    if len(levels) == 1:  # Then every cell is there.
+        depth = np.where(np.isnan(depth), levels[0], depth)
+    incoming["Z"] = depth
+    shared = [c for c in sample.channels if c in incoming]
     # Rounding is only for comparing: what is added keeps its exact values.
-    keys = [f"c{i}" for i in range(len(shared))]
-    known = pd.DataFrame(
-        {k: sample.channels[c].round(6) for k, c in zip(keys, shared, strict=True)}
-    )
-    given = pd.DataFrame({k: incoming[c].round(6) for k, c in zip(keys, shared, strict=True)})
-    # Every row is a cell of its own, even if it looks like another.
-    alike = pd.concat([known, given]).groupby(keys, dropna=False, sort=False).ngroup().to_numpy()
-    for frame, group in ((known, alike[: len(known)]), (given, alike[len(known) :])):
-        frame["alike"], frame["row"] = group, np.arange(len(group))
-        frame["turn"] = frame.groupby("alike").cumcount()
-    exact = known.merge(given, on=["alike", "turn"], suffixes=("", " given"))
-    # A blank is unknown, and may have been filled when the sample was imported. So it does not make
-    # a cell different, as long as everything known about both agrees.
-    axes = [k for k, c in zip(keys, shared, strict=True) if c in AXES]
-    near = known[~known["row"].isin(exact["row"])].merge(
-        given[~given["row"].isin(exact["row given"])], on=axes, suffixes=("", " given")
-    )
-    agrees = np.ones(len(near), dtype=np.bool_)
-    for key in keys:
-        if key not in axes:
-            a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
-            agrees &= (a == b) | np.isnan(a) | np.isnan(b)
-    near = near[agrees]
-    same = known.merge(given.drop_duplicates("alike"), on="alike", suffixes=("", " given"))
-    possible = pd.concat([part[["row", "row given"]] for part in (same, near)])
-    depths = pd.Series(sample.channels["Z"][possible["row"]]).groupby(
-        possible["row given"].to_numpy()
-    )
-    if "Z" not in shared and (depths.nunique() > 1).any():
+    known = pd.DataFrame({c: sample.channels[c].round(6) for c in shared})
+    given = pd.DataFrame({c: incoming[c].round(6) for c in shared})
+    cell, guessed = match_rows(known, given, len(shared) < len(sample.channels))
+    if unclear := int((np.isnan(depth) & ((cell < 0) | guessed)).sum()):
         raise ValueError(
-            "The file has no Z positions, and some of its cells are above others in the sample, so "
-            "CytoMAP cannot tell which are meant. Add a Z column to the file"
+            "The file has no Z positions, so CytoMAP cannot tell which cells are meant, or where "
+            "to put new ones. Add a Z column to the file"
+            if without_z
+            else f"{unclear:,} cells in the file have no Z position, and CytoMAP cannot tell which "
+            "cells of the sample they are. Fill in their Z positions"
         )
-    cells, rows, several = _one_to_one(near["row"].to_numpy(), near["row given"].to_numpy())
-    place = np.concatenate([exact["row"].to_numpy(), cells])
-    fresh = np.setdiff1d(given["row"].to_numpy(), np.concatenate([exact["row given"], rows]))
-    if len(shared) < len(sample.channels):
-        there, listed = (np.bincount(f["alike"], minlength=len(alike)) for f in (known, given))
-        several += int(listed[there > listed].sum())
-    if several:
+    place, fresh = cell[cell >= 0], np.flatnonzero(cell < 0)
+    if several := int(guessed.sum()):
         notes.append(
             f"{several:,} cells in the file could each be one of several cells in the same place, "
             "or the same one as another, so which were marked was a guess"
@@ -306,12 +285,6 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     missing = [c for c in sample.channels if c not in shared]
     if len(fresh):
         added = {c: incoming[c][fresh] for c in shared}
-        if "Z" in missing:
-            depths = np.unique(sample.channels["Z"])
-            if len(depths) != 1:
-                raise ValueError("The file has no Z positions, which this sample needs")
-            added["Z"] = np.full(len(fresh), depths[0])
-            missing.remove("Z")
         add_cells(sample, added, (name,))
     result = Result(
         notes=[f"Marked {len(place):,} existing cells and added {len(fresh):,} new ones", *notes],
@@ -329,28 +302,111 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     return result
 
 
-def _one_to_one(cells: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+def match_rows(
+    known: pd.DataFrame, given: pd.DataFrame, more_known: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find the cell that each row of a file is, or -1 for a new one, and which were a guess.
+
+    Every row is a cell of its own, even if it looks like another. A blank is unknown, and may have
+    been filled when the sample was imported, so it does not make a cell different. As many rows as
+    possible are matched, and after that, as many as possible with cells that are exactly the same.
+    ``more_known`` says whether cells also differ in ways that the file does not mention.
+    """
+    names = {c: c if c in AXES else f"channel {i}" for i, c in enumerate(known)}
+    known, given = known.rename(columns=names), given.rename(columns=names)
+    found, guessed = np.full(len(given), -1), np.zeros(len(given), dtype=np.bool_)
+    # Something that one side never says cannot tell cells apart, or matched ones from new ones.
+    says = {c: (known[c].notna().any(), given[c].notna().any()) for c in known}
+    keys = [c for c, both in says.items() if all(both)]
+    silent = [c for c in known if c not in keys]
+    known, given = (
+        f.assign(row=np.arange(len(f)), extra=f[silent].notna().sum(axis=1)) for f in (known, given)
+    )
+    more_known |= any(cells and not rows for cells, rows in says.values())
+    more_given = any(rows and not cells for cells, rows in says.values())
+    n = len(known)
+    both = pd.concat([known[keys], given[keys]], ignore_index=True)
+    alike = both.groupby(keys, dropna=False, sort=False).ngroup().to_numpy()
+    whole = both.notna().all(axis=1).to_numpy()
+    cells, rows = (
+        f[["row", "extra"]].assign(alike=a)[w].sort_values("extra", kind="stable")
+        for f, a, w in ((known, alike[:n], whole[:n]), (given, alike[n:], whole[n:]))
+    )
+    for frame in (cells, rows):
+        frame["turn"] = frame.groupby("alike").cumcount()
+    # Rows without a blank can take cells that are the same, since whatever else could have used
+    # those can use the cells that these rows would have had instead.
+    same = cells.merge(rows, on=["alike", "turn"], suffixes=("", " given"))
+    found[same["row given"]] = same["row"]
+    there, listed = (np.bincount(f["alike"], minlength=len(both)) for f in (cells, rows))
+    unsure = ((there > listed) & more_known) | ((listed > there) & (there > 0) & more_given)
+    guessed |= whole[n:] & unsure[alike[n:]]
+
+    known, given = known[~known["row"].isin(same["row"])], given[found < 0]
+    pairs = [known.merge(given, on=["X", "Y"], suffixes=("", " given"))]
+    if "Z" in keys:
+        # Looking at every depth is only for those that do not say theirs.
+        blank, unplaced = known["Z"].isna(), given["Z"].isna()
+        pairs = [
+            known[~blank].merge(given[~unplaced], on=["X", "Y", "Z"], suffixes=("", " given")),
+            known.merge(given[unplaced], on=["X", "Y"], suffixes=("", " given")),
+            known[blank].merge(given[~unplaced], on=["X", "Y"], suffixes=("", " given")),
+        ]
+    near = pd.concat(pairs, ignore_index=True)
+    agrees = np.ones(len(near), dtype=np.bool_)
+    exact = (near["extra"] == 0).to_numpy() & (near["extra given"] == 0).to_numpy()
+    for key in keys:
+        if key in ("X", "Y"):
+            continue
+        a = near[key].to_numpy()
+        # Matching on Z leaves only one column for it.
+        b = near[f"{key} given"].fillna(near[key]) if key == "Z" else near[f"{key} given"]
+        b = b.to_numpy()
+        agrees &= (a == b) | np.isnan(a) | np.isnan(b)
+        exact &= (a == b) | (np.isnan(a) & np.isnan(b))
+    near, exact = near[agrees], exact[agrees]
+    if len(near):
+        cell_rows, given_rows = near["row"].to_numpy(), near["row given"].to_numpy()
+        some, cell, unclear = _one_to_one(cell_rows, given_rows, exact)
+        found[some], guessed[some] = cell, unclear
+    return found, guessed
+
+
+def _one_to_one(
+    cells: np.ndarray, rows: np.ndarray, exact: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Use as many of these pairs as possible, with each cell and each row once.
 
-    Also returns how many rows were a guess. If everything that could go together does, it does not
-    matter which goes with which.
+    Returns each row, its cell or -1, and whether that was a guess. If everything that could go
+    together does, it does not matter which goes with which.
     """
-    if not len(cells):
-        return cells, rows, 0
     cell_names, cell = np.unique(cells, return_inverse=True)
     row_names, row = np.unique(rows, return_inverse=True)
-    n = len(row_names)
-    links = csr_array((np.ones(len(cell)), (row, cell)), shape=(n, len(cell_names)))
-    found = maximum_bipartite_matching(links, perm_type="column")
-    matched = found >= 0
+    n, m = len(row_names), len(cell_names)
     _, part = connected_components(
-        csr_array((np.ones(len(cell)), (row, n + cell)), shape=(n + len(cell_names),) * 2),
-        directed=False,
+        csr_array((np.ones(len(cell)), (row, n + cell)), shape=(n + m, n + m)), directed=False
     )
-    left_out = np.ones(n + len(cell_names), dtype=np.bool_)
-    left_out[np.flatnonzero(matched)] = left_out[n + found[matched]] = False
-    guessed = int(np.isin(part[:n], part[left_out]).sum())
-    return cell_names[found[matched]], row_names[matched], guessed
+    found = np.full(n, -1)
+    alone = (np.bincount(part[:n]) == 1)[part[row]] & (np.bincount(part[n:]) == 1)[part[n + cell]]
+    found[row[alone]] = cell[alone]
+    # Separate groups do not affect each other, and a few at a time are much quicker than all.
+    batch = np.cumsum(np.bincount(part[:n]))[part[row]] // 1000
+    order = np.argsort(batch, kind="stable")
+    order = order[~alone[order]]
+    for some in np.split(order, np.flatnonzero(np.diff(batch[order])) + 1):
+        here, r = np.unique(row[some], return_inverse=True)
+        there, c = np.unique(cell[some], return_inverse=True)
+        k, free = len(here), len(there) + np.arange(len(here))
+        # Leaving a row out costs more than anything that could be gained by it.
+        costs = np.concatenate([np.where(exact[some], 1.0, 2.0), np.full(k, 2.0 * k + 3)])
+        places = np.concatenate([r, np.arange(k)]), np.concatenate([c, free])
+        links = csr_array((costs, places), shape=(k, len(there) + k))
+        chosen = min_weight_full_bipartite_matching(links)[1]
+        found[here] = np.append(there, np.full(k, -1))[chosen]
+    left_out = np.ones(n + m, dtype=np.bool_)
+    left_out[np.flatnonzero(found >= 0)] = left_out[n + found[found >= 0]] = False
+    unclear = np.isin(part[:n], part[left_out])
+    return row_names, np.where(found >= 0, cell_names[found], -1), unclear
 
 
 class NewSampleOptions(Options):
@@ -488,7 +544,7 @@ def remove_unclassified(context: Context, options: RemoveCellsOptions) -> Result
         notes += clear_neighbourhoods(sample)
         smaller = subset(sample, kept, sample.name)
         sample.channels, sample.gates = smaller.channels, smaller.gates
-        sample.labels = smaller.labels
+        sample.labels, sample.origins = smaller.labels, smaller.origins
     table = DataTable("Cells", ["Sample", "Deleted", "Kept"], rows)
     return Result(tables=[table], notes=notes, changed=True)
 

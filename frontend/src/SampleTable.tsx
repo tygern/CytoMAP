@@ -1,9 +1,9 @@
-import { useRef, useState } from 'react'
-import { describeError, editSample, importModels, orderSamples, removeDrawing, removeModel, removeSample, removeSurface, editChannel, type Project } from './api'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { describeError, editSample, importModels, orderSamples, removeDrawing, removeModel, removeSample, removeSurface, editChannel, type Project, type Sample, type SampleChange } from './api'
 import { edit, Outdated } from './edits'
 import { FileBrowser } from './FileBrowser'
 import { Modal } from './Modal'
-import { asTree, key, NumberInput, outdatedNote } from './widgets'
+import { asTree, key, outdatedNote, readNumber, SavedInput } from './widgets'
 
 /** Everything in the workspace, for renaming, ordering, counting and removing. */
 export function SampleTable({ project, onProject, onClose }: {
@@ -13,26 +13,19 @@ export function SampleTable({ project, onProject, onClose }: {
 }) {
   const [error, setError] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
-  /** What people typed that is not saved. It stays in its box. */
-  const unsaved = useRef(new Set<string>())
+  /** What people typed that is not saved, by sample and field. It stays in its box. */
+  const [unsaved, setUnsaved] = useState<Record<string, { id: number; name: string; what: string; typed: string }>>({})
   const waiting = useRef(new Set<Promise<boolean>>())
-  const refuse = (typed: string, reason: string) => {
-    unsaved.current.add(typed)
-    setError(`${typed} was not changed. ${reason}`)
-    return Promise.resolve(false)
-  }
-  /** Make a change, perhaps to something `typed`. Answers whether it was made. */
-  const act = (action: (revision: number) => Promise<Project>, typed?: string) => {
+  /** Make a change. Answers whether it was made. `what` was typed, and stays if not. */
+  const act = (action: (revision: number) => Promise<Project>, what?: string) => {
     const work = async () => {
       setError(null)
       try {
         onProject(await edit(project.revision, action))
-        if (typed) unsaved.current.delete(typed)
         return true
       } catch (reason) {
         if (reason instanceof Outdated) onProject(reason.project)
-        if (typed) return refuse(typed, describeError(reason))
-        setError(describeError(reason))
+        setError(`${what ? `${what} was not changed. ` : ''}${describeError(reason)}`)
         return false
       }
     }
@@ -41,12 +34,46 @@ export function SampleTable({ project, onProject, onClose }: {
     void done.finally(() => waiting.current.delete(done))
     return done
   }
+  /** A box for something about a sample. `read` makes the change from what was typed, or says why it cannot. */
+  const box = (s: Sample, field: string, what: string, label: string, value: number | string | null, read: (typed: string) => SampleChange | string) => (
+    <SavedInput
+      key={`${s.id}/${field}`} label={label} number={field !== 'name'} value={String(value ?? '')} placeholder={field === 'annotation' ? 'Not entered' : undefined}
+      save={async (typed) => {
+        const change = read(typed)
+        if (typeof change !== 'string') return act((revision) => editSample(s.id, { ...change, revision }), `${what} of ${s.name}`)
+        setError(`${what} of ${s.name} was not changed. ${change}`)
+        return false
+      }}
+      onTyped={(typed) => {
+        if (typed === null) setError(null)
+        setUnsaved((all) => {
+          const { [`${s.id}/${field}`]: _, ...others } = all
+          return typed === null ? others : { ...others, [`${s.id}/${field}`]: { id: s.id, name: s.name, what, typed } }
+        })
+      }}
+    />
+  )
   const close = async () => {
     // Leaving a box saves it, so find out whether that worked before hiding the answer.
-    if ((await Promise.all(waiting.current)).includes(false)) return
-    if (unsaved.current.size && !window.confirm(`${[...unsaved.current].join(', ')} was not changed. Close anyway?`)) return
-    onClose()
+    while (waiting.current.size) {
+      if ((await Promise.all(waiting.current)).includes(false)) return
+      // Something typed meanwhile may be sent next.
+      await new Promise((next) => { setTimeout(next) })
+    }
+    leaving.current()
   }
+  /** Asks about what is still not saved by the time that everything has been answered. */
+  const leaving = useRef(() => {})
+  const listed = (left: { id: number; name: string; what: string; typed: string }[]) => left.map(({ id, name, what, typed }) =>
+    `${what} of ${project.samples.find((s) => s.id === id)?.name ?? name} (${typed || 'nothing'})`).join(', ')
+  useLayoutEffect(() => {
+    leaving.current = () => {
+      const left = Object.values(unsaved)
+      if (!left.length || window.confirm(`${listed(left)} was not saved. Close anyway?`)) onClose()
+    }
+  })
+  /** Typed for samples that are gone, so there is no box to keep it in. */
+  const orphaned = Object.values(unsaved).filter(({ id }) => !project.samples.some((s) => s.id === id))
   const remove = (what: string, action: (revision: number) => Promise<Project>) => {
     if (window.confirm(`Remove ${what}?`)) void act(action)
   }
@@ -61,6 +88,9 @@ export function SampleTable({ project, onProject, onClose }: {
     <Modal title="Samples and contents" onClose={() => void close()}>
       <div className="import">
         {error && <p role="alert">{error}</p>}
+        {orphaned.length > 0 && (
+          <p role="alert">{listed(orphaned)} was not saved, because the sample is gone.</p>
+        )}
         <fieldset>
           <legend>Samples</legend>
           <table>
@@ -68,25 +98,24 @@ export function SampleTable({ project, onProject, onClose }: {
             <tbody>
               {samples.map((s, i) => (
                 <tr key={s.id}>
+                  <td>{box(s, 'name', 'The name', `Name of ${s.name}`, s.name, (name) => ({ name }))}</td>
                   <td>
-                    <input
-                      aria-label={`Name of ${s.name}`} defaultValue={s.name} key={s.name}
-                      onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-                      onBlur={({ target: { value: name } }) => {
-                        const typed = `The name of ${s.name}`
-                        if (name !== s.name || unsaved.current.has(typed)) void act((revision) => editSample(s.id, { name, revision }), typed)
-                      }}
-                    />
+                    {box(s, 'group', 'The group', `Group of ${s.name}`, s.group, (typed) => {
+                      const group = readNumber(typed)
+                      return group !== null && Number.isInteger(group) ? { group } : 'Groups are whole numbers'
+                    })}
                   </td>
-                  <td><NumberInput label={`Group of ${s.name}`} settled strict value={s.group} onChange={(group) => (group !== null && Number.isInteger(group) ? act((revision) => editSample(s.id, { group, revision }), `The group of ${s.name}`) : refuse(`The group of ${s.name}`, 'Groups are whole numbers'))} /></td>
-                  <td><NumberInput label={`Value of ${s.name}`} settled strict placeholder="Not entered" value={s.annotation} onChange={(annotation) => (Number.isNaN(annotation) ? refuse(`The value of ${s.name}`, 'Write numbers like 12.5') : act((revision) => editSample(s.id, { annotation, revision }), `The value of ${s.name}`))} /></td>
                   <td>
-                    <NumberInput
-                      label={`Micrometres in one unit of ${s.name}`} settled strict value={s.microns}
-                      onChange={(microns) => (microns !== null && microns > 0
-                        ? act((revision) => editSample(s.id, { microns, revision }), `µm per unit of ${s.name}`)
-                        : refuse(`µm per unit of ${s.name}`, 'It should be a number more than zero, such as 0.5'))}
-                    />
+                    {box(s, 'annotation', 'The value', `Value of ${s.name}`, s.annotation, (typed) => {
+                      const annotation = readNumber(typed)
+                      return Number.isNaN(annotation) ? 'Write numbers like 12.5' : { annotation }
+                    })}
+                  </td>
+                  <td>
+                    {box(s, 'microns', 'µm per unit', `Micrometres in one unit of ${s.name}`, s.microns, (typed) => {
+                      const microns = readNumber(typed)
+                      return microns !== null && microns > 0 ? { microns } : 'It should be a number more than zero, such as 0.5'
+                    })}
                   </td>
                   <td>{s.n_cells.toLocaleString()}</td>
                   <td>

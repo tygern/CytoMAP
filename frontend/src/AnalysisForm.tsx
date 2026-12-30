@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { describeError, runAnalysis, type Analysis, type Job, type Model, type Project } from './api'
-import { ask, differences, Outdated } from './edits'
+import { ask, differences, listed, Outdated } from './edits'
 import { FileBrowser } from './FileBrowser'
-import { CheckList, chosenSamples, holding, key, mixedNote, NumberInput, outdatedNote, shared, Toggle } from './widgets'
+import { CheckList, chosenSamples, holding, key, meaningOf, mixedNote, NumberInput, NumbersChanged, outdatedNote, shared, Toggle } from './widgets'
 
 /** The parts of a JSON schema that analyses use, plus hints about which control to show. */
 interface Field {
@@ -43,20 +43,33 @@ function fieldsOf(analysis: Analysis): [string, Field][] {
 }
 
 /** Settings are remembered while CytoMAP is open, so that an analysis is easy to repeat. */
-const remembered = new Map<string, { values: Values; seen: Seen }>()
+const remembered = new Map<string, { values: Values; seen: Seen; instance: string }>()
 
-/** Another workspace has other samples, so start with all of them. */
-export function forgetSamples() {
-  for (const { values } of remembered.values()) delete values.samples
+/** What to send, exactly as it was when somebody chose Run, and how things were then. */
+interface Attempt {
+  body: Values
+  project: Project
+  submitted: Submitted
+  /** Of what it uses, everything that would make a different result if it changed. */
+  uses: { samples: number[]; models: string[]; drawings: string[] }
+  /** Samples whose regions would be replaced anyway. */
+  making: number[]
+  /** The question about replacing regions that people have answered. */
+  agreed: string
 }
 
-export function AnalysisForm({ analysis, project, initial, onProject, onStarted }: {
+export function AnalysisForm({ analysis, project, initial, from, onUse, onRestart, onProject, onStarted }: {
   analysis: Analysis
   project: Project
   /** What made a result, to change it. Otherwise, the last settings used are offered. */
   initial?: Submitted
+  /** The workspace that the settings were made for, if another has been opened since. */
+  from?: string
+  onUse: () => void
+  onRestart: () => void
   onProject: (project: Project) => void
-  onStarted: (job: Job, submitted: Submitted) => void
+  /** `edited` means that people have changed the form since they chose Run. */
+  onStarted: (job: Job, submitted: Submitted, edited: boolean) => void
 }) {
   const fields = fieldsOf(analysis).filter(([, field]) => !field.hidden)
   const [values, setValues] = useState<Values>(() => {
@@ -69,7 +82,8 @@ export function AnalysisForm({ analysis, project, initial, onProject, onStarted 
     // Never swap the samples behind a result for others that nobody chose.
     if (initial) return { ...start, ...initial.values }
     const last = { ...remembered.get(analysis.id)?.values }
-    if (!chosenSamples(project, (last.samples ?? []) as number[]).length) delete last.samples
+    // Another workspace has other samples, so start with all of them.
+    if (!chosenSamples(project, (last.samples ?? []) as number[]).length || remembered.get(analysis.id)?.instance !== project.instance) delete last.samples
     return { ...start, ...last }
   })
   const namesOf = (name: unknown) => project.models.find((m) => m.name === name)?.names ?? []
@@ -144,10 +158,56 @@ export function AnalysisForm({ analysis, project, initial, onProject, onStarted 
   const removed = usesSamples
     ? initial?.samples.filter(({ id }) => !project.samples.some((s) => s.id === id)).map((s) => s.name) ?? [] : []
 
-  /** Set to run again with what the server now has. The question is one that people have already answered. */
-  const [again, setAgain] = useState<{ agreed: string } | null>(null)
-  const run = async (agreed = '') => {
+  /** The form as it is by the time that an answer arrives. */
+  const current = useRef('')
+  const form = JSON.stringify([values, emptied, seen])
+  useLayoutEffect(() => { current.current = form })
+  /** What to ask before replacing regions, if other samples would lose theirs. */
+  const questionFor = ({ body, making }: Attempt, now: Project) => {
+    // Regions with one name are one set, so making it again takes it away from every other sample.
+    const made = MAKES_REGIONS.has(analysis.id) && body.replace ? now.models.find((m) => m.name === String(body.name).trim()) : undefined
+    const others = made ? holding(now.samples, made.name).filter((s) => !making.includes(s.id)).map((s) => s.name) : []
+    return others.length
+      ? `Replace ${made!.name}? It will also be removed from ${others.join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not part of this. `
+        + 'To keep it there, cancel and choose another name.' : ''
+  }
+  /** Start it, or if something else had changed, start exactly the same again. */
+  const start = async (attempt: Attempt) => {
+    let now = attempt.project
+    for (;;) {
+      const question = questionFor(attempt, now)
+      if (question && question !== attempt.agreed && !window.confirm(question)) return
+      attempt.agreed = question
+      try {
+        const job = await ask(now.revision, (revision) => runAnalysis(analysis.id, attempt.body, revision))
+        remembered.set(analysis.id, { ...attempt.submitted, instance: now.instance })
+        onStarted(job, attempt.submitted, current.current !== form)
+        return
+      } catch (reason) {
+        if (!(reason instanceof Outdated)) {
+          setError(describeError(reason))
+          return
+        }
+        now = reason.project
+        onProject(now)
+        const changed = differences(attempt.project, now, attempt.uses)
+        // Without a choice of samples, it uses whatever there is.
+        if (!usesSamples && now.instance === attempt.project.instance)
+          changed.push(...now.samples.filter((s) => !attempt.uses.samples.includes(s.id)).map((s) => `${s.name} was added`))
+        if (changed.length) {
+          setError(`Nothing was run, because ${listed(changed)} since this was shown. Check the settings, then run it again`)
+          return
+        }
+        if (current.current !== form) {
+          setError('Nothing was run, because you changed the settings while it was starting. Run it again when they are ready')
+          return
+        }
+      }
+    }
+  }
+  const run = async () => {
     setError(null)
+    if (starting || from !== undefined) return
     if (shuffled.length) {
       setError('Check the regions first, since they have changed')
       return
@@ -174,50 +234,21 @@ export function AnalysisForm({ analysis, project, initial, onProject, onStarted 
       setError(`Enter a number for ${blank[1].title ?? blank[0]}. It is usually ${String(blank[1].default)}`)
       return
     }
-    // Regions with one name are one set, so making it again takes it away from every other sample.
-    const made = MAKES_REGIONS.has(analysis.id) && sending.replace
-      ? project.models.find((m) => m.name === String(sending.name).trim()) : undefined
-    let question = ''
-    if (made) {
-      const making = usesSamples ? samples : holding(project.samples, String(chosen.model))
-      const others = holding(project.samples, made.name).filter((s) => !making.includes(s)).map((s) => s.name)
-      if (others.length) {
-        question = `Replace ${made.name}? It will also be removed from ${others.join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not part of this. `
-          + 'To keep it there, cancel and choose another name.'
-      }
-      if (question && question !== agreed && !window.confirm(question)) return
-    }
+    const body = Object.fromEntries(Object.entries(sending).filter(([, value]) => value !== undefined))
+    if (fieldsOf(analysis).some(([name, field]) => name === 'names' && field.hidden)) body.names = seen.model.names
+    // Remember the choices that were really used, not those that are gone and may come back.
+    const used = { ...values, ...Object.fromEntries(visible.filter(([, f]) => CHOICES.has(f.widget ?? '')).map(([name]) => [name, sending[name]])) }
+    const named = (widgets: string[]) => visible.filter(([, f]) => widgets.includes(f.widget ?? ''))
+      .flatMap(([name]) => (sending[name] ?? []) as string | string[])
     setStarting(true)
-    try {
-      const body = Object.fromEntries(Object.entries(sending).filter(([, value]) => value !== undefined))
-      if (fieldsOf(analysis).some(([name, field]) => name === 'names' && field.hidden)) body.names = seen.model.names
-      // Remember the choices that were really used, not those that are gone and may come back.
-      const used = { ...values, ...Object.fromEntries(visible.filter(([, f]) => CHOICES.has(f.widget ?? '')).map(([name]) => [name, sending[name]])) }
-      const job = await ask(project.revision, (revision) => runAnalysis(analysis.id, body, revision))
-      remembered.set(analysis.id, { values: used, seen })
-      onStarted(job, {
-        values: used, samples: samples.map(({ id, name }) => ({ id, name })), seen,
-      })
-    } catch (reason) {
-      if (!(reason instanceof Outdated)) {
-        setError(describeError(reason))
-        return
-      }
-      onProject(reason.project)
-      const named = (widgets: string[]) => visible.filter(([, f]) => widgets.includes(f.widget ?? '')).flatMap(([name]) => sending[name] as string | string[])
-      const changed = differences(project, reason.project, {
-        samples: samples.map((s) => s.id), models: named(['model', 'models']), drawings: named(['drawings']),
-      })
-      // Without a choice of samples, it uses whatever there is.
-      if (!usesSamples) changed.push(...reason.project.samples.filter((s) => !samples.some((o) => o.id === s.id)).map((s) => `${s.name} was added`))
-      if (changed.length) setError(`Nothing was run, because ${changed.join(', and ')} since this was shown. Check the settings, then run it again`)
-      else setAgain({ agreed: question })
-    } finally {
-      setStarting(false)
-    }
+    await start({
+      body, project, agreed: '',
+      submitted: { values: used, samples: samples.map(({ id, name }) => ({ id, name })), seen },
+      uses: { samples: samples.map((s) => s.id), models: named(['model', 'models']), drawings: named(['drawings']) },
+      making: (usesSamples ? samples : holding(project.samples, String(chosen.model))).map((s) => s.id),
+    })
+    setStarting(false)
   }
-
-  useEffect(() => { if (again) void run(again.agreed) }, [again]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const control = (name: string, field: Field) => {
     const value = chosen[name]
@@ -360,6 +391,15 @@ export function AnalysisForm({ analysis, project, initial, onProject, onStarted 
     <form className="analysis" onSubmit={(e) => { e.preventDefault(); void run() }}>
       <h2>{analysis.title}</h2>
       <p>{analysis.description}</p>
+      {from !== undefined && (
+        <div role="note" className="notes">
+          <p>These settings were made for another workspace, {from}. The samples, cell types and regions here are not the same ones, even if their names are.</p>
+          <div className="buttons">
+            <button type="button" onClick={onUse}>Use these settings here</button>
+            <button type="button" onClick={onRestart}>Start again</button>
+          </div>
+        </div>
+      )}
       {removed.length > 0 && (
         <p role="note" className="notes">
           {removed.join(', ')} {removed.length === 1 ? 'was' : 'were'} used for this result, but {removed.length === 1 ? 'is' : 'are'} no
@@ -381,15 +421,10 @@ export function AnalysisForm({ analysis, project, initial, onProject, onStarted 
               .filter((m) => isReuse || m.name === chosen[name] || (Array.isArray(chosen[name]) && chosen[name].includes(m.name)))
               .map((m) => <p key={m.name} className="hint">{outdatedNote(m)}</p>)}
             {shuffled.includes(name) && (
-              <div role="note" className="notes">
-                <p>The regions of {String(chosen[name])} have changed since you wrote these settings.</p>
-                <p>Before: {seen[name].names.map((n, i) => `${i + 1} ${n}`).join(', ')}</p>
-                <p>Now: {namesOf(chosen[name]).map((n, i) => `${i + 1} ${n}`).join(', ')}</p>
-                <div className="buttons">
-                  <button type="button" onClick={() => startAgain(name)}>Start again from the current regions</button>
-                  <button type="button" onClick={() => look(name)}>I have checked the numbers</button>
-                </div>
-              </div>
+              <NumbersChanged
+                about="wrote these settings" clear="Start again from the current regions" onClear={() => startAgain(name)} onKeep={() => look(name)}
+                before={[`label:${String(chosen[name])}`, ...seen[name].names].join('\n')} now={meaningOf(`label:${String(chosen[name])}`, project.models)}
+              />
             )}
             {(lost.includes(name) || emptied.includes(name)) && (
               <Toggle
@@ -406,7 +441,7 @@ export function AnalysisForm({ analysis, project, initial, onProject, onStarted 
         ))}
       </div>
       {error && <p role="alert">{error}</p>}
-      <footer><button className="primary" disabled={starting || shuffled.length > 0}>{starting ? 'Starting…' : 'Run'}</button></footer>
+      <footer><button className="primary" disabled={starting || shuffled.length > 0 || from !== undefined}>{starting ? 'Starting…' : 'Run'}</button></footer>
       {browsed && (
         <FileBrowser
           mode={browsed[1].widget === 'folder' ? 'folder' : 'csv'} onClose={() => setBrowsing(null)}

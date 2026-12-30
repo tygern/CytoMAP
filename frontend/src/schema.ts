@@ -38,6 +38,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/project/notes/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dismiss Notes
+         * @description Others may have been added since, and nobody has seen those.
+         */
+        post: operations["dismiss_notes_api_project_notes_dismiss_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/project/open": {
         parameters: {
             query?: never;
@@ -797,6 +817,11 @@ export interface components {
              */
             replace: boolean;
         };
+        /** NotesRequest */
+        NotesRequest: {
+            /** Notes */
+            notes: string[];
+        };
         /** OpenRequest */
         OpenRequest: {
             /** Revision */
@@ -878,12 +903,16 @@ export interface components {
         ProjectInfo: {
             /** Path */
             path: string | null;
+            /** Instance */
+            instance: string;
             /** Unsaved */
             unsaved: boolean;
             /** Samples */
             samples: components["schemas"]["SampleInfo"][];
             /** Warnings */
             warnings: string[];
+            /** Notes */
+            notes: string[];
             /** Models */
             models: components["schemas"]["ModelInfo"][];
             /** Drawings */
@@ -892,6 +921,16 @@ export interface components {
             };
             /** Revision */
             revision: number;
+            /**
+             * Runs
+             * @default {}
+             */
+            runs: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            };
             job: components["schemas"]["JobInfo"] | null;
         };
         /** RegionFilter */
@@ -973,6 +1012,8 @@ export interface components {
             surfaces: components["schemas"]["SurfaceInfo"][];
             /** Warnings */
             warnings: string[];
+            /** Unchecked */
+            unchecked: string[];
             /** Contents */
             contents: number;
         };
@@ -1123,6 +1164,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+        };
+    };
+    dismiss_notes_api_project_notes_dismiss_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

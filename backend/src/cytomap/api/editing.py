@@ -30,7 +30,15 @@ from cytomap.core.editing import (
 )
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
-from cytomap.core.provenance import mark_outdated, remember, set_regions
+from cytomap.core.provenance import (
+    FROM_CELLS,
+    mark_outdated,
+    measures_in,
+    remember,
+    rename_column,
+    rename_used,
+    set_regions,
+)
 from cytomap.core.sample import (
     AXES,
     CELL_COUNT,
@@ -110,6 +118,14 @@ def editing_routes(
                         chosen["path"] = [*new, *chosen["path"][len(old) :]]
                     elif model.name not in kept and new != old:
                         kept.append(model.name)
+                if follow:
+                    paths = {tuple(axis.split("/")): axis for axis in model.options.get("axes", [])}
+                    moved = {
+                        axis: "/".join((*new, *path[len(old) :]))
+                        for path, axis in paths.items()
+                        if path[: len(old)] == old
+                    }
+                    rename_used(model, {"gate"}, moved)
             if not kept:
                 return []
             return [
@@ -138,7 +154,29 @@ def editing_routes(
         def work() -> list[str]:
             samples = find_all(request.samples)
             notes: list[str] = []
-            elsewhere = any(new in s.channels for s in project.samples.values())
+            tables = [
+                table for s in project.samples.values() for table in (s, *s.neighbourhoods.values())
+            ]
+            elsewhere = any(new in table.column_names() for table in tables)
+
+            def follow(kinds: set[str], left: bool) -> None:
+                """Saved regions remember channels by name, to be used on other samples."""
+                kept = []
+                for model in project.models.values() if new else ():
+                    if "own" in kinds and model.data != request.data:
+                        continue
+                    if left or elsewhere:
+                        # Only find out whether it is used.
+                        if rename_used(model, kinds, {request.name: request.name}):
+                            kept.append(model.name)
+                    else:
+                        rename_used(model, kinds, {request.name: str(new)})
+                if kept:
+                    notes.append(
+                        f"{', '.join(kept)} still uses the channel called {request.name}, because "
+                        "the new name does not mean the same everywhere"
+                    )
+
             if request.data != "cells":
                 for sample in samples:
                     table = sample.table(request.data)
@@ -162,6 +200,16 @@ def editing_routes(
                         for k, v in table.channels.items()
                         if new or k != request.name
                     }
+                    if new:
+                        rename_column(sample, request.data, request.name, new)
+                follow(
+                    {"own"},
+                    any(
+                        request.name in s.neighbourhoods[request.data].own
+                        for s in project.samples.values()
+                        if request.data in s.neighbourhoods
+                    ),
+                )
                 return notes
             for sample in samples:
                 if request.name not in sample.channels:
@@ -175,28 +223,7 @@ def editing_routes(
                             f"{sample.name}: {', '.join(lost)} kept the same cells, but can no "
                             f"longer be adjusted without {request.name}"
                         )
-            # Saved regions remember channels by name, so that they can be used on other samples.
-            left = any(request.name in s.channels for s in project.samples.values())
-            kept = []
-            for model in project.models.values() if new else ():
-                # Neighbourhoods may have a channel of their own with either name.
-                another = any(
-                    {request.name, new} & s.neighbourhoods[model.data].own
-                    for s in project.samples.values()
-                    if model.data != "cells" and model.data in s.neighbourhoods
-                )
-                for chosen in model.options.get("channels", []):
-                    if chosen["name"] != request.name:
-                        continue
-                    if left or elsewhere or another:
-                        kept.append(model.name)
-                    else:
-                        chosen["name"] = new
-            if kept:
-                notes.append(
-                    f"{', '.join(kept)} still uses the channel called {request.name}, because the "
-                    "new name does not mean the same everywhere"
-                )
+            follow(FROM_CELLS, any(request.name in s.channels for s in project.samples.values()))
             return notes
 
         return change(work, request.revision)
@@ -301,6 +328,10 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
     """
     if name in project.models and not gate.replace:
         raise ValueError(f"There are already regions called {name}")
+    if name in [axis.name for axis in (gate.x, gate.y) if axis.kind == "label"] or (
+        gate.region and name == gate.region.model
+    ):
+        raise ValueError("Give the new regions a different name from the ones they are found from")
     shape = GateShape((gate.x.name, gate.y.name), gate.vertices, gate.log)
     options: dict[str, object] = {
         "axes": [_title(gate.x), _title(gate.y)],
@@ -327,7 +358,11 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
     for sample in project.samples.values():
         for table in (sample, *sample.neighbourhoods.values()):
             table.labels.pop(name, None)
-    model = Model(name, "Drawn", gate.data, options, 1, names=[name])
+    measures = measures_in(samples[0], gate.data, options)
+    for i, axis in enumerate((gate.x, gate.y)):
+        if axis.kind != "channel":  # Something else can have the same name.
+            measures[i] = axis.kind
+    model = Model(name, "Drawn", gate.data, options, 1, names=[name], measures=measures)
     remember(model, samples, project.models)
     for sample, labels in found:
         set_regions(sample, model, labels)

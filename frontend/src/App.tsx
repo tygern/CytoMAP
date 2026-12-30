@@ -1,10 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
-  addProject, ApiError, cancelJob, describeError, fetchJob, fetchProject, importCsv, importFlowJo, inspectCsv, listAnalyses,
+  addProject, ApiError, cancelJob, describeError, dismissNotes, fetchJob, fetchProject, importCsv, importFlowJo, inspectCsv, listAnalyses,
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
-import { AnalysisForm, forgetSamples, type Submitted } from './AnalysisForm'
-import { ask, edit, Outdated } from './edits'
+import { AnalysisForm, type Submitted } from './AnalysisForm'
+import { ask, differences, listed, Outdated, started, workspaceName } from './edits'
 import { Explorer } from './Explorer'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
@@ -31,7 +31,16 @@ const HELP = {
 const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '') || '/'
 const fileName = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.cytomap$/, '')
 
-interface Tab { id: number; kind: 'plot' | 'form' | 'job'; title: string; analysis?: Analysis; job?: Job; submitted?: Submitted }
+interface Tab {
+  id: number
+  kind: 'plot' | 'form' | 'job'
+  title: string
+  analysis?: Analysis
+  job?: Job
+  submitted?: Submitted
+  /** The workspace that it belongs to, if another has been opened since. */
+  from?: string
+}
 let nextTab = 1
 const newPlot = (): Tab => ({ id: nextTab, kind: 'plot', title: `Plot ${nextTab++}` })
 
@@ -51,7 +60,24 @@ export default function App() {
   const [managing, setManaging] = useState(false)
   const [inspection, setInspection] = useState<CsvInspection | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** What to know about the last change. Notes about files stay with the project instead. */
   const [notes, setNotes] = useState<string[]>([])
+  /** The project when a window for opening or saving was opened, or when its changes were last shown there. */
+  const looked = useRef<Project | null>(null)
+  const browse = (mode: 'open' | 'save') => { looked.current = project; setBrowsing(mode) }
+  /** The workspace that the tabs belong to. */
+  const [known, setKnown] = useState<{ instance: string; name: string } | null>(null)
+  const [replaced, setReplaced] = useState('')
+  if (project && (known?.instance !== project.instance || known.name !== workspaceName(project))) {
+    const next = { instance: project.instance, name: workspaceName(project) }
+    if (known && known.instance !== next.instance) {
+      // Somebody opened it from another window. Nothing here belongs to it, so say what comes from where.
+      setTabs((all) => all.map((t) => (t.kind === 'plot' ? t : { ...t, from: t.from ?? known.name })))
+      setReplaced(`Another workspace, ${next.name}, was opened from another window. Earlier results and settings now say that they are from ${known.name}. `
+        + 'Plots have started again, and anything that was being drawn in them was not saved.')
+    }
+    setKnown(next)
+  }
 
   const follow = (id: number) => {
     if (!watched.current.has(id)) setUnfinished((all) => (all.includes(id) ? all : [...all, id]))
@@ -63,7 +89,8 @@ export default function App() {
   const update = (next: Project) => {
     hear(next)
     if (next.job) follow(next.job.id)
-    if (next.warnings.length) setNotes(next.warnings)
+    const news = next.warnings.filter((note) => !next.notes.includes(note))
+    if (news.length) setNotes(news)
   }
 
   useEffect(() => {
@@ -130,26 +157,33 @@ export default function App() {
     if (id === active) setActive(next.at(-1)!.id)
   }
 
-  /** If this page is behind, show how things are now, and leave people to choose again. */
-  const upToDate = async <T,>(work: Promise<T>): Promise<T> => {
-    try {
-      return await work
-    } catch (reason) {
-      if (reason instanceof Outdated) hear(reason.project)
-      throw reason
+  /** Do something to the workspace as it was when somebody chose to. If anything they could see is different now,
+   * show how things are, and leave them to choose again. */
+  const decide = async (done: string, action: (revision: number, seen: Project) => Promise<Project | null>) => {
+    for (;;) {
+      const seen = looked.current!
+      try {
+        return await ask(seen.revision, (revision) => action(revision, seen))
+      } catch (reason) {
+        if (!(reason instanceof Outdated)) throw reason
+        hear(reason.project)
+        looked.current = reason.project
+        const changed = differences(seen, reason.project)
+        if (changed.length) throw new Error(`Nothing was ${done}, because ${listed(changed)} since this was shown. Look at it again, then choose again`)
+      }
     }
   }
-  const addTo = async (action: (revision: number) => Promise<Project>) =>
-    update(await upToDate(edit(project!.revision, action)))
+  const addTo = async (action: (revision: number) => Promise<Project>) => update((await decide('added', action))!)
 
   const openInstead = async (entry: FileEntry) => {
     // People agree to lose only the changes that they can see.
-    const { unsaved, revision: seen } = project!
-    if (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?')) return
-    const next = await upToDate(ask(seen, (revision) => openProject(entry.path, unsaved, revision)))
+    const next = await decide('opened', async (revision, { unsaved }) =>
+      (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?') ? null : openProject(entry.path, unsaved, revision)))
+    if (!next) return
     setNotes([])
-    forgetSamples()
+    setReplaced('')
     update(next)
+    setKnown({ instance: next.instance, name: workspaceName(next) })
     const plot = newPlot()
     setTabs([plot])
     setActive(plot.id)
@@ -169,9 +203,10 @@ export default function App() {
   }
 
   const save = async (folder: string, name: string, overwrite: boolean) => {
-    update(await saveProject({ folder, name, overwrite, revision: project!.revision }))
+    update((await decide('saved', (revision) => saveProject({ folder, name, overwrite, revision })))!)
     setBrowsing(null)
   }
+  const dismiss = () => dismissNotes(project!.notes).then(hear, (reason) => setError(describeError(reason)))
 
   const analysisOf = (tab: Tab) => tab.analysis ?? analyses.find((a) => a.title === tab.title)
   const ready = project !== null && project.samples.length > 0
@@ -180,8 +215,8 @@ export default function App() {
     <div className="app">
       <header className="top">
         <h1>CytoMAP</h1>
-        <button onClick={() => setBrowsing('open')}>Open…</button>
-        <button onClick={() => setBrowsing('save')} disabled={!ready}>Save…</button>
+        <button onClick={() => browse('open')}>Open…</button>
+        <button onClick={() => browse('save')} disabled={!ready}>Save…</button>
         <button onClick={() => setManaging(true)} disabled={!ready}>Samples…</button>
         <select
           className="button" aria-label="View" value=""
@@ -204,7 +239,7 @@ export default function App() {
         </select>
         {ready && (
           <p className="workspace">
-            {project.path ? fileName(project.path) : 'New workspace'}
+            {workspaceName(project)}
             {project.unsaved && ' (not saved)'}
           </p>
         )}
@@ -228,22 +263,20 @@ export default function App() {
           {error} <button onClick={() => setError(null)} aria-label="Dismiss">✕</button>
         </p>
       )}
-      {notes.length > 0 && (
-        <details className="banner warnings">
-          <summary>
-            {notes.length === 1 ? '1 note' : `${notes.length} notes`} about your data
-            <button aria-label="Dismiss notes" onClick={(e) => { e.preventDefault(); setNotes([]) }}>✕</button>
-          </summary>
-          <ul>{notes.map((note, i) => <li key={i}>{note}</li>)}</ul>
-        </details>
+      {replaced && (
+        <p role="alert" className="banner">
+          {replaced} <button onClick={() => setReplaced('')} aria-label="Dismiss">✕</button>
+        </p>
       )}
+      {project && <Notes about="your data" notes={project.notes} onDismiss={() => void dismiss()} />}
+      <Notes about="your last change" notes={notes} onDismiss={() => setNotes([])} />
       {ready ? (
         <>
           <nav className="tabs" role="tablist">
             {tabs.map((tab) => (
               <div key={tab.id} className={tab.id === active ? 'tab active' : 'tab'}>
                 <button role="tab" aria-selected={tab.id === active} onClick={() => setActive(tab.id)}>
-                  {tab.title}{tab.job?.status === 'running' && ' …'}
+                  {tab.title}{tab.from !== undefined && ` (earlier workspace: ${tab.from})`}{tab.job?.status === 'running' && ' …'}
                 </button>
                 <button aria-label={`Close ${tab.title}`} onClick={() => close(tab.id)}>✕</button>
               </div>
@@ -255,12 +288,21 @@ export default function App() {
             {tabs.map((tab) => (
               // Other tabs stay alive but hidden, so that nothing is lost when switching.
               <div key={tab.id} className="pane" hidden={tab.id !== active}>
-                {tab.kind === 'plot' && <Explorer project={project} onProject={update} onError={setError} showing={tab.id === active} />}
+                {tab.kind === 'plot' && <Explorer key={project.instance} project={project} onProject={update} onError={setError} showing={tab.id === active} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
-                    analysis={tab.analysis!} project={project} initial={tab.submitted} onProject={update}
-                    onStarted={(job, submitted) => {
-                      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, submitted } : t)))
+                    analysis={tab.analysis!} project={project} initial={tab.submitted} from={tab.from} onProject={update}
+                    onUse={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, from: undefined } : t)))}
+                    onRestart={() => {
+                      const fresh: Tab = { id: nextTab++, kind: 'form', title: tab.title, analysis: tab.analysis }
+                      setTabs((all) => all.map((t) => (t.id === tab.id ? fresh : t)))
+                      setActive(fresh.id)
+                    }}
+                    onStarted={(job, submitted, edited) => {
+                      started(job)
+                      // Keep whatever people have typed since.
+                      if (edited) add({ id: nextTab++, kind: 'job', title: tab.title, analysis: tab.analysis, job, submitted })
+                      else setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, submitted } : t)))
                       setProject((now) => now && { ...now, job })
                       follow(job.id)
                     }}
@@ -276,7 +318,7 @@ export default function App() {
                         {tab.submitted ? 'Change settings' : 'Run again…'}
                       </button>
                     )}
-                    <Suspense fallback={<p className="loading">Loading…</p>}><JobView job={tab.job!} /></Suspense>
+                    <Suspense fallback={<p className="loading">Loading…</p>}><JobView job={tab.job!} from={tab.from} /></Suspense>
                   </>
                 )}
               </div>
@@ -291,7 +333,7 @@ export default function App() {
               Open a CytoMAP workspace or FlowJo file, or import a folder of CSV files with one file
               per cell type.
             </p>
-            <button className="primary" onClick={() => setBrowsing('open')}>Choose files…</button>
+            <button className="primary" onClick={() => browse('open')}>Choose files…</button>
           </main>
         )
       )}
@@ -320,6 +362,18 @@ export default function App() {
         />
       )}
     </div>
+  )
+}
+
+function Notes({ about, notes, onDismiss }: { about: string; notes: string[]; onDismiss: () => void }) {
+  return notes.length > 0 && (
+    <details className="banner warnings">
+      <summary>
+        {notes.length === 1 ? '1 note' : `${notes.length} notes`} about {about}
+        <button aria-label={`Dismiss notes about ${about}`} onClick={(e) => { e.preventDefault(); onDismiss() }}>✕</button>
+      </summary>
+      <ul>{notes.map((note, i) => <li key={i}>{note}</li>)}</ul>
+    </details>
   )
 }
 

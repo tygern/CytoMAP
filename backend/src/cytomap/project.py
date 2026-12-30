@@ -12,8 +12,16 @@ from uuid import uuid4
 import numpy as np
 
 from cytomap.core.model import Model
-from cytomap.core.provenance import PARENTS, WITHIN, mark_outdated, parents, settle
-from cytomap.core.sample import AXES, Drawing, Neighbourhoods, Sample, Table
+from cytomap.core.provenance import (
+    PARENTS,
+    mark_outdated,
+    parents,
+    rename_inputs,
+    rename_used,
+    settle,
+    within,
+)
+from cytomap.core.sample import AXES, Drawing, Input, Neighbourhoods, Sample, Table
 from cytomap.io import workspace
 
 ABSENT = " (not in the file)"
@@ -49,8 +57,10 @@ class Project:
         self.path: Path | None = None
         self.unsaved = False
         self.revision = 0
-        self._opened_at = 0
-        """The revision when the current workspace took the place of another."""
+        self.instance = uuid4().hex
+        """Changes when another workspace is opened, but not when one is added to this."""
+        self.notes: list[str] = []
+        """What to know about the files that this came from, until somebody dismisses it."""
         self._on_disk: object = None
         """What the file held when it was last opened or saved here."""
         self._views: dict[int, tuple[int, Sample]] = {}
@@ -118,8 +128,8 @@ class Project:
         """Make a checked draft current. Samples stay the same objects, with new contents."""
         with self.lock:
             changed = changed or altered(self.samples, draft.samples)
-            settle(self.samples, draft.samples)
-            settle({}, dict(enumerate(draft.added)))
+            settle(self.samples, draft.samples, draft.models)
+            settle({}, dict(enumerate(draft.added)), draft.models)
             mark_outdated([*draft.samples.values(), *draft.added], draft.models)
             samples = {}
             for key, sample in draft.samples.items():
@@ -162,8 +172,7 @@ class Project:
                 )
 
         with self.lock:
-            if seen is not None and seen < self._opened_at:
-                raise Conflict("Another workspace has been opened since. Nothing was saved")
+            self.must_be_at(seen)
             check()
             contents = list(self.samples.values()), self.models, self.drawings
             workspace.save(path, *contents, before_replacing=check)
@@ -187,10 +196,11 @@ class Project:
             self.models, self.drawings = contents.models, contents.drawings
             self.path, self._on_disk = path, on_disk
             self.changed()
-            self._opened_at = self.revision
+            self.instance = uuid4().hex
             self.unsaved = False
         stale = [m.warning for m in contents.models.values() if m.outdated and contents.older]
-        return _update_notes(path, [*contents.notes, *stale]) + _sample_warnings(contents)
+        self.notes = _update_notes(path, [*contents.notes, *stale]) + _sample_warnings(contents)
+        return list(self.notes)
 
     def combine(
         self, path: Path, check: Callable[["Project"], object] = lambda new: None
@@ -253,16 +263,21 @@ class Project:
                     absent[name] = _free_name(f"{plain}{ABSENT}", taken)
         # Every name changes at once, or one might be renamed again because of another.
         renamed = names | absent
+
+        def moved(used: Input) -> Input:
+            if used.kind != "label":
+                return used
+            return used._replace(name=(renamed.get(used.name[0], used.name[0]),))
+
         for sample in contents.samples:
+            rename_inputs(sample, moved)
             for table in (sample, *sample.neighbourhoods.values()):
                 table.labels = {names.get(name, name): v for name, v in table.labels.items()}
-                table.origins = {
-                    names.get(name, name): replace(origin, parents=_moved(origin.parents, renamed))
-                    for name, origin in table.origins.items()
-                }
+                table.origins = {names.get(name, name): o for name, o in table.origins.items()}
         for model in incoming.values():
             model.name = names[model.name]
-            model.came_from = _moved(model.came_from, renamed)
+            model.came_from = {renamed.get(k, k): v for k, v in model.came_from.items()}
+            rename_used(model, {"label"}, renamed)
             for key in PARENTS:
                 used = model.options.get(key)
                 if isinstance(used, str):
@@ -277,13 +292,9 @@ class Project:
 def outdate_within(models: dict[str, Model], name: str, happened: str) -> None:
     """Regions within others cannot be found the same way once those are gone."""
     for model in models.values():
-        if name in parents(model, WITHIN):
+        if name in within(model):
             model.outdated = model.outdated or f"{name}, which it is within, was {happened}"
     mark_outdated([], models)
-
-
-def _moved(versions: dict[str, str], names: dict[str, str]) -> dict[str, str]:
-    return {names.get(name, name): version for name, version in versions.items()}
 
 
 def _sample_warnings(contents: workspace.Contents) -> list[str]:

@@ -43,7 +43,10 @@ def report(
         print(f"  DIFFERENT  {what}: MATLAB has {theirs.shape}, ours {ours.shape}")
         return
     scale = np.nanmax(np.abs(theirs), initial=0)
-    same = np.isclose(theirs, ours, rtol=CLOSE, atol=CLOSE * scale, equal_nan=True)
+    # Columns can be very different in size, such as positions beside a marker. But one that is
+    # nothing next to the rest may only be what rounding leaves of 0.
+    each = np.nanmax(np.abs(theirs), axis=0, initial=1e-4 * scale) if theirs.ndim == 2 else scale
+    same = np.isclose(theirs, ours, rtol=CLOSE, atol=CLOSE * each, equal_nan=True)
     if same.all():
         print(f"  same       {what}: {same.size:,} values")
         return

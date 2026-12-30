@@ -3,16 +3,26 @@
 import re
 from collections.abc import Iterable
 from dataclasses import replace
+from itertools import zip_longest
 
 import numpy as np
 
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import fill_missing, labels_for_cells
 from cytomap.core.progress import silent
-from cytomap.core.provenance import WITHIN, densities_of, parents, remember, set_labels
+from cytomap.core.provenance import (
+    densities_of,
+    inputs_of,
+    measures_in,
+    mode_in,
+    names_used,
+    parents,
+    record,
+    within,
+)
 from cytomap.core.sample import AXES, CELL_COUNT, Neighbourhoods, Sample, Table
 
-RULES = 3
+RULES = 4
 """Goes up when the same settings start to give different results. Files without it have 1."""
 
 EMPTIES = "it put neighbourhoods without any cells in its regions"
@@ -20,6 +30,7 @@ ZEROS = "it left out rows that measure 0, which are now used"
 UNKNOWN = "it may have left out rows that measure 0, or used neighbourhoods without any cells"
 DENSITIES = "an earlier version did not keep the units and sizes behind its densities"
 TOTALS = "it may have been drawn on the total of a channel, and plots now show the average"
+SOURCES = "an earlier version did not keep which regions it was made from"
 MEANS = "its averages counted cells without a value as 0, and those are now left out"
 
 
@@ -28,6 +39,54 @@ def upgrade(samples: list[Sample], models: dict[str, Model], rules: int) -> list
 
     Models that cannot be corrected are marked as outdated, which is saved with them.
     """
+    notes = _correct(samples, models, rules) if rules < 3 else []
+    _start_recording(samples, models)
+    return notes
+
+
+def _start_recording(samples: list[Sample], models: dict[str, Model]) -> None:
+    """Files did not say what was in the columns that regions were found from, so go by what is
+    there now."""
+    for model in models.values():
+        found = _tables(samples, model)
+        usual = [s for s in samples if model.data == "cells" or model.data in s.neighbourhoods]
+        for sample in [s for s, _ in found] or usual[:1]:
+            measures = measures_in(sample, model.data, model.options)
+            model.measures = model.measures or measures
+            model.mode = model.mode or (mode_in(sample, model.data, model.options) if found else "")
+        names = names_used(model.options)
+        model.measures = [
+            "label" if name in models else measure
+            for name, measure in zip_longest(names, model.measures, fillvalue="")
+        ]
+        gone = [
+            f"{sample.name} has no {'/'.join(used.name)}, which it was found from"
+            for sample, _ in found
+            for used, content in inputs_of(sample, model).items()
+            if not content and used.kind in ("channel", "gate")
+        ]
+        lost = model.algorithm == "Combined" and not parents(model)
+        if not model.outdated:
+            _mark(model, SOURCES if lost else "", *gone[:1])
+    for sample in samples:
+        for table in _all_tables(sample):
+            table.origins = {}
+    for model in models.values():
+        model.came_from = {p: models[p].signature for p in parents(model) if p in models}
+    # Regions also depend on what those that they came from were found from, and so on.
+    before = None
+    while before != (now := [dict(t.origins) for s in samples for t in _all_tables(s)]):
+        before = now
+        for sample in samples:
+            for model in models.values():
+                record(sample, model)
+
+
+def _all_tables(sample: Sample) -> list[Table]:
+    return [sample, *sample.neighbourhoods.values()]
+
+
+def _correct(samples: list[Sample], models: dict[str, Model], rules: int) -> list[str]:
     unsure = [model for model in models.values() if not model.outdated]
     for model in unsure:
         _mark(model, _rows_used(samples, model), DENSITIES if densities_of(model) else "")
@@ -47,12 +106,7 @@ def upgrade(samples: list[Sample], models: dict[str, Model], rules: int) -> list
         )
     for model in unsure:
         _mark(model, _changed_columns(samples, model), _outside_parent(samples, model))
-        remember(model, [], models)
-    for sample in samples:
-        for each in (sample, *sample.neighbourhoods.values()):
-            for model in models.values():
-                if model.name in each.labels:
-                    set_labels(sample, each, model, each.labels[model.name])
+        model.trained_on = {}
     return notes
 
 
@@ -123,7 +177,7 @@ def _rows_used(samples: list[Sample], model: Model) -> str:
                 sure = False
             else:
                 left_out &= values == 0
-        for name in parents(model, ("within_model",)):
+        for name in filter(None, [model.options.get("within_model")]):
             if name in table.labels:
                 left_out &= _wanted(table, model, name)
         if left_out.any():
@@ -145,9 +199,7 @@ def _changed_columns(samples: list[Sample], model: Model) -> str:
         for name in names:
             if name in table.own:
                 continue
-            if name not in sample.channels:  # An axis can also be a cell type.
-                if model.name in table.labels and name not in axes:
-                    return f"{sample.name} has no {name}, which it was found from"
+            if name not in sample.channels:
                 continue
             if table.averaged and np.isfinite(sample.channels[name]).all():
                 continue
@@ -160,7 +212,7 @@ def _changed_columns(samples: list[Sample], model: Model) -> str:
 
 def _outside_parent(samples: list[Sample], model: Model) -> str:
     """Whether it has rows that are not in the regions that it should be within."""
-    for name in parents(model, WITHIN):
+    for name in within(model):
         for sample, table in _tables(samples, model):
             if name not in table.labels:
                 return f"{sample.name} no longer has {name}, which it came from"

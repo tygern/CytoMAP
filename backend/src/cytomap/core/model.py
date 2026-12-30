@@ -11,9 +11,9 @@ from cytomap.core.sample import DataType
 
 _ONLY_NAMES = {
     "samples", "axes", "cell_types", "channels", "within", "within_model", "made_from",
-    "order_by", "order_name", "order_equation",
+    "order_by", "order_name", "order_equation", "number", "n_clusters",
 }  # fmt: skip
-"""Settings that can change just because something else was renamed."""
+"""Settings that can change without other regions being found, such as when something is renamed."""
 
 
 @dataclass
@@ -33,6 +33,10 @@ class Model:
     """How values were normalised across the samples it was trained on, to do the same again."""
     flat: bool | None = None
     """Whether it was found from densities of areas, not volumes. None if it did not use either."""
+    measures: list[str] = field(default_factory=list)
+    """What each of its channels or axes was, such as "own" or "total". See ``measures_in``."""
+    mode: str = ""
+    """How the neighbourhoods were made, if it uses their density inside the tissue."""
     trained_on: dict[str, float] = field(default_factory=dict)
     """The id of each sample that it was found from, and its micrometres per unit at the time."""
     came_from: dict[str, str] = field(default_factory=dict)

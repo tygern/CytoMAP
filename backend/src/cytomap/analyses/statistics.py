@@ -63,12 +63,14 @@ from cytomap.analyses.common import (
 from cytomap.analyses.spatial import OptionalModel, add_differences
 from cytomap.core.model import Model
 from cytomap.core.prepare import IntensityNormalisation, Normalisation, Prepared, unvarying
-from cytomap.core.sample import DataType, Neighbourhoods, Sample
+from cytomap.core.sample import DataType, Sample
 from cytomap.core.surfaces import tissue_size
 
 SECTION = "Statistics"
 VIOLIN_LIMIT = 20_000
 NARROW = 50
+POINTS = 2000
+"""The most positions along a pseudospace line that are shown."""
 """Tissue less wide than this many micrometres was probably measured in millimetres."""
 EXACT_ROWS = 9
 """Every order of this many rows can be tried: 362,880 of them. MATLAB has a similar limit."""
@@ -1328,16 +1330,12 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
             intensities,
             context,
             options.normalise_per,
+            rows=filled,
         )
 
-    shown = load(options.cell_types, options.channels)
     # Cells that are not of a type, or measure 0, belong on the line. Only empty places do not.
-    filled = np.concatenate(
-        [
-            table.counts > 0 if isinstance(table, Neighbourhoods) else np.ones(len(table), np.bool_)
-            for table in (s.table(options.data) for s in samples)
-        ]
-    )
+    filled = rows_with(context, samples, options.data, [])
+    shown = load(options.cell_types, options.channels)
     weights = np.array(
         [t.weight for t in options.sort_types] + [c.weight for c in options.sort_channels]
     )
@@ -1382,11 +1380,11 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
         if logged and options.log_order:
             by = _log_with_zeros(by, rows)
         known = np.isfinite(by).all(axis=1)
-        if empty := int((rows & ~filled).sum()):
+        if empty := sum(int((~filled[i]).sum()) for i in indices):
             result.notes.append(f"{title}: left out {empty:,} {what} without any cells")
-        if blank := int((rows & filled & ~known).sum()):
+        if blank := int((rows & ~known).sum()):
             result.notes.append(f"{title}: left out {blank:,} {what} without a value to arrange by")
-        rows = rows & filled & known
+        rows = rows & known
         if not rows.any():
             continue
         values, by = shown.values[rows], by[rows] * weights
@@ -1401,7 +1399,7 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
         top = np.where(np.isfinite(smooth), smooth, -np.inf).max(axis=0)
         smooth = smooth / np.where((top > 0) & np.isfinite(top), top, np.nan)
         place = np.arange(1, len(smooth) + 1)
-        few = np.unique(np.linspace(0, len(smooth) - 1, min(len(smooth), 2000)).astype(int))
+        few = np.unique(np.linspace(0, len(smooth) - 1, min(len(smooth), POINTS)).astype(int))
         lines = [
             plots.points(place[few], smooth[few, i], name, plots.CATEGORICAL[i % 10], "lines")
             for i, name in enumerate(shown.names)

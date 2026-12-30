@@ -253,7 +253,8 @@ def main(data: Path, out: Path, radius: float) -> None:
                 1 if label == "Combined" else len(samples)
             )
             saved = len(list(out.glob(f"correlation-{label}-{method}-map*.csv")))
-            report(f"{method}, {label.lower()}: number of maps", [expected], [saved])
+            what = f"{method}, {label.lower()}"
+            report(f"{what}: number of maps", [expected] * 2, [saved, min(len(done), expected)])
             for number, (title, table) in enumerate(list(done.items())[:expected], 1):
                 theirs = read(f"correlation-{label}-{method}-map{number}")
                 mine = table.iloc[:, 1:].to_numpy(float)

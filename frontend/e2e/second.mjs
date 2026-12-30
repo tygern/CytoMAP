@@ -479,7 +479,7 @@ try {
     await units.fill('0.5')
     await units.press('Enter')
     await page.waitForFunction(() => !document.querySelector('[aria-label="Micrometres in one unit of A"][aria-invalid]'))
-    assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b).map((b) => b.microns), [0.5, 0.5])
+    assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b).map((b) => b.microns), [0.5])
     // Nothing is removed from a page that has not heard of a change, until people look and choose again
     await behind('PATCH', '/api/samples/1', { annotation: 7 })
     const origin = dialog.getByRole('button', { name: 'Origin ✕' })
@@ -747,7 +747,7 @@ try {
     await behind('PATCH', '/api/samples/0', { annotation: 8 })
     const tried = scans().length
     await button('Run').click()
-    await again.getByText('Nothing was run, because the name, group or value of A changed').waitFor()
+    await again.getByText('Nothing was run, because the value of A changed from 3 to 8 since this was shown').waitFor()
     assert.equal(await again.getByLabel('Radius').inputValue(), '3')
     await behind('PATCH', '/api/samples/1', { annotation: 8 })
     await button('Run').click()
@@ -885,7 +885,7 @@ try {
     await page.getByRole('button', { name: 'Open…' }).click()
     await page.getByRole('button', { name: /^study\.cytomap/ }).click()
     await page.getByRole('button', { name: 'Open instead' }).click()
-    await dialog.getByRole('alert').filter({ hasText: 'changed since this was shown' }).waitFor()
+    await dialog.getByRole('alert').filter({ hasText: 'Nothing was opened, because the value of A changed' }).waitFor()
     assert.equal((await page.evaluate(async () => (await fetch('/api/project')).json())).samples[0].annotation, 10)
     await page.getByRole('button', { name: 'Open instead' }).click()
     await dialog.waitFor({ state: 'detached' })

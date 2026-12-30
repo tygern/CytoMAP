@@ -119,3 +119,59 @@ def test_pages_can_tell_which_samples_changed(app: App) -> None:
     assert app.client.post(url, json={"data": "raster", "columns": gate}).status_code == 200
     app.client.patch("/api/samples/1", json={"group": 6})
     assert contents(app) == scanned
+
+
+def test_only_what_was_on_screen_is_saved(app: App, tmp_path: Path) -> None:
+    seen = elsewhere(app)
+    body = {"folder": str(tmp_path), "name": "new"}
+    refused(app.client.post("/api/project/save", json=body | {"revision": seen}))
+    assert not list(tmp_path.iterdir())
+    now = body | {"revision": app.project.revision}
+    assert app.client.post("/api/project/save", json=now).status_code == 200
+
+
+def test_another_workspace_is_a_new_instance(app: App, tmp_path: Path) -> None:
+    Project([tissue("Other")]).save(tmp_path / "other.cytomap")
+    body = {"path": str(tmp_path / "other.cytomap"), "discard": True}
+    first = state(app)["instance"]
+    app.ok("manage.move", samples=[0], x=5)
+    app.client.post("/api/project/add", json=body)
+    assert state(app)["instance"] == first
+    assert app.client.post("/api/project/open", json=body).json()["instance"] != first
+
+
+def test_analyses_say_which_changes_were_theirs(app: App) -> None:
+    before = state(app)
+    app.ok("manage.move", samples=[0], x=5)
+    app.client.patch("/api/samples/1", json={"group": 5})
+    after = state(app)
+    assert before["runs"] == {}
+    assert after["runs"] == {"1": [before["revision"], before["revision"] + 1]}
+    assert after["revision"] == before["revision"] + 2
+
+
+def test_notes_about_files_last_until_they_are_dismissed(app: App, tmp_path: Path) -> None:
+    Project([tissue("Other")]).save(tmp_path / "other.cytomap")
+    app.project.notes = ["First"]
+    # A model of the same name is added under another, which is worth a note.
+    other = Project([tissue("Other")])
+    other.models["Classes"] = Model("Classes", "Test", "cells", {}, 2, names=["Low", "High"])
+    other.save(tmp_path / "same.cytomap")
+    added = app.client.post("/api/project/add", json={"path": str(tmp_path / "same.cytomap")})
+    [news] = added.json()["warnings"]
+    changed = app.client.patch("/api/samples/0", json={"group": 5}).json()
+    assert (changed["warnings"], changed["notes"]) == ([], ["First", news])
+    assert state(app)["notes"] == ["First", news]
+    # Only those that were seen are dismissed.
+    left = app.client.post("/api/project/notes/dismiss", json={"notes": ["First"]}).json()
+    assert left["notes"] == state(app)["notes"] == [news]
+    body = {"path": str(tmp_path / "other.cytomap"), "discard": True}
+    assert app.client.post("/api/project/open", json=body).json()["notes"] == []
+
+
+def test_samples_say_which_channels_to_check(app: App) -> None:
+    app.project.samples[0].unchecked = {"M"}
+    app.project.changed()
+    first, second = state(app)["samples"]
+    assert (first["unchecked"], second["unchecked"]) == (["M"], [])
+    assert first["warnings"] and not second["warnings"]

@@ -179,6 +179,7 @@ dialog footer form { display: flex; flex: 1; gap: 8px; }
 .import { overflow-y: auto; }
 fieldset { min-width: 0; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 5px; }
 legend { font-weight: 600; }
+.saved small { display: block; color: var(--bad); }
 table { width: 100%; border-spacing: 6px 3px; }
 th { text-align: left; font-weight: 500; }
 td:nth-child(3), td:nth-child(4) { width: 100px; }

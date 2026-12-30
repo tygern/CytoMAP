@@ -3,7 +3,7 @@
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
 import numpy as np
@@ -20,16 +20,17 @@ CELL_COUNT = "Cells per neighbourhood"
 _POSITION_WORD = "(position|pos|centroid|center|centre)?"
 
 
-@dataclass(frozen=True)
-class Origin:
-    """Where the regions in one table came from."""
+class Input(NamedTuple):
+    """Something in a sample that regions were found from."""
 
-    version: str
-    """Changes whenever the rows are divided differently, but not when rows are added or lost."""
-    parents: dict[str, str] = field(default_factory=dict)
-    """The versions that the regions they are within or made from had in this table."""
-    microns: float = 1
-    """Micrometres per unit when they were made."""
+    place: DataType
+    """The table that holds it. What neighbourhoods add up from the cells is held by the cells."""
+    kind: Literal["channel", "gate", "label", "scale"]
+    name: tuple[str, ...]
+
+
+Inputs = dict[Input, str]
+"""A fingerprint of what each held at the time."""
 
 
 @dataclass(eq=False)
@@ -42,8 +43,8 @@ class Table:
     """Membership for cells; number of cells for neighbourhoods."""
     labels: dict[str, NDArray[np.int32]] = field(default_factory=dict)
     """Cluster or region number given by each model; 0 means none."""
-    origins: dict[str, Origin] = field(default_factory=dict, kw_only=True)
-    """What is known about the regions in ``labels``."""
+    origins: dict[str, Inputs] = field(default_factory=dict, kw_only=True)
+    """What the regions in ``labels`` were found from."""
     unchecked: set[str] = field(default_factory=set, kw_only=True)
     """Columns of 0 and 1 from earlier versions. If an equation made them, blanks may be wrong."""
 

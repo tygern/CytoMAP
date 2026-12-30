@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { Column, Model, Project, Sample } from './api'
 
 export const key = (path: string[]) => path.join('/')
@@ -68,16 +68,16 @@ export function CheckList({ options, chosen, onChange, extra, label }: {
   )
 }
 
-/** A number box that people can clear or leave half typed, such as "-". With `settled`, it waits until
- * people press Enter or move on, for changes that are saved. With `strict`, anything that is not a number is
- * kept for correction and passed on as NaN, so that it cannot be mistaken for the last number. */
-export function NumberInput({ value, onChange, label, placeholder, settled, strict, drafts }: {
+/** Read a number, or null from nothing. Text that is not a number gives NaN. */
+export const readNumber = (typed: string) => (typed.trim() === '' ? null : Number.isFinite(Number(typed)) ? Number(typed) : Number.NaN)
+
+/** A number box that people can clear or leave half typed, such as "-". With `strict`, anything that is not a
+ * number is kept for correction and passed on as NaN, so that it cannot be mistaken for the last number. */
+export function NumberInput({ value, onChange, label, placeholder, strict, drafts }: {
   value: number | null
-  /** With `settled`, it may answer whether the change was made. If not, the text stays to be corrected. */
   onChange: (value: number | null) => unknown
   label: string
   placeholder?: string
-  settled?: boolean
   strict?: boolean
   /** Where to keep text that is not a number, in case this box goes away and comes back. */
   drafts?: Map<string, string>
@@ -86,56 +86,104 @@ export function NumberInput({ value, onChange, label, placeholder, settled, stri
     (Number.isNaN(number) ? drafts?.get(label) ?? '' : number === null ? '' : String(number))
   const [text, setText] = useState(written(value))
   const [shown, setShown] = useState(value)
-  const [refused, setRefused] = useState(false)
-  /** What was last sent to be saved. Its arrival should not disturb whatever people have typed since. */
-  const [sent, setSent] = useState<number | null>()
   if (!Object.is(value, shown)) {
     // Something else changed the value, so show it.
     setShown(value)
-    if (!Object.is(value, sent)) setText(written(value))
-    setSent(undefined)
+    setText(written(value))
   }
-  const read = (typed: string) => (typed.trim() === '' ? null : Number(typed))
-  const wrong = refused || (strict && !settled) ? refused || Number.isNaN(value) : !['', '-', '.', '-.'].includes(text.trim()) && !Number.isFinite(read(text))
-  const settle = () => {
-    const next = read(text)
-    const usable = next === null || Number.isFinite(next)
-    if (settled && (next !== shown || refused) && (usable || strict)) {
-      const answer = onChange(usable ? next : Number.NaN)
-      if (answer instanceof Promise) {
-        setSent(next)
-        void answer.then((made) => {
-          setRefused(!made)
-          if (made) return
-          setSent(undefined)
-          setText(text)
-        })
-        return
-      }
-    }
-    if (Number.isNaN(shown)) return
-    // Whoever is told may refuse the change, so go back to the current value until it really changes.
-    setText(written(shown))
-  }
+  const wrong = strict ? Number.isNaN(value) : !['', '-', '.', '-.'].includes(text.trim()) && Number.isNaN(readNumber(text))
   return (
     <input
       type="text" inputMode="decimal" aria-label={label} placeholder={placeholder} value={text}
       aria-invalid={wrong || undefined}
       onChange={(e) => {
         setText(e.target.value)
-        if (settled) return
-        let next = read(e.target.value)
-        if (next !== null && !Number.isFinite(next)) {
+        const next = readNumber(e.target.value)
+        if (Number.isNaN(next)) {
           if (!strict) return
-          next = Number.NaN
           drafts?.set(label, e.target.value)
         }
         setShown(next)
         onChange(next)
       }}
-      onBlur={settle}
-      onKeyDown={(e) => { if (settled && e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() } }}
+      onBlur={() => { if (!Number.isNaN(shown)) setText(written(shown)) }}
     />
+  )
+}
+
+/** A box that saves what is typed once people press Enter or move on. Until that is known to have worked, the text
+ * stays, with what is really saved beside it. */
+export function SavedInput({ value, save, label, placeholder, number, onTyped }: {
+  /** What is saved now. */
+  value: string
+  /** Answers whether it was saved. */
+  save: (typed: string) => Promise<boolean>
+  label: string
+  placeholder?: string
+  number?: boolean
+  /** Hears of text that is not saved yet, and null once there is none. */
+  onTyped?: (typed: string | null) => void
+}) {
+  /** What people typed, or null once that is what is saved. */
+  const [typed, setTyped] = useState<string | null>(null)
+  /** It is not tried again until people change it or press Enter. */
+  const [refused, setRefused] = useState(false)
+  /** The same text, whether people have finished typing it, and what is being sent. Answers find these as they are
+   * by then. */
+  const now = useRef({ typed: null as string | null, finished: false, sending: null as string | null })
+  const latest = useRef(save)
+  useLayoutEffect(() => { latest.current = save })
+  const type = (text: string | null) => {
+    now.current.typed = text
+    now.current.finished = false
+    setTyped(text)
+    setRefused(false)
+    onTyped?.(text)
+  }
+  const matches = typed !== null && (typed === value || (number === true && typed.trim() !== '' && Number(typed) === Number(value)))
+  useEffect(() => {
+    // Somebody else saved the same.
+    if (refused && matches) type(null)
+  })
+  const finish = async () => {
+    const box = now.current
+    if (box.typed === null || box.typed === box.sending) return
+    if (matches && box.sending === null) {
+      type(null)
+      return
+    }
+    box.finished = true
+    if (box.sending !== null) return
+    // Whatever was typed while waiting for an answer is sent after it.
+    while (box.finished && box.typed !== null) {
+      box.finished = false
+      box.sending = box.typed
+      const made = await latest.current(box.sending)
+      const newer = box.typed !== box.sending
+      box.sending = null
+      if (made && !newer) type(null)
+      if (!made) {
+        // Look at what is saved now before sending anything else.
+        box.finished = false
+        setRefused(true)
+      }
+    }
+  }
+  return (
+    <span className="saved">
+      <input
+        type="text" inputMode={number ? 'decimal' : undefined} aria-label={label} placeholder={placeholder} value={typed ?? value}
+        aria-invalid={refused || undefined}
+        onChange={(e) => type(e.target.value)} onBlur={() => { if (!refused) void finish() }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Enter') return
+          e.preventDefault()
+          void finish()
+          e.currentTarget.blur()
+        }}
+      />
+      {typed !== null && !matches && <small>Saved: {value || 'nothing'}</small>}
+    </span>
   )
 }
 
@@ -144,11 +192,14 @@ export function ColourInput({ value, onChange, label }: {
   value: string; onChange: (colour: string) => void; label: string
 }) {
   const [draft, setDraft] = useState<string | null>(null)
+  // Other things may have been saved by the time that it is.
+  const latest = useRef(onChange)
+  useLayoutEffect(() => { latest.current = onChange })
   useEffect(() => {
     if (draft === null) return
-    const timer = setTimeout(() => { setDraft(null); onChange(draft) }, 400)
+    const timer = setTimeout(() => { setDraft(null); latest.current(draft) }, 400)
     return () => clearTimeout(timer)
-  }, [draft]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draft])
   return <input type="color" aria-label={label} title={label} value={draft ?? value} onChange={(e) => setDraft(e.target.value)} />
 }
 
@@ -181,6 +232,36 @@ export function shared(samples: Sample[], data: string) {
 
 export const mixedNote = (mixed: string[]) =>
   `${mixed.join(', ')} cannot be used for these samples together, because in some it was made for neighbourhoods and in others it is an average of the cells.`
+
+/** What the numbers of a column stand for. If it is a set of regions, that depends on what they are called. */
+export const meaningOf = (id: string, models: Model[]) =>
+  [id, ...(id.startsWith('label:') ? models.find((m) => `label:${m.name}` === id)?.names ?? [] : [])].join('\n')
+
+/** Says that numbers typed for some regions may now mean others, until people choose what to do. */
+export function NumbersChanged({ about, before, now, onKeep, onClear, clear }: {
+  about: string
+  /** What the numbers stood for, and what they would now. See `meaningOf`. */
+  before: string; now: string
+  onKeep: () => void; onClear: () => void; clear: string
+}) {
+  const [[old, ...were], [next, ...are]] = [before, now].map((meaning) => meaning.split('\n'))
+  const nameOf = (id: string) => id.slice(id.indexOf(':') + 1)
+  const numbered = (names: string[]) => names.map((n, i) => `${i + 1} ${n}`).join(', ') || 'none'
+  return (
+    <div role="note" className="notes">
+      <p>
+        {old === next ? `The regions of ${nameOf(next)} have changed since you ${about}.`
+          : `You ${about} for ${nameOf(old)}, which is not available now. They would be used for ${nameOf(next)} instead.`}
+      </p>
+      {were.length > 0 && <p>Before: {numbered(were)}</p>}
+      {are.length > 0 && <p>Now: {numbered(are)}</p>}
+      <div className="buttons">
+        <button type="button" onClick={onClear}>{clear}</button>
+        <button type="button" onClick={onKeep}>I have checked the numbers</button>
+      </div>
+    </div>
+  )
+}
 
 /** Where chosen regions are now, by name, or null if the names do not say. */
 export function followRegions(chosen: number[], before: string[], now: string[]): number[] | null {

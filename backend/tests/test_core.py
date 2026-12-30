@@ -81,6 +81,16 @@ def test_surface_drops_small_pieces() -> None:
         surfaces.alpha_shape(points, 0.1)
 
 
+def test_moving_a_stack_does_not_change_its_surface() -> None:
+    """Every block between the points fits a sphere of exactly this radius, apart from rounding."""
+    steps = np.meshgrid(np.arange(9) * 8.0, np.arange(9) * 8.0, np.arange(5) * 4.0)
+    stack = np.stack(steps, axis=-1).reshape(-1, 3)
+    for move in (0, 0.1, 0.3, 1000.7):
+        assert surfaces.alpha_shape(stack + move, 6, 50, 50).size == pytest.approx(64 * 64 * 16)
+    with pytest.raises(ValueError, match="No surface"):
+        surfaces.alpha_shape(stack, 5.99, 50, 50)
+
+
 def test_pieces_and_holes_joined_at_a_corner_count_as_one() -> None:
     """As in MATLAB, where they are measured together."""
 

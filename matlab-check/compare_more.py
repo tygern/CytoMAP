@@ -13,6 +13,7 @@ from compare import report, result
 from scipy.spatial import procrustes
 from sklearn.neighbors import NearestNeighbors
 
+from cytomap.analyses import statistics
 from cytomap.analyses.base import REGISTRY, Context
 from cytomap.core import clustering, embedding, images, surfaces
 from cytomap.core.neighbourhoods import raster_scan
@@ -57,6 +58,7 @@ def main(data: Path, out: Path, image: Path) -> None:
         ("composition", "Composition", "Average per cell"),
         ("raw", "Number of cells", "Sum"),
     ):
+        statistics.POINTS = 10**9  # Compare every position, not just those that are shown.
         done = run(
             "Pseudospace", cell_types=gates, channels=[{"name": n} for n in names],
             sort_types=[gates[0] | {"weight": 1}, gates[1] | {"weight": -0.5}],
@@ -64,9 +66,7 @@ def main(data: Path, out: Path, image: Path) -> None:
         )  # fmt: skip
         mine = np.array(done.tables[0].rows, float)
         theirs = read(f"pseudospace-{name}")
-        report(f"rows used, {name}", [len(theirs)], [mine[-1, 0]])
-        if len(theirs) == mine[-1, 0]:
-            report(f"every line, {name}", theirs[mine[:, 0].astype(int) - 1], mine[:, 1:])
+        report(f"every line, {name}", theirs, mine[:, 1:])
 
     print("Surfaces")
     cells, points = samples[0].positions(), read("surface-points")
@@ -101,12 +101,14 @@ def main(data: Path, out: Path, image: Path) -> None:
                    window=window, surface="Tissue" if area == "Tissue" else "")  # fmt: skip
         table = pd.DataFrame(done.tables[0].rows, columns=done.tables[0].columns)
         lines = pd.read_csv(out / f"ripley-{area}.csv", header=None)
-        # It writes the type from Type1CD3.csv as All/1CD3.
-        offered = {name.split("/")[-1] for name in lines[0]}
-        kept = table["Cell type"].str.removeprefix("Type").isin(offered)
-        if not kept.all():
-            print(f"  The original cannot choose {', '.join(table['Cell type'][~kept].unique())}")
-        table = table[kept]
+        # It writes the type from Type1CD3.csv as All/1CD3. Its window loses the last type if there
+        # are as many as samples.
+        types = [g["path"][-1].removeprefix("Type") for g in gates]
+        if len(types) >= len(samples):
+            print(f"  The original cannot choose {types.pop()}")
+        offered = [name.split("/")[-1] for name in lines[0]]
+        report(f"{window}: every type once", [offered.count(t) for t in types], [1] * len(types))
+        report(f"{window}: number of lines", [len(offered)], [len(types)])
         # Each line has the samples one after another, in their order.
         for name, distances, values in lines.to_numpy():
             own = table[table["Cell type"].str.removeprefix("Type") == name.split("/")[-1]]

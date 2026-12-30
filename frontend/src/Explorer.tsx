@@ -15,7 +15,8 @@ import {
 import { PICTURES, savePicture, saveText, type Key, type PictureKind } from './saving'
 import { sharedDeck } from './SharedDrawing'
 import {
-  CheckList, chosenSamples, ColourInput, columnOf, followRegions, holding, key, mixedNote, NumberInput, outdatedNote, shared, titleOf, Toggle,
+  CheckList, chosenSamples, ColourInput, columnOf, followRegions, holding, key, meaningOf, mixedNote, NumberInput, outdatedNote, readNumber, NumbersChanged,
+  SavedInput, shared, titleOf, Toggle,
 } from './widgets'
 
 type SurfaceShape = Awaited<ReturnType<typeof fetchSurface>>
@@ -126,8 +127,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const [angles, setAngles] = useState<[number, number]>([-37, 30])
   const [styles, setStyles] = useState<Record<string, Style>>({})
   const [order, setOrder] = useState<string[]>([])
-  /** With what the regions were called, if it is a slice of those. */
-  const [slider, setSlider] = useState<{ middle: number; width: number; names: string[] } | null>(null)
+  /** With what its numbers stood for. See `meaningOf`. */
+  const [slider, setSlider] = useState<{ middle: number; width: number; meaning: string } | null>(null)
   /** Text in the number boxes that is not a number. */
   const [drafts] = useState(() => new Map<string, string>())
   const [tool, setTool] = useState<Tool | null>(null)
@@ -184,12 +185,30 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const model = project.models.find((m) => m.name === settings.model && available.labels.includes(m.name))
   const regions = model ? followRegions(settings.regions, settings.names, model.names) : []
   const region = model && regions?.length ? { model: model.name, regions } : null
-  const sliced = project.models.find((m) => names.filterBy === `label:${m.name}`)
-  /** Why it is not clear what to plot. */
-  const unsure = regions === null ? `The regions of ${model!.name} have changed. Choose again which to plot.`
-    : slider && sliced && slider.names.join('\n') !== sliced.names.join('\n') ? `The regions of ${sliced.name} have changed. Choose the slice again.` : ''
   const set = (change: Partial<Settings>) => setSettings((old) => ({ ...old, ...change }))
   const wantedAxes = settings.in3d ? [names.x, names.y, names.z] : [names.x, names.y]
+  /** The scales that can be set now. Histograms make their own vertical one. */
+  const flat = draw !== 'points' && !settings.in3d
+  const colourLimits = !flat && names.colour !== '' && !project.models.some((m) => names.colour === `label:${m.name}`)
+  const scaled = [...wantedAxes.keys(), ...(colourLimits ? [3] : [])].filter((i) => i !== 1 || !flat || draw === 'line')
+  const scaleName = (i: number) => (i === 3 ? 'Colour' : ['Horizontal', 'Vertical', 'Depth'][i])
+  const scaleColumns = [names.x, names.y, names.z, names.colour]
+  const limited = ({ low, high }: AxisSettings) => low !== null || high !== null
+  /** Limits that were set for something else, such as regions that have changed since. */
+  const doubtful = [
+    ...scaled.filter((i) => limited(axisSettings[i])).map((i) => ({
+      what: `${scaleName(i).toLowerCase()} limits`, column: scaleColumns[i], meaning: axisSettings[i].meaning ?? '',
+      keep: (meaning: string) => setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, meaning } : a))),
+      clear: () => setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, low: null, high: null } : a))),
+    })),
+    ...(slider && names.filterBy ? [{
+      what: 'slice', column: names.filterBy, meaning: slider.meaning,
+      keep: (meaning: string) => setSlider((old) => old && { ...old, meaning }), clear: () => setSlider(null),
+    }] : []),
+  ].filter(({ column, meaning }) => meaningOf(column, project.models) !== meaning)
+  /** Why it is not clear what to plot. */
+  const unsure = regions === null ? `The regions of ${model!.name} have changed. Choose again which to plot.`
+    : doubtful.length ? `The ${doubtful.map(({ what }) => what).join(' and ')} may now mean something else. Check them beside the plot.` : ''
   const narrowed = types.length > 0 || region !== null
 
   const wanted = {
@@ -237,7 +256,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       setLoaded({
         request, data, axes: wantedAxes, filterBy: names.filterBy, colour: names.colour,
         titles: [
-          ...asked.map((id) => titleOf(id, available)),
+          // Say so wherever the title goes, such as in saved files.
+          ...asked.map((id) => `${titleOf(id, available)}${samples.some((s) => unsureOf(s, id)) ? ' (undefined values may have been counted as 0 or 1)' : ''}`),
           // Each series is ranked on its own, so the same place can have a different rank in each.
           ...(names.colour === DENSITY ? [`Density, as a percentile within each sample${types.length ? ' and cell type' : ''}`] : []),
         ],
@@ -479,7 +499,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const drawOnTissue = () => {
     set({ x: X, y: Y, in3d: false })
     setDraw('points')
-    setAxisSettings((all) => all.map((a, i) => (i < 2 ? { ...a, log: false } : a)))
+    setAxisSettings((all) => all.map((a, i) => (
+      i > 1 ? a : { ...a, log: false, ...([names.x, names.y][i] !== [X, Y][i] && { low: null, high: null }) })))
   }
   const begin = (next: Tool) => {
     stop()
@@ -652,6 +673,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     return true
   }
 
+  /** Answers whether it was changed. */
   const changeSurface = async (name: string, look: { colour?: string; opacity?: number }) => {
     onError(null)
     try {
@@ -660,10 +682,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
         if (!own) continue
         const next = await upToDate(project.revision, (revision) =>
           editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...look, revision }))
-        if (!next) return
+        if (!next) return false
         onProject(next)
       }
-    } catch (reason) { onError(describeError(reason)) }
+      return true
+    } catch (reason) {
+      onError(describeError(reason))
+      return false
+    }
   }
 
   const limits = colourRange.map((v) => String(Number(v.toPrecision(3))))
@@ -707,9 +733,6 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const gateable = data !== 'cells' || [names.x, names.y].every((id) => id.startsWith('channel:'))
   const single = types.length === 1 ? types[0] : null
 
-  /** The scales that can be set now. Histograms make their own vertical one. */
-  const scaled = [...activeAxes.filter((i) => i !== 1 || !curves || draw === 'line'), ...(colourBy && !colourModel ? [3] : [])]
-  const scaleName = (i: number) => (i === 3 ? 'Colour' : ['Horizontal', 'Vertical', 'Depth'][i])
   /** A box whose text is not a number, so the plot does not show what was meant. */
   const unreadable = [
     ...scaled.flatMap((i) => [
@@ -917,9 +940,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               {['Turn', 'Tilt'].map((name, i) => (
                 <label key={name}>
                   {name} (degrees)
-                  <NumberInput
-                    label={`${name} in degrees`} value={angles[i]} settled
-                    onChange={(v) => v !== null && setAngles((all) => (i ? [all[0], Math.max(-90, Math.min(90, v))] : [v, all[1]]))}
+                  <SavedInput
+                    label={`${name} in degrees`} value={String(angles[i])} number
+                    save={async (typed) => {
+                      const v = readNumber(typed)
+                      if (v === null || Number.isNaN(v)) return false
+                      setAngles((all) => (i ? [all[0], Math.max(-90, Math.min(90, v))] : [v, all[1]]))
+                      return true
+                    }}
                   />
                 </label>
               ))}
@@ -939,14 +967,17 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 step={(filterRange[1] - filterRange[0]) / 200}
                 value={slider?.middle ?? (filterRange[0] + filterRange[1]) / 2}
                 onChange={(e) => setSlider({
-                  middle: Number(e.target.value), width: slider?.width ?? (filterRange[1] - filterRange[0]) / 5, names: sliced?.names ?? [],
+                  middle: Number(e.target.value), width: slider?.width ?? (filterRange[1] - filterRange[0]) / 5,
+                  meaning: slider?.meaning ?? meaningOf(names.filterBy, project.models),
                 })}
               />
               <label>
                 Thickness
                 <NumberInput
                   label="Thickness of the slice" strict drafts={drafts} value={slider?.width ?? null} placeholder="Everything"
-                  onChange={(width) => setSlider(width === null ? null : { middle: slider?.middle ?? (filterRange[0] + filterRange[1]) / 2, width, names: sliced?.names ?? [] })}
+                  onChange={(width) => setSlider(width === null ? null : {
+                    middle: slider?.middle ?? (filterRange[0] + filterRange[1]) / 2, width, meaning: slider?.meaning ?? meaningOf(names.filterBy, project.models),
+                  })}
                 />
               </label>
             </div>
@@ -958,8 +989,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             <thead><tr><th /><th>From</th><th>To</th><th>Log</th><th>Flip</th></tr></thead>
             <tbody>
               {scaled.map((i) => {
-                const change = (next: Partial<AxisSettings>) =>
-                  setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, ...next } : a)))
+                const change = (next: Partial<AxisSettings>) => setAxisSettings((all) => all.map((a, j) =>
+                  (j === i ? { ...a, ...next, meaning: limited(a) ? a.meaning : meaningOf(scaleColumns[i], project.models) } : a)))
                 const title = scaleName(i)
                 return (
                   <tr key={i}>
@@ -1053,9 +1084,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               return own && (
                 <span className="tools">
                   <ColourInput label={`Colour of ${name}`} value={surfaceColour(name)} onChange={(colour) => void changeSurface(name, { colour })} />
-                  <NumberInput
-                    label={`Opacity of ${name}, %`} settled value={Math.round(100 * own.opacity)}
-                    onChange={(v) => v !== null && void changeSurface(name, { opacity: Math.min(100, Math.max(0, v)) / 100 })}
+                  <SavedInput
+                    label={`Opacity of ${name}, %`} number value={String(Number((100 * own.opacity).toPrecision(6)))}
+                    save={async (typed) => {
+                      const v = readNumber(typed)
+                      if (v !== null && v >= 0 && v <= 100) return changeSurface(name, { opacity: v / 100 })
+                      onError(`The opacity of ${name} was not changed. It should be from 0 to 100`)
+                      return false
+                    }}
                   />
                   {own.colour && <button aria-label={`Reset the colour of ${name}`} title="Use the automatic colour" onClick={() => void changeSurface(name, { colour: '' })}>↺</button>}
                 </span>
@@ -1157,6 +1193,16 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           {!busy && unreadable.length > 0 && <small role="alert">{unreadable.join(' and ')} should be a number like 50.5.</small>}
           <p role="status">{status()}{unshown && <b> {unshown}</b>}</p>
         </div>
+        {doubtful.map(({ what, column, meaning, keep, clear }) => {
+          const now = meaningOf(column, project.models)
+          return (
+            <NumbersChanged
+              key={what} about={`chose the ${what}`} before={meaning} now={now} clear={`Clear the ${what}`} onKeep={() => keep(now)} onClear={clear}
+            />
+          )
+        })}
+        {samples.filter((s) => loaded && [...loaded.axes, loaded.colour, loaded.filterBy].some((id) => unsureOf(s, id)))
+          .flatMap((s) => s.warnings).map((warning) => <p key={warning} role="note" className="notes">{warning}</p>)}
         <div className="plot" ref={holder} data-ready={ready || undefined}>
           {complete && box.width > 0 && (
             <PlotCanvas
@@ -1276,6 +1322,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   )
 }
 
+/** Whether a column came from an earlier version that did not keep undefined values. */
+const unsureOf = (sample: Sample, id: string) => id.startsWith('channel:') && sample.unchecked.includes(id.slice(8))
 /** How a gate is saved in each of some samples, to notice when that changes. */
 const savedGate = (samples: Sample[], path: string[]) => JSON.stringify(samples.toSorted((a, b) => a.id - b.id).map((s) => {
   const gate = s.gates.find((g) => key(g.path) === key(path))

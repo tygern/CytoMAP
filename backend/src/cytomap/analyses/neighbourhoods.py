@@ -1,7 +1,6 @@
 """Make neighbourhoods, and divide cells or neighbourhoods into regions."""
 
 from collections.abc import Iterable
-from dataclasses import replace
 from typing import Annotated, Literal
 
 import numpy as np
@@ -32,6 +31,7 @@ from cytomap.analyses.common import (
     new_name,
     numbers_in,
     region_groups,
+    settings_used,
 )
 from cytomap.analyses.spatial import distinct, make_cell_type
 from cytomap.core import clustering
@@ -53,7 +53,16 @@ from cytomap.core.prepare import (
     Scaling,
     needs_scaling,
 )
-from cytomap.core.provenance import mark_outdated, remember, set_labels, set_regions
+from cytomap.core.provenance import (
+    check_measures,
+    mark_outdated,
+    measures_in,
+    mode_in,
+    names_used,
+    record,
+    remember,
+    set_regions,
+)
 from cytomap.core.sample import Neighbourhoods, Sample, Table
 
 SECTION = "Neighbourhoods and regions"
@@ -251,10 +260,22 @@ def _values(
 def cluster(context: Context, options: ClusterOptions) -> Result:
     """Group similar neighbourhoods into regions, or similar cells into clusters."""
     name = new_name(options.name, context.models, options.replace)
-    if name == options.within_model:
-        raise ValueError("Give the new regions a different name from the ones they divide up")
+    if name in (options.within_model, *(channel.name for channel in options.channels)):
+        raise ValueError("Give the new regions a different name from the ones they are found from")
     samples = context.choose(options.samples)
     check_name(name, samples)
+    settings = settings_used(options, {"samples", "name", "replace"})
+    measures = measures_in(samples[0], options.data, settings)
+    mode = mode_in(samples[0], options.data, settings)
+    check_measures(
+        f"{samples[0].name} has",
+        names_used(settings),
+        measures,
+        mode,
+        samples,
+        options.data,
+        settings,
+    )
     data, usable = _values(context, samples, options)
     values = data.values[usable]
     result = Result(changed=True)
@@ -298,7 +319,6 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
             f"{unknown} of the regions had no value to number them by, so they come last"
         )
     found = found.reordered(np.argsort(average, kind="stable"))
-    settings = options.model_dump(mode="json", exclude={"samples", "name", "replace"})
     if note := clustering.empty_note(found.labels, found.n_clusters):
         result.notes.append(note)
     model = Model(
@@ -313,6 +333,8 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
         samples[0].neighbourhoods[options.data].flat
         if options.data != "cells" and _uses_density(options)
         else None,
+        measures=measures,
+        mode=mode,
     )
     remember(model, samples, context.models)
     labels = np.zeros(len(data.values), dtype=np.int32)
@@ -487,6 +509,15 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
                     f"{model.name} was found from densities of {kinds[0]}, but those of "
                     f"{sample.name} are for {kinds[1]}. Find regions in samples of one kind"
                 )
+    check_measures(
+        f"{model.name} was found from",
+        names_used(model.options),
+        model.measures,
+        model.mode,
+        samples,
+        model.data,
+        model.options,
+    )
     data, usable = _values(context, samples, used, model.scaling if together else None)
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = clustering.predict(model, data.values[usable])
@@ -531,7 +562,9 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
         if bad := [r for r in regions if not 1 <= r <= old.n_clusters]:
             raise ValueError(f"{old.name} has no region {bad[0]}")
         becomes[regions] = number
-    history = {"made_from": old.name, "groups": [g.model_dump() for g in options.groups]}
+    history: dict[str, object] = {"groups": [g.model_dump() for g in options.groups]}
+    if name != old.name:  # Otherwise they still come from whatever they did before.
+        history["made_from"] = old.name
     new = Model(
         name,
         old.algorithm,
@@ -543,30 +576,32 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
         flat=old.flat,
         outdated=old.outdated,
         trained_on=old.trained_on,
-        came_from=old.came_from | {old.name: old.signature},
+        came_from=old.came_from | ({old.name: old.signature} if name != old.name else {}),
+        measures=old.measures,
+        mode=old.mode,
     )
     check_name(name, context.samples.values())
     unchanged = np.array_equal(becomes, np.arange(old.n_clusters + 1))
     if unchanged:
         new.centres, new.mixture, new.scaling = old.centres, old.mixture, old.scaling
         new.options, new.came_from = old.options, old.came_from
-    new.came_from = {parent: seen for parent, seen in new.came_from.items() if parent != name}
     result = Result(changed=True)
-    tables = [(s, t) for s in context.samples.values() for t in (s, *s.neighbourhoods.values())]
+    samples = context.samples.values()
+    tables = [table for s in samples for table in (s, *s.neighbourhoods.values())]
     renamed = [
-        (sample, table, becomes[table.labels[old.name]].astype(np.int32))
-        for sample, table in tables
+        (table, becomes[table.labels[old.name]].astype(np.int32))
+        for table in tables
         if old.name in table.labels
     ]
-    # Calibrating a sample since they were found still matters.
-    microns = {id(t): t.origins[old.name].microns for _, t in tables if old.name in t.origins}
+    # What they came from still matters, even if that has been removed since.
+    inputs = [(s, s if old.data == "cells" else s.neighbourhoods.get(old.data)) for s in samples]
+    known = [(s, table.origins.get(old.name)) for s, table in inputs if table is not None]
     if name != old.name:
         forget_regions(context, name)
-    for sample, table, labels in renamed:
-        set_labels(sample, table, new, labels)
-        table.origins[name] = replace(
-            table.origins[name], microns=microns.get(id(table), sample.microns)
-        )
+    for table, labels in renamed:
+        table.labels[name] = labels
+    for sample, before in known:
+        record(sample, new, before)
     for sample in context.samples.values():
         source = sample if new.data == "cells" else sample.neighbourhoods.get(new.data)
         if source is not None and name in source.labels:

@@ -6,6 +6,8 @@ export interface AxisSettings {
   reverse: boolean
   low: number | null
   high: number | null
+  /** What numbers on the axis stood for when its limits were set. See `meaningOf`. */
+  meaning?: string
 }
 export const plainAxis: AxisSettings = { log: false, reverse: false, low: null, high: null }
 
@@ -273,10 +275,16 @@ export const rgba = (colour: string, opacity: number): [number, number, number, 
 /** Which of some equal steps along the plot each value is in, or -1. Steps go from low to high even if the axis is
  * flipped, so that a value on an edge always belongs to the same one. */
 function stepsOf(scale: Scale, values: Float32Array, steps: number): number[] {
-  const upward = { ...scale, settings: { ...scale.settings, reverse: false } }
+  const { low, high, settings } = scale
+  // Compare with the edges themselves, as precise as the values are. Dividing instead can round to the wrong side.
+  const edges = Float32Array.from({ length: steps + 1 }, (_, i) => (i === steps ? high : low + (i * (high - low)) / steps))
   return Array.from(values, (value) => {
-    const at = toPlot(upward, value) / scale.size
-    return at >= 0 && at <= 1 ? Math.min(steps - 1, Math.floor(at * steps)) : -1
+    const at = Math.fround(scaled(value, settings.log))
+    if (!(at >= edges[0] && at <= edges[steps])) return -1
+    let step = Math.min(steps - 1, Math.max(0, Math.floor(((at - low) / (high - low)) * steps)))
+    while (step > 0 && at < edges[step]) step--
+    while (step < steps - 1 && at >= edges[step + 1]) step++
+    return step
   })
 }
 

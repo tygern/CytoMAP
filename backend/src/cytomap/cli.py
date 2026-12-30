@@ -77,7 +77,7 @@ def main(window: bool = False, logged: bool = False) -> None:
             sys.exit(f"Could not open {args.path}: {reason}")
         for note in notes:
             print(f"Note: {note}")
-        problems += notes
+        project.notes = notes
     token = secrets.token_urlsafe(32)
 
     try:

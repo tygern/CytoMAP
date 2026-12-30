@@ -118,18 +118,17 @@ def suggest_reach(values: np.ndarray, min_points: int, seed: int = 0) -> float:
     k = min(max(min_points, 2), len(values))
     search = NearestNeighbors(n_neighbors=k, algorithm="kd_tree", n_jobs=-1).fit(values)
     far = np.sort(search.kneighbors(few)[0][:, -1])
-    if far[-1] <= 0:
-        # Every row has enough identical ones, which say nothing about how far apart groups are.
-        # So join only identical rows: half the smallest distance between different ones.
+    # Measure the bend against a straight line, ignoring the furthest few outliers.
+    top = far[: max(int(np.ceil(0.99 * len(far))), 1)]
+    if top[-1] <= 0:
+        # Almost every row has enough identical ones, which say nothing about how far apart groups
+        # are, and nor do a few outliers. So join only identical rows: half the smallest distance
+        # between different ones.
         different = np.unique(values, axis=0)
         if len(different) < 2:
             return 1.0
         search = NearestNeighbors(n_neighbors=2, algorithm="kd_tree", n_jobs=-1).fit(different)
         return float(search.kneighbors(different)[0][:, 1].min()) / 2
-    # Measure the bend against a straight line, ignoring the furthest few outliers.
-    top = far[: max(int(np.ceil(0.99 * len(far))), 1)]
-    if top[-1] <= 0:
-        return float(far[far > 0][0]) / 2
     line = np.linspace(top[0], top[-1], len(top))
     bend = float(top[int(np.argmax(line - top))])
     return max(bend, float(np.quantile(far, 0.9)), float(top[-1]) * 1e-6)

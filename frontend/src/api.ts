@@ -17,6 +17,7 @@ export type Job = Schemas['JobInfo']
 export type Result = Schemas['ResultInfo']
 export type ImageDetails = Schemas['ImageInfo']
 export type DataType = Schemas['PointsRequest']['data'] & string
+export type SampleChange = Omit<Schemas['SampleChange'], 'revision'>
 export type Column = Schemas['ColumnRef']
 export type Point = [number, number]
 
@@ -92,6 +93,10 @@ export const addProject = async (path: string, revision: number): Promise<Projec
 
 export const saveProject = async (body: Schemas['SaveRequest']): Promise<Project> =>
   (await post('/api/project/save', body)).json()
+
+/** Stop showing notes that somebody has seen. */
+export const dismissNotes = async (notes: string[]): Promise<Project> =>
+  (await post('/api/project/notes/dismiss', { notes })).json()
 
 export const listFolder = async (path?: string, signal?: AbortSignal): Promise<FolderListing> =>
   (await request(`/api/files${path ? `?${new URLSearchParams({ path })}` : ''}`, { signal })).json()

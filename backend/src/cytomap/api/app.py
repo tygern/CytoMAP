@@ -20,6 +20,7 @@ from cytomap.api.models import (
     DrawingInfo,
     FolderListing,
     GateInfo,
+    NotesRequest,
     OpenRequest,
     PathRequest,
     PositionColumns,
@@ -46,7 +47,8 @@ def create_app(
     static_dir: Path | None = None,
     notes: list[str] | None = None,
 ) -> FastAPI:
-    """`notes` are shown whenever the interface opens."""
+    """`notes` are shown until somebody dismisses them, whichever workspace is open."""
+    launch_notes = list(notes or [])
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
     jobs = app.state.jobs = Jobs()
     contents = Contents()
@@ -105,7 +107,19 @@ def create_app(
 
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
-            return describe_project(project, warnings, jobs.running(), contents.revisions(project))
+            now = describe_project(project, warnings, jobs.running(), contents.revisions(project))
+            now.notes = [*launch_notes, *now.notes]
+            now.runs = {j.id: j.revisions for j in list(jobs.jobs.values()) if j.revisions}
+            return now
+
+    def keep(notes: list[str]) -> None:
+        """Go on showing these, even if the page is loaded again."""
+        with project.lock:
+            project.notes = [*project.notes, *notes]
+
+    def import_samples(samples: list[Sample], notes: list[str]) -> None:
+        project.add(samples)
+        keep(notes)
 
     def at[T](revision: int | None, action: Callable[[], T]) -> T:
         """Change the workspace that was on screen, and no other."""
@@ -130,7 +144,15 @@ def create_app(
 
     @app.get("/api/project")
     def get_project() -> ProjectInfo:
-        return describe(notes)
+        return describe()
+
+    @app.post("/api/project/notes/dismiss")
+    def dismiss_notes(request: NotesRequest) -> ProjectInfo:
+        """Others may have been added since, and nobody has seen those."""
+        with project.lock:
+            for notes in (launch_notes, project.notes):
+                notes[:] = [note for note in notes if note not in request.notes]
+        return describe()
 
     @app.post("/api/project/open")
     def open_project(request: OpenRequest) -> ProjectInfo:
@@ -148,8 +170,13 @@ def create_app(
     def add_workspace(request: AddRequest) -> ProjectInfo:
         """Add another workspace's samples, regions and drawings to the ones that are open."""
         path = Path(request.path)
-        notes = at(request.revision, lambda: project.combine(path, describe_project))
-        return describe(notes)
+
+        def work() -> list[str]:
+            notes = project.combine(path, describe_project)
+            keep(notes)
+            return notes
+
+        return describe(at(request.revision, work))
 
     @app.post("/api/project/save")
     def save_project(request: SaveRequest) -> ProjectInfo:
@@ -198,13 +225,13 @@ def create_app(
             sample.microns = choice.microns or 1
             samples.append(sample)
             warnings += notes
-        at(request.revision, lambda: project.add(samples))
+        at(request.revision, lambda: import_samples(samples, warnings))
         return describe(warnings)
 
     @app.post("/api/import/flowjo")
     def import_flowjo(request: AddRequest) -> ProjectInfo:
         samples, notes = flowjo.load_workspace(Path(request.path))
-        at(request.revision, lambda: project.add(samples))
+        at(request.revision, lambda: import_samples(samples, notes))
         return describe(notes)
 
     @app.delete("/api/samples/{sample_id}")
@@ -216,7 +243,7 @@ def create_app(
         at(revision, work)
         return describe()
 
-    app.include_router(analysis_routes(project, jobs, describe))
+    app.include_router(analysis_routes(project, jobs, describe, keep))
     app.include_router(editing_routes(project, jobs, find, describe))
     # Plots are drawn from copies, so they wait for each other but never for an analysis.
     app.include_router(plotting_routes(Jobs(patience=-1), view))
@@ -296,9 +323,11 @@ def describe_project(
     versions = contents or {}
     return ProjectInfo(
         path=str(project.path) if project.path else None,
+        instance=project.instance,
         unsaved=project.unsaved,
         samples=[_describe(i, s, versions.get(i, 0)) for i, s in list(project.samples.items())],
         warnings=warnings or [],
+        notes=list(project.notes),
         models=[describe_model(model) for model in list(project.models.values())],
         drawings={
             name: DrawingInfo(kind=drawing.kind, parts=drawing.parts, colour=drawing.colour)
@@ -343,6 +372,9 @@ def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
             for name, surface in list(sample.surfaces.items())
         ],
         warnings=sample.warnings,
+        unchecked=sorted(
+            {n for t in (sample, *sample.neighbourhoods.values()) for n in t.unchecked}
+        ),
         contents=contents,
     )
 

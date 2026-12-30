@@ -30,8 +30,8 @@ from cytomap.core.sample import (
     AXES,
     Drawing,
     GateShape,
+    Input,
     Neighbourhoods,
-    Origin,
     Sample,
     Surface,
     Table,
@@ -74,10 +74,11 @@ class _Saved(BaseModel):
     model_config = ConfigDict(strict=True)
 
 
-class _SavedOrigin(_Saved):
-    version: str
-    parents: dict[str, str]
-    microns: float
+class _SavedInput(_Saved):
+    place: Literal["cells", "raster", "cell"]
+    kind: Literal["channel", "gate", "label", "scale"]
+    name: list[str]
+    content: str
 
 
 class _SavedTable(_Saved):
@@ -85,7 +86,7 @@ class _SavedTable(_Saved):
     channels: _Names
     gates: Annotated[list[list[str]], AfterValidator(_all_different)]
     labels: _Names = []
-    origins: dict[str, _SavedOrigin] = {}
+    inputs: dict[str, list[_SavedInput]] = {}
     unchecked: _Names = []
 
 
@@ -144,6 +145,8 @@ class _SavedModel(_Saved):
     names: list[str] = []
     flat: bool | None = None
     outdated: str = ""
+    measures: list[str] = []
+    mode: str = ""
     trained_on: dict[str, float] = {}
     came_from: dict[str, str] = {}
 
@@ -454,7 +457,14 @@ def _save_table(
         "channels": list(table.channels),
         "gates": [list(gate) for gate in table.gates],
         "labels": list(table.labels),
-        "origins": {n: asdict(o) for n, o in table.origins.items() if n in table.labels},
+        "inputs": {
+            name: [
+                {**used._asdict(), "name": list(used.name), "content": content}
+                for used, content in inputs.items()
+            ]
+            for name, inputs in table.origins.items()
+            if name in table.labels
+        },
         "unchecked": sorted(table.unchecked & table.channels.keys()),
     }
 
@@ -476,7 +486,13 @@ def _load_table(
             "channels": {name: column(f"c{i}") for i, name in enumerate(entry["channels"])},
             "gates": {tuple(gate): column(f"g{i}") for i, gate in enumerate(entry["gates"])},
             "labels": {name: column(f"l{i}") for i, name in enumerate(entry.get("labels", []))},
-            "origins": {name: Origin(**o) for name, o in entry.get("origins", {}).items()},
+            "origins": {
+                name: {
+                    Input(used["place"], used["kind"], tuple(used["name"])): used["content"]
+                    for used in inputs
+                }
+                for name, inputs in entry.get("inputs", {}).items()
+            },
             "unchecked": set(entry.get("unchecked", [])),
         },
         {

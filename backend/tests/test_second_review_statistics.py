@@ -333,6 +333,32 @@ def test_pseudospace_leaves_out_neighbourhoods_only_if_they_have_no_cells() -> N
     assert any("1 neighbourhoods without any cells" in note for note in result["notes"])
 
 
+@pytest.mark.parametrize("scan", ["Corrected", "MATLAB fast", "MATLAB slow"])
+def test_pseudospace_does_not_depend_on_the_empty_space_between_cells(scan: str) -> None:
+    lines = []
+    for far in (4, 19, 200):
+        app = App(cells(gates={"T": [1] * 4}, X=[0, 1, far, far + 1], M=[1, 1, 4, 4]))
+        app.ok("neighbourhoods.neighbourhoods", radius=2, calculation=scan)
+        options = {"data": "raster", "sort_channels": named("X"), "smoothing": 1}
+        lines.append([
+            column(app.ok("statistics.pseudospace", **options, **shown)["tables"][0], name)
+            for name, shown in (
+                ("T", {"cell_types": kinds("T"), "counts": "Standardised"}),
+                ("M", {"channels": named("M"), "intensities": "Standardised"}),
+            )
+        ])  # fmt: skip
+    assert len(lines[0][0]) == 6 and len(set(lines[0][0])) == 2
+    for line in lines[1:]:
+        np.testing.assert_allclose(line, lines[0])
+
+
+@pytest.mark.parametrize("place", [0, 1000, 2000, 3000, 4000])
+def test_an_outlier_does_not_join_groups_wherever_it_is_listed(place: int) -> None:
+    values = np.insert(np.repeat([0.0, 1], 2000), place, 100)[:, None] / 100
+    found = clustering.dbscan(values, 0, 10)
+    assert np.unique(found.labels, return_counts=True)[1].tolist() == [1, 2000, 2000]
+
+
 def test_pseudospace_does_not_put_standardised_values_on_a_log_scale() -> None:
     line = pseudospace([1, 2, 3, 4], channels=named("M"), smoothing=1, scale="Log")
     assert line[-1] == 1 and line[0] == pytest.approx(math.log(2) / math.log(5))

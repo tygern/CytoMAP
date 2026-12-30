@@ -82,6 +82,8 @@ class SampleInfo(BaseModel):
     surfaces: list[SurfaceInfo]
     warnings: list[str]
     """What to know before relying on its values."""
+    unchecked: list[str]
+    """The channels that those warnings are about."""
     contents: int
     """Goes up when its cells, cell types, regions or surfaces change, which may not show in the
     rest, such as when cells move."""
@@ -89,13 +91,20 @@ class SampleInfo(BaseModel):
 
 class ProjectInfo(BaseModel):
     path: str | None
+    instance: str
+    """Changes when another workspace is opened in place of this one."""
     unsaved: bool
     samples: list[SampleInfo]
     warnings: list[str]
+    """What to know about the change that was just made."""
+    notes: list[str]
+    """What to know about the files that this came from, until somebody dismisses it."""
     models: list[ModelInfo]
     drawings: dict[str, DrawingInfo]
     revision: int
     """Goes up whenever anything changes, so that plots know to load again."""
+    runs: dict[int, tuple[int, int]] = {}
+    """The revision before and after the changes of recent analyses, with nobody else's between."""
     job: "JobInfo | None"
     """The analysis that is running, without its result."""
 
@@ -120,6 +129,11 @@ class AddRequest(PathRequest, Edit):
     pass
 
 
+class NotesRequest(BaseModel):
+    notes: list[str]
+    """The ones that somebody has seen."""
+
+
 class OpenRequest(PathRequest, Edit):
     discard: bool = False
     """Open it even though there are unsaved changes."""
@@ -130,7 +144,7 @@ class SaveRequest(BaseModel):
     name: str
     overwrite: bool = False
     revision: int | None = None
-    """The project's revision on screen, so that a workspace opened since is not saved instead."""
+    """The project's revision on screen, so that nothing is saved without being seen."""
 
 
 class PositionColumns(BaseModel):

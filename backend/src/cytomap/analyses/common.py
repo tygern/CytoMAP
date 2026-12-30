@@ -3,7 +3,7 @@
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from pydantic import Field
@@ -12,6 +12,7 @@ from cytomap.analyses.base import (
     CellType,
     Channel,
     Context,
+    Options,
     channel_weights,
     gate_weights,
     widget,
@@ -99,6 +100,18 @@ def features(
         progress=context.progress,
         scaling=scaling,
     )
+
+
+def settings_used(options: Options, leave_out: set[str]) -> dict[str, Any]:
+    """The settings that had an effect. Those that the form hides, given the others, had none."""
+    values = options.model_dump(mode="json")
+
+    def shown(name: str) -> bool:
+        extra = type(options).model_fields[name].json_schema_extra
+        when: Any = extra.get("when", {}) if isinstance(extra, dict) else {}
+        return all(shown(other) and values[other] in allowed for other, allowed in when.items())
+
+    return {name: v for name, v in values.items() if name not in leave_out and shown(name)}
 
 
 def missing_types(samples: Sequence[Sample], cell_types: Sequence[CellType]) -> list[str]:

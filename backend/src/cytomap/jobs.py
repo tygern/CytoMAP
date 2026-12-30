@@ -28,6 +28,8 @@ class Job:
     stop: Event = field(default_factory=Event)
     too_late: bool = False
     """Somebody asked to stop it after its changes had been made."""
+    revisions: tuple[int, int] | None = None
+    """The project's revision before and after its changes, with nobody else's in between."""
     _committed: bool = False
     _lock: Lock = field(default_factory=Lock)
 

@@ -33,7 +33,10 @@ TOO_LATE = "It was too late to stop this, so its changes were made"
 
 
 def analysis_routes(
-    project: Project, jobs: Jobs, describe: Callable[..., ProjectInfo]
+    project: Project,
+    jobs: Jobs,
+    describe: Callable[..., ProjectInfo],
+    keep: Callable[[list[str]], object],
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
 
@@ -60,6 +63,7 @@ def analysis_routes(
             raise ValueError(_explain(error, chosen.options.model_json_schema())) from None
 
         def work(job: Job) -> Result:
+            before = project.revision
             # Others go on seeing the samples as they were until everything is ready.
             draft = project.draft()
             context = Context(
@@ -71,6 +75,7 @@ def analysis_routes(
             check_draft(draft)
             job.ready_to_commit()
             project.commit(draft, result.changed)
+            job.revisions = before, project.revision
             return result
 
         job = jobs.start(chosen.title, work, lambda: project.must_be_at(request.revision))
@@ -126,6 +131,7 @@ def analysis_routes(
             return project.import_models(request.path)
 
         added, notes = jobs.exclusively(work)
+        keep(notes)
         return describe(
             [f"Added {', '.join(added)}" if added else "That file has no saved regions", *notes]
         )

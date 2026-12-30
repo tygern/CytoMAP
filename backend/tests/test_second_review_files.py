@@ -161,16 +161,22 @@ def test_a_save_that_waited_for_another_workspace_to_open_is_refused(
     assert found["open"].status_code == 200
     assert found["plain"].status_code == 409 and found["plain"].json()["can_replace"]
     assert found["seen"].status_code == 409 and not found["seen"].json()["can_replace"]
-    assert "Another workspace" in found["seen"].json()["detail"]
+    assert found["seen"].json()["stale"]
     assert [s.name for s in load(tmp_path / "a.cytomap").samples] == ["One", "Two"]
 
 
-def test_later_changes_can_still_be_saved(tmp_path: Path) -> None:
-    app = App(cells(X=[1, 2]))
+def test_changes_that_were_not_on_screen_are_not_saved(tmp_path: Path) -> None:
+    app = App(cells("One", X=[1, 2]), cells("Two", X=[1, 2]))
+    assert save(app, tmp_path, "a").status_code == 200
     seen = app.client.get("/api/project").json()["revision"]
-    app.client.patch("/api/samples/0", json={"group": 3})
-    assert save(app, tmp_path, "a", revision=seen).status_code == 200
-    assert save(app, tmp_path, "a", revision=seen).status_code == 200
+    assert app.client.delete("/api/samples/0").status_code == 200
+    for name in ("a", "b"):
+        refused = save(app, tmp_path, name, revision=seen, overwrite=True)
+        assert refused.status_code == 409 and refused.json()["stale"], name
+    assert len(workspace.load(tmp_path / "a.cytomap").samples) == 2 and app.project.unsaved
+    assert not (tmp_path / "b.cytomap").exists()
+    assert save(app, tmp_path, "a", revision=app.project.revision).status_code == 200
+    assert save(app, tmp_path, "a", revision=app.project.revision).status_code == 200
 
 
 def test_changes_saved_by_another_copy_are_not_replaced_unasked(tmp_path: Path) -> None:
@@ -956,18 +962,17 @@ def test_a_region_within_a_renamed_region_keeps_its_parent(tmp_path: Path) -> No
     assert app.project.models["Sub"].options["within_model"] == "R (2)"
 
 
-def test_renaming_a_channel_says_which_regions_keep_the_old_name() -> None:
+def test_renaming_a_channel_leaves_regions_that_use_another_with_that_name() -> None:
     app = App(two_places(M=range(8)))
     app.ok("neighbourhoods.neighbourhoods", radius=20)
     table = app.project.samples[0].neighbourhoods["raster"]
-    table.set_own("M", np.zeros(len(table)))
-    options = {"channels": [{"name": "M", "weight": 1.0}]}
-    app.project.models["R"] = Model("R", "k-means", "raster", options, 2)
+    table.set_own("M", np.arange(len(table)))
+    divide(app, "R", data="raster", channels=[{"name": "M"}])
     body = {"samples": [0], "name": "M", "new_name": "CD4"}
     changed = app.client.post("/api/channels", json=body)
     assert changed.status_code == 200, changed.text
     assert app.project.models["R"].options["channels"][0]["name"] == "M"
-    assert "R still uses the channel called M" in " ".join(changed.json()["warnings"])
+    assert not changed.json()["warnings"] and not shown(app, "R")["outdated"]
 
 
 def test_an_edit_of_something_that_changed_is_refused() -> None:

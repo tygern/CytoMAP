@@ -107,6 +107,8 @@ Statistics
   MATLAB uses slightly different approximations, by up to about 1%.
 - Percentages of regions are of the rows that have a region, and the tables count the others.
 - Pseudospace keeps cells that are not of the chosen types, and leaves gaps where nothing was measured.
+  Values are normalised without neighbourhoods that have no cells. Correlation and region statistics still
+  normalise with them, as MATLAB does, so covariances of standardised values depend on how much is empty.
 - Bars are not stacked if their cell types overlap, because they would add up to more than the whole.
 - Areas, volumes and densities use each sample's scale, which can be set in **Samples**. MATLAB assumed
   micrometres.
@@ -145,16 +147,20 @@ Other
 - In equations, anything worked out from a blank is blank, including comparisons, and so is dividing by
   zero. MATLAB gives false and infinity. If a name means two things, add (channel), (cell type),
   (average) or (total).
-- Regions are out of date once anything they came from changes, such as a sample's scale or the regions that
-  they are within. They keep their labels, with a warning wherever they are used, but cannot be used on more
-  samples until they are found or drawn again.
+- Regions are out of date once any marker, cell type, position, scale or other regions that they were found
+  from changes, even if it is changed back. They keep their labels, with a warning wherever they are used,
+  but cannot be used on more samples until they are found or drawn again. Adding cells does not count: new
+  cells have no region.
+- Regions cannot be used where the same name means something else, such as a principal component of cells
+  instead of neighbourhoods, or where neighbourhoods measured the space inside the tissue another way.
 - If the samples changed in another window since a page was shown, CytoMAP does not make the change. It says
   what is different first.
 - Adding a cell type marks one cell for each row of the file. If several fit equally well, it picks one and
   says so.
 - Opening a workspace from an earlier version brings some results up to date and lists what changed. The
   file stays as it was until it is saved. Some things cannot be checked, so correct results can be marked
-  too: all regions found from densities, those drawn on a marker's total, and columns of only 0 and 1.
+  too: all regions found from densities, those drawn on a marker's total, combined regions that were changed
+  in place, and columns of only 0 and 1. Changes made before the file was opened cannot be noticed.
 - Exported neighbourhoods say whether each channel is a total or an average.
 - Saving asks before replacing a file that another program, or another copy of CytoMAP, has changed.
 - Large images are averaged when they are made smaller, so small bright spots fade but do not vanish.

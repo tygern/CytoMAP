@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 
 from cytomap.core.neighbourhoods import effective_size, fill_missing
 from cytomap.core.progress import Progress, silent
-from cytomap.core.sample import CELL_COUNT, DataType, GatePath, Neighbourhoods, Sample, Table
+from cytomap.core.sample import AXES, CELL_COUNT, DataType, GatePath, Neighbourhoods, Sample, Table
 
 Floats = NDArray[np.float64]
 
@@ -145,9 +145,9 @@ def prepare(
                 read = table.total  # Otherwise repeat MATLAB, whose slow scan had averages.
         columns = {name: read(name) for name in table.column_names() if name in channels}
         if isinstance(table, Neighbourhoods):
-            for name, known in table.measured.items():
-                if name in columns:  # MATLAB's averages are 0 where nothing was measured.
-                    columns[name] = np.where(known > 0, columns[name], np.nan)
+            for name in columns.keys() & table.channels.keys() - table.own - {*AXES}:
+                # MATLAB's averages are 0 where nothing was measured.
+                columns[name] = np.where(table.known(name) > 0, columns[name], np.nan)
         channel_values = _columns(sample, columns, list(channels), "channel", len(table))
         keep = np.ones(len(table), dtype=np.bool_)
         if rows is not None:

@@ -34,7 +34,7 @@ def alpha_shape(
     points, simplices, neighbours = _triangulate(points)
     sizes, radii = _measure(points, simplices)
     # Join pieces that only touch across flat gaps before deciding which are small.
-    kept = _fill_flat(points, simplices, neighbours, sizes, radii <= alpha)
+    kept = _fill_flat(points, simplices, neighbours, sizes, radii <= alpha * (1 + SLACK))
     if largest_hole > 0 and not kept.all():
         # Holes are the gaps that do not reach the outside.
         gap_of = _regions(~kept, neighbours)
