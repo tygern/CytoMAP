@@ -26,7 +26,7 @@ from cytomap.api.models import (
 )
 from cytomap.core.model import Model
 from cytomap.jobs import Job, Jobs
-from cytomap.project import Project, check_draft
+from cytomap.project import Project, check_draft, outdate_within
 
 SHOWN_ROWS = 500
 TOO_LATE = "It was too late to stop this, so its changes were made"
@@ -104,10 +104,12 @@ def analysis_routes(
         return StreamingResponse(_csv(table), media_type="text/csv", headers=headers)
 
     @router.delete("/models/{name}")
-    def remove_model(name: str) -> ProjectInfo:
+    def remove_model(name: str, revision: int | None = None) -> ProjectInfo:
         def remove() -> None:
             with project.lock:
+                project.must_be_at(revision)
                 project.models.pop(name, None)
+                outdate_within(project.models, name, "removed")
                 for sample in project.samples.values():
                     for table in (sample, *sample.neighbourhoods.values()):
                         table.labels.pop(name, None)
@@ -148,7 +150,8 @@ def describe_model(model: Model) -> ModelInfo:
         colours=model.colours,
         names=model.names,
         settings=model.options,
-        reusable=model.centres is not None or model.mixture is not None,
+        reusable=not model.outdated and (model.centres is not None or model.mixture is not None),
+        outdated=model.outdated,
     )
 
 

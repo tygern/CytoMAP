@@ -23,6 +23,11 @@ class Model:
     mixture: dict[str, np.ndarray] | None = None
     scaling: dict[str, list[list[float]]] | None = None
     """How values were normalised across the samples it was trained on, to do the same again."""
+    flat: bool | None = None
+    """Whether it was found from densities of areas, not volumes. None if it did not use either."""
+    outdated: str = ""
+    """Why it should be found or drawn again before it is reused, such as "it was made before the
+    samples were calibrated". Its labels are kept, but it cannot be applied to more samples."""
     colours: list[str] = field(default_factory=list)
     """One for each region, starting from region 1."""
     names: list[str] = field(default_factory=list)
@@ -30,6 +35,14 @@ class Model:
     def __post_init__(self) -> None:
         self.colours = self.colours or region_colours(self.n_clusters)
         self.names = self.names or [f"Region {i + 1}" for i in range(self.n_clusters)]
+
+    @property
+    def warning(self) -> str:
+        """What to say wherever it is used while out of date."""
+        return (
+            f"{self.name} is out of date: {self.outdated}. Find or draw it again before relying on "
+            "it"
+        )
 
 
 def region_colours(n: int) -> list[str]:

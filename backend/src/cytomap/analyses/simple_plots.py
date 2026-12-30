@@ -20,7 +20,13 @@ from cytomap.analyses.base import (
     analysis,
     when,
 )
-from cytomap.analyses.common import NormalisePer, average_label, features, missing_types
+from cytomap.analyses.common import (
+    NormalisePer,
+    average_label,
+    blank_undefined,
+    features,
+    missing_types,
+)
 from cytomap.analyses.statistics import smooth_rows
 from cytomap.core.density import density_2d
 from cytomap.core.prepare import IntensityNormalisation, Normalisation
@@ -272,6 +278,16 @@ def cells_per_neighbourhood(context: Context, options: NormalisedMapOptions) -> 
         options.normalise_per,
     )
     result = Result()
+    blank_undefined(
+        data,
+        options.cell_types,
+        [],
+        counts,
+        IntensityNormalisation.SUM,
+        options.normalise_per,
+        samples,
+        result.notes,
+    )
     for i, sample in enumerate(samples):
         table = sample.table("raster")
         across, column = np.unique(table.channels["X"], return_inverse=True)

@@ -1,18 +1,20 @@
 /** Menus and dialogs used by plots. */
 import { useState, type ReactNode } from 'react'
-import { describeError } from './api'
+import { describeError, type Model } from './api'
 import { Modal } from './Modal'
 import { key, titleOf, Toggle, type shared } from './widgets'
 
-export function ColumnPicker({ value, available, first, onChange }: {
+export function ColumnPicker({ value, available, models, first, onChange }: {
   value: string
   available: ReturnType<typeof shared>
+  models: Model[]
   first?: ReactNode
   onChange: (id: string) => void
 }) {
   const options = (kind: string, names: string[]) => names.map((name) => {
     const id = `${kind}:${name}`
-    return <option key={id} value={id}>{titleOf(id, available)}</option>
+    const old = kind === 'label' && models.find((m) => m.name === name)?.outdated
+    return <option key={id} value={id}>{titleOf(id, available)}{old ? ' (out of date)' : ''}</option>
   })
   return (
     <select value={value} onChange={(e) => onChange(e.target.value)}>

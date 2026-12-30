@@ -273,34 +273,40 @@ def can_log(kinds: Iterable[str], notes: list[str]) -> bool:
     return True
 
 
-def blank_empty_channels(
+def blank_undefined(
     data: Prepared,
+    cell_types: Sequence[CellType],
     channels: Sequence[Channel],
-    how: IntensityNormalisation,
+    counts: Normalisation,
+    intensities: IntensityNormalisation,
     per: str,
     samples: Sequence[Sample],
     notes: list[str],
 ) -> None:
-    """Blank channels that are 0 everywhere, if they were to be divided by their maximum or mean.
+    """Blank whatever is 0 everywhere, if it was to be divided by its own maximum or mean.
 
-    Clustering counts those as 0 so that it can go on, but a report should not show a number for
-    something that has no meaning. The channels must be the last columns.
+    Clustering counts those as 0 so that it can go on. A report must not, because 0 would look like
+    a measurement and pull averages down. Call this after ``features``, before using the values.
+    ``prepare`` has already refused a maximum or mean that is below 0.
     """
-    if how not in (IntensityNormalisation.MAXIMUM, IntensityNormalisation.FOLD_CHANGE):
-        return
-    first = data.values.shape[1] - len(channels)
-    everyone = np.ones(len(data.values), dtype=np.bool_)
-    groups = [("", everyone)]
+    how = [str(counts)] * len(cell_types) + [str(intensities)] * len(channels)
+    weights = [t.weight for t in cell_types] + [c.weight for c in channels]
+    # Cell types come first and channels last. The number of cells may be between them.
+    last = data.values.shape[1] - len(channels)
+    places = [*range(len(cell_types)), *range(last, last + len(channels))]
+    groups = [("", np.ones(len(data.values), dtype=np.bool_))]
     if per == "Sample":
         groups = [(f" in {s.name}", data.sample_of_row == i) for i, s in enumerate(samples)]
-    for c, channel in enumerate(channels):
+    for column, kind, weight in zip(places, how, weights, strict=True):
+        if kind not in (Normalisation.MAXIMUM, Normalisation.FOLD_CHANGE) or not weight:
+            continue
         for where, rows in groups:
-            own = data.values[rows, first + c]
+            own = data.values[rows, column]
             known = own[np.isfinite(own)]
-            if channel.weight and len(known) and not known.any():
-                data.values[rows, first + c] = np.nan
+            if len(known) and not known.any():
+                data.values[rows, column] = np.nan
                 notes.append(
-                    f"{channel.name}{where} is 0 everywhere, so {str(how).lower()} is blank"
+                    f"{data.names[column]}{where} is 0 everywhere, so its {kind.lower()} is blank"
                 )
 
 

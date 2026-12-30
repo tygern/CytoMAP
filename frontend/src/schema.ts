@@ -741,6 +741,8 @@ export interface components {
             };
             /** Reusable */
             reusable: boolean;
+            /** Outdated */
+            outdated: string;
         };
         /** NewGate */
         NewGate: {
@@ -1304,7 +1306,9 @@ export interface operations {
     };
     remove_sample_api_samples__sample_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 sample_id: number;
@@ -1517,7 +1521,9 @@ export interface operations {
     };
     remove_model_api_models__name__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 name: string;
@@ -1713,7 +1719,9 @@ export interface operations {
     };
     reorder_api_samples_order_post: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1778,7 +1786,9 @@ export interface operations {
     };
     remove_surface_api_samples__sample_id__surfaces__name__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 sample_id: number;
@@ -1881,7 +1891,9 @@ export interface operations {
     };
     remove_drawing_api_drawings__name__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 name: string;

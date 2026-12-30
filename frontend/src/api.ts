@@ -24,10 +24,13 @@ export class ApiError extends Error {
   readonly status: number
   /** Whether asking again to replace what is in the way would work. */
   readonly canReplace: boolean
-  constructor(message: string, status: number, canReplace = false) {
+  /** Whether it was refused because something had changed since it was shown. */
+  readonly stale: boolean
+  constructor(message: string, status: number, canReplace = false, stale = false) {
     super(message)
     this.status = status
     this.canReplace = canReplace
+    this.stale = stale
   }
 }
 
@@ -52,17 +55,18 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   if (response.ok) return response
   const text = await response.text()
   let message = text
-  let canReplace = false
+  let [canReplace, stale] = [false, false]
   try {
     const answer = JSON.parse(text)
     const detail: unknown = answer.detail
     canReplace = answer.can_replace === true
+    stale = answer.stale === true
     if (typeof detail === 'string') message = detail
     else if (Array.isArray(detail)) message = detail.map(explain).join('; ')
   } catch {
     // Not JSON: show the text as it is.
   }
-  throw new ApiError(message || `Request failed (${response.status})`, response.status, canReplace)
+  throw new ApiError(message || `Request failed (${response.status})`, response.status, canReplace, stale)
 }
 
 const post = (url: string, body: unknown) =>
@@ -101,8 +105,8 @@ export const importCsv = async (body: CsvImport): Promise<Project> =>
 export const importFlowJo = async (path: string): Promise<Project> =>
   (await post('/api/import/flowjo', { path })).json()
 
-export const removeSample = async (id: number): Promise<Project> =>
-  (await request(`/api/samples/${id}`, { method: 'DELETE' })).json()
+export const removeSample = (id: number, revision: number) =>
+  project(send('DELETE', `/api/samples/${id}?revision=${revision}`))
 
 const encode = encodeURIComponent
 const project = async (response: Promise<Response>): Promise<Project> => (await response).json()
@@ -115,9 +119,10 @@ const send = (method: string, url: string, body?: unknown) =>
 
 export const editSample = (id: number, change: Schemas['SampleChange']) =>
   project(send('PATCH', `/api/samples/${id}`, change))
-export const orderSamples = (ids: number[]) => project(post('/api/samples/order', ids))
-export const removeSurface = (id: number, name: string) =>
-  project(send('DELETE', `/api/samples/${id}/surfaces/${encode(name)}`))
+export const orderSamples = (ids: number[], revision: number) =>
+  project(post(`/api/samples/order?revision=${revision}`, ids))
+export const removeSurface = (id: number, name: string, revision: number) =>
+  project(send('DELETE', `/api/samples/${id}/surfaces/${encode(name)}?revision=${revision}`))
 export const editSurface = (id: number, name: string, change: Schemas['SurfaceChange']) =>
   project(send('PATCH', `/api/samples/${id}/surfaces/${encode(name)}`, change))
 /** With the revision it was drawn on, so that the server can refuse if things have moved on. */
@@ -128,13 +133,13 @@ export const removeGate = (samples: number[], path: string[], revision: number) 
   project(post('/api/gates/remove', { samples, path, revision }))
 export const editChannel = (body: Schemas['ChannelRequest']) =>
   project(post('/api/channels', body))
-export const removeModel = (name: string) =>
-  project(send('DELETE', `/api/models/${encode(name)}`))
+export const removeModel = (name: string, revision: number) =>
+  project(send('DELETE', `/api/models/${encode(name)}?revision=${revision}`))
 export const importModels = (path: string) => project(post('/api/models/import', { path }))
 export const saveDrawing = (name: string, drawing: Schemas['DrawingChange']) =>
   project(send('PUT', `/api/drawings/${encode(name)}`, drawing))
-export const removeDrawing = (name: string) =>
-  project(send('DELETE', `/api/drawings/${encode(name)}`))
+export const removeDrawing = (name: string, revision: number) =>
+  project(send('DELETE', `/api/drawings/${encode(name)}?revision=${revision}`))
 
 export const listAnalyses = async (): Promise<Analysis[]> =>
   (await request('/api/analyses')).json()

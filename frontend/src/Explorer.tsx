@@ -1,19 +1,22 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ApiError, describeError, editSurface, fetchPoints, fetchProject, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
+  describeError, editSurface, fetchPoints, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
   saveGate, type Column, type DataType, type Gate, type Point, type Project, type Sample,
 } from './api'
+import { edit as submit, Outdated } from './edits'
 import { ColumnPicker, GateMenu, SaveDialog, SpotsDialog } from './ExplorerParts'
 import { ImagePanel, type ImageLayer } from './ImagePanel'
 import { useLook } from './look'
 import { MARKERS, PlotCanvas, type Marker, type Outline, type Series, type Shape } from './PlotCanvas'
 import {
-  averageAlong, colourByRegion, colourByValue, COLOUR_MAPS, countAlong, curvedPieces, fromPlot, gradient, insideOutline,
-  makeScales, plainAxis, range, rgba, seriesColour, toPlot, unseenRows, type AxisSettings, type Scale,
+  averageAlong, colourByRegion, colourByValue, COLOUR_MAPS, countAlong, curvedPieces, fromPlot, gradient, insideOutline, limitsConflict,
+  makeScales, plainAxis, range, rgba, seriesColour, toPlot, unseenRows, withinLimits, type AxisSettings, type Scale,
 } from './plotMath'
 import { PICTURES, savePicture, saveText, type Key, type PictureKind } from './saving'
 import { sharedDeck } from './SharedDrawing'
-import { CheckList, chosenSamples, ColourInput, columnOf, key, mixedNote, NumberInput, shared, titleOf, Toggle } from './widgets'
+import {
+  CheckList, chosenSamples, ColourInput, columnOf, holding, key, mixedNote, NumberInput, outdatedNote, shared, titleOf, Toggle,
+} from './widgets'
 
 type SurfaceShape = Awaited<ReturnType<typeof fetchSurface>>
 const DENSITY = 'density:'
@@ -267,6 +270,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     const { log, low, high } = axisSettings[3]
     const found = range(complete.filter((l) => !l.background).map((l) => l.columns[colourAt]), log)
     const usable = (limit: number | null, other: number) => (limit === null || (log && limit <= 0) ? other : limit)
+    if (limitsConflict(axisSettings[3])) return found
     return [usable(low, found[0]), usable(high, found[1])]
   }, [complete, colourBy, colourAt, axisSettings])
 
@@ -277,10 +281,11 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   }, [front, order])
   /** Whether a loaded point can be drawn. Histograms use only the horizontal axis, and both kinds of curve only
    * what is within its limits. */
+  const inLimits = withinLimits(axisSettings[0])
   const hasPlace = (item: Item, at: number) => {
     const across = toPlot(pointScales[0], item.columns[0][at])
     if (curves) {
-      return across >= 0 && across <= pointScales[0].size && (draw === 'histogram' || Number.isFinite(item.columns[1][at]))
+      return Number.isFinite(across) && !limitsConflict(axisSettings[0]) && inLimits(item.columns[0][at]) && (draw === 'histogram' || Number.isFinite(item.columns[1][at]))
     }
     return Number.isFinite(across) && pointScales.every((scale, axis) => Number.isFinite(toPlot(scale, item.columns[axis][at])))
   }
@@ -444,7 +449,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const stop = () => {
     setTool(null); setVertices([]); setParts([]); setEdit(null); setEditing(null); setRedrawing(null); setSaving(false)
   }
-  const ids = samples.map((s) => s.id)
+  // Their order makes no difference to what is drawn on them.
+  const ids = samples.map((s) => s.id).toSorted((a, b) => a - b)
   const bind = (what: string, [x, y] = [names.x, names.y], change: Partial<Edit> = {}) =>
     setEdit({ samples: ids, data, x, y, revision: project.revision, what, over: null, saved: '', ...change })
   /** Distances are measured in straight lines, so a drawing for them needs plain axes to look right. */
@@ -553,14 +559,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
 
   /** Make a change to what was on screen at `revision`. If something has changed since, without this page having
    * heard, the server refuses. Then show the change, which keeps an outline over the same cells or stops it. */
-  const upToDate = async (revision: number, action: (revision: number) => Promise<Project>): Promise<Project | null> => {
+  const upToDate = async (
+    revision: number, action: (revision: number) => Promise<Project>, strict = false,
+  ): Promise<Project | null> => {
     try {
-      return await action(revision)
+      return await submit(revision, action, strict)
     } catch (reason) {
-      if (!(reason instanceof ApiError && reason.status === 409)) throw reason
-      const now = await fetchProject()
-      if (now.revision === revision) throw reason
-      onProject(now)
+      if (!(reason instanceof Outdated)) throw reason
+      onProject(reason.project)
       // The dialog for typing spots stays open, and shows this itself.
       if (spots) throw reason
       setSaving(false)
@@ -593,7 +599,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     setVertices(chosen.points as Point[])
     setEditing(chosen.path)
     bind(`adjusting ${name}`, [`channel:${chosen.axes![0]}`, `channel:${chosen.axes![1]}`], {
-      samples: same.map((s) => s.id), data: 'cells', saved: savedGate(same, chosen.path),
+      samples: same.map((s) => s.id).toSorted((a, b) => a - b), data: 'cells', saved: savedGate(same, chosen.path),
     })
   }
 
@@ -614,7 +620,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const keepDrawing = async (name: string, kind: 'spots' | 'outlines', drawn: number[][][], known: string | null) => {
     if (project.drawings[name] && name !== known && !window.confirm(`Replace ${name}?`)) return false
     const colour = project.drawings[known ?? name]?.colour ?? ''
-    const next = await upToDate(edit?.revision ?? project.revision, (revision) => saveDrawing(name, { kind, parts: drawn, colour, revision }))
+    const next = await upToDate(edit?.revision ?? project.revision, (revision) => saveDrawing(name, { kind, parts: drawn, colour, revision }), edit !== null)
     if (!next) return false
     stop()
     onProject(next)
@@ -622,12 +628,16 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     return true
   }
 
-  const changeSurface = async (name: string, change: { colour?: string; opacity?: number }) => {
+  const changeSurface = async (name: string, look: { colour?: string; opacity?: number }) => {
     onError(null)
     try {
       for (const sample of samples) {
         const own = sample.surfaces.find((x) => x.name === name)
-        if (own) onProject(await editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...change }))
+        if (!own) continue
+        const next = await upToDate(project.revision, (revision) =>
+          editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...look, revision }))
+        if (!next) return
+        onProject(next)
       }
     } catch (reason) { onError(describeError(reason)) }
   }
@@ -786,10 +796,13 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               Only regions from
               <select value={model?.name ?? ''} onChange={(e) => set({ model: e.target.value, regions: [] })}>
                 <option value="">Everything</option>
-                {available.labels.map((l) => <option key={l}>{l}</option>)}
+                {available.labels.map((l) => (
+                  <option key={l} value={l}>{l}{project.models.find((m) => m.name === l)?.outdated ? ' (out of date)' : ''}</option>
+                ))}
               </select>
             </label>
           )}
+          {model?.outdated && <p className="hint">{outdatedNote(model)}</p>}
           {model && (
             <CheckList
               label="Regions to plot" chosen={settings.regions.map(String)}
@@ -825,7 +838,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             <label key={i}>
               {['Horizontal axis', 'Vertical axis', 'Depth axis'][i]}
               <ColumnPicker
-                value={axisNames[i]} available={available}
+                value={axisNames[i]} available={available} models={project.models}
                 onChange={(id) => {
                   set({ [(['x', 'y', 'z'] as const)[i]]: id })
                   setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, low: null, high: null } : a)))
@@ -837,7 +850,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             <label>
               Colour by
               <ColumnPicker
-                value={names.colour} available={available}
+                value={names.colour} available={available} models={project.models}
                 first={<><option value="">Sample and cell type</option><option value={DENSITY}>Point density</option></>}
                 onChange={(colour) => {
                   set({ colour })
@@ -847,6 +860,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               />
             </label>
           )}
+          {project.models.filter((m) => m.outdated && [names.x, names.y, names.colour, names.filterBy].includes(`label:${m.name}`))
+            .map((m) => <p key={m.name} className="hint">{outdatedNote(m)}</p>)}
           <Toggle label="3D" checked={settings.in3d} onChange={(on) => set({ in3d: on })} />
           {settings.in3d && (
             <div className="extent">
@@ -864,7 +879,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           <label>
             Show a slice of
             <ColumnPicker
-              value={names.filterBy} available={available} first={<option value="">Nothing</option>}
+              value={names.filterBy} available={available} models={project.models} first={<option value="">Nothing</option>}
               onChange={(filterBy) => { set({ filterBy }); setSlider(null) }}
             />
           </label>
@@ -912,6 +927,11 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           {drawingOnly && <p className="hint">Distances are measured in straight lines, so these axes cannot be logarithmic while you draw.</p>}
           {axisSettings.some((a) => a.log && [a.low, a.high].some((v) => v !== null && v <= 0)) && (
             <p className="hint">A log scale cannot show zero or less, so that limit is ignored.</p>
+          )}
+          {[...activeAxes, ...(colourBy ? [3] : [])].some((i) => limitsConflict(axisSettings[i])) && (
+            <p role="note" className="hint">
+              From is more than To, so {curves && limitsConflict(axisSettings[0]) ? `no ${what} are within the limits` : 'those limits are ignored'}.
+            </p>
           )}
           {!curves && (
             <Toggle
@@ -1010,7 +1030,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                     onChange={(colour) => tryTo((revision) => saveDrawing(name, { ...own, colour, revision }))}
                   />
                   <button aria-label={`Edit ${name}`} title="Edit" onClick={() => editDrawing(name)}>✎</button>
-                  <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo(() => removeDrawing(name))}>✕</button>
+                  <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo((revision) => removeDrawing(name, revision))}>✕</button>
                 </span>
               )
             }}
@@ -1186,14 +1206,13 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 ? (parents.length ? parents : [[]]).some((p) => samples.some((s) => s.gates.some((g) => key(g.path) === path(p))))
                 : project.models.some((m) => m.name === name)
               // Regions with the same name are one set, so making it again takes it away from every other sample.
-              const others = data === 'cells' ? [] : project.samples.filter((s) =>
-                !ids.includes(s.id) && [s, s.raster, s.cell].some((table) => table?.labels.includes(name)))
+              const others = data === 'cells' ? [] : holding(project.samples, name).filter((s) => !ids.includes(s.id))
               const also = others.length ? ` It will also be removed from ${others.map((s) => s.name).join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not on this plot. `
                 + 'To keep it there, cancel and choose another name.' : ''
               if (exists && name !== editing?.at(-1) && !window.confirm(`Replace ${name}?${also}`)) return
               const { samples: chosen } = edit!
               const next = await upToDate(edit!.revision, (revision) =>
-                saveGate({ ...gate, samples: chosen, name, replace: exists, revision }))
+                saveGate({ ...gate, samples: chosen, name, replace: exists, revision }), true)
               if (!next) return
               // Finish before hearing about the change, which would stop it.
               stop()
@@ -1208,7 +1227,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
 }
 
 /** How a gate is saved in each of some samples, to notice when that changes. */
-const savedGate = (samples: Sample[], path: string[]) => JSON.stringify(samples.map((s) => {
+const savedGate = (samples: Sample[], path: string[]) => JSON.stringify(samples.toSorted((a, b) => a.id - b.id).map((s) => {
   const gate = s.gates.find((g) => key(g.path) === key(path))
   return gate && [gate.axes, gate.points, gate.log]
 }))

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { curvedPieces, makeScales, plainAxis } from '../src/plotMath.ts'
+import { curvedPieces, limitsConflict, makeScales, plainAxis, withinLimits } from '../src/plotMath.ts'
 import { withApp } from './app.mjs'
 
 const screenshots = process.argv[2]
@@ -23,6 +23,20 @@ const temporary = await realpath(await mkdtemp(join(tmpdir(), 'cytomap-e2e-')))
   const [slope] = curvedPieces([[1, 1], [1000, 1000], [1000, 1]], scales)
   const middle = slope.filter(([x, y]) => x > 1 && x < 999 && y > 1)
   assert.ok(middle.length > 10 && middle.every(([x, y]) => Math.abs((y / 1000) * 999 + 1 - value(x)) < 2))
+}
+
+// Limits choose cells whatever is drawn, and only an end that nobody chose moves to make room.
+{
+  const values = Float32Array.of(0, 0.1, 0.2)
+  for (const [low, high, count] of [[0.2, null, 1], [0.21, null, 0], [null, -1, 0], [0.1, 0.1, 1], [0.2, 0.1, 0]]) {
+    const settings = { ...plainAxis, low, high }
+    const [scale] = makeScales([{ columns: [values], settings }], false, [1])
+    assert.equal(values.filter(withinLimits(settings)).length, count, `${low} to ${high}`)
+    assert.ok(scale.high > scale.low, `${low} to ${high}`)
+    assert.equal(limitsConflict(settings), low === 0.2 && high === 0.1)
+    if (high === null) assert.equal(scale.low, Math.fround(low))
+    if (low === null) assert.equal(scale.high, high)
+  }
 }
 
 // Every sample has 400 cells of CD3, and 100 of them are also Ki67. A fifth of all cells have no Gap.
@@ -177,6 +191,15 @@ try {
     await pane.getByLabel('Horizontal to').fill('0.2')
     await says('300 cells. 100 are outside the limits')
     assert.equal((await csv('plotted')).length, 301)
+    // The highest value is 0.3, which leaves no width for a scale
+    await pane.getByLabel('Horizontal to').fill('')
+    await pane.getByLabel('Horizontal from').fill('0.3')
+    await says('100 cells. 300 are outside the limits')
+    assert.equal((await csv('plotted')).length, 101)
+    await pane.getByLabel('Horizontal from').fill('0.31')
+    await says(/\b400 are outside the limits/)
+    await pane.getByLabel('Horizontal to').fill('0.1')
+    await pane.getByText('From is more than To, so no cells are within the limits').waitFor()
     await choose('Horizontal axis', 'X')
     await pane.getByLabel('Draw as').selectOption({ label: 'Points' })
     await choose('Vertical axis', 'Y')
@@ -357,10 +380,20 @@ try {
     await loaded()
     assert.equal(Number((await type('Late').innerText()).split('\n').at(-1)), shown.gates.find((g) => g.path.at(-1) === 'Late').count)
 
-    // Removing the sample does not turn the change on another one
+    // The same samples in another order do not matter. Removing one does not turn the change on another
     await sample('A').check()
     await sample('C').check()
     await loaded()
+    await rectangle()
+    await says('%')
+    await contents.click()
+    const moved = page.waitForResponse('**/api/samples/order**')
+    await dialog.getByRole('button', { name: 'Move C up' }).click()
+    await moved
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
+    await loaded()
+    await says('%')
+    await button('Cancel').click()
     await sample('A').uncheck()
     await loaded()
     await change('Probe', 'Adjust the gate')
@@ -424,7 +457,16 @@ try {
     await units.press('Enter')
     await dialog.getByText('should be more than zero').waitFor()
     assert.equal(await units.inputValue(), '0.5')
-    assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b), [{ microns: 0.5 }])
+    assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b).map((b) => b.microns), [0.5])
+    // Nothing is removed from a page that has not heard of a change, until people look and choose again
+    await behind('PATCH', '/api/samples/1', { annotation: 7 })
+    const origin = dialog.getByRole('button', { name: 'Origin ✕' })
+    await origin.click()
+    await dialog.getByRole('alert').filter({ hasText: 'changed since this was shown' }).waitFor()
+    assert.ok(await origin.isVisible())
+    assert.equal(await dialog.getByLabel('Value of B').inputValue(), '7')
+    await origin.click()
+    await origin.waitFor({ state: 'detached' })
     await page.getByRole('button', { name: 'Close', exact: true }).click()
     await sample('B').check()
     await loaded()
@@ -527,6 +569,101 @@ try {
     await pane.getByText('Extra cannot be used for these samples together').waitFor()
     assert.ok(!(await offers()).some((name) => name.startsWith('Extra')))
 
+    // The numbers of regions mean something else once their order changes
+    const annotate = (groups) => analyseBehind('neighbourhoods.annotate', {
+      model: 'Dense', name: 'Pair', replace: true,
+      groups: groups.map((name) => ({ name, regions: '1', colour: '#ff0000' })),
+    })
+    /** Let this page find out that it is behind, by refusing a change. */
+    const hear = async () => {
+      await contents.click()
+      const box = dialog.getByLabel('Group of A')
+      await box.fill(String(Number(await box.inputValue()) + 1))
+      await box.press('Enter')
+      await dialog.getByRole('alert').filter({ hasText: 'changed since this was shown' }).waitFor()
+      await page.getByRole('button', { name: 'Close', exact: true }).click()
+    }
+    await annotate(['One', 'Two'])
+    await hear()
+    const types = await form('Cell types and channels', 'Make cell types from clusters or regions')
+    await types.getByLabel('Model', { exact: true }).selectOption('Pair')
+    await types.getByLabel('Name 1').fill('Alpha')
+    await annotate(['Two', 'One'])
+    await hear()
+    await types.getByText('Now: 1 Two, 2 One').waitFor()
+    assert.equal(await types.getByLabel('Name 1').inputValue(), 'Alpha')
+    assert.ok(await button('Run').isDisabled())
+    await shot('5-regions')
+    await button('Start again from the current regions').click()
+    assert.equal(await types.getByLabel('Name 1').inputValue(), 'Two')
+    await fail('**/run')
+    await button('Run').click()
+    await types.getByText('Broken on purpose').waitFor()
+    assert.deepEqual(bodies('POST /api/analyses/neighbourhoods.cell_types_from_clusters/run').at(-1).options.names, ['Two', 'One'])
+
+    // Making regions again asks before taking them from other samples, and ignores what it cannot use
+    const cluster = await form('Neighbourhoods and regions', 'Find regions or clusters')
+    const uses = (name) => cluster.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { name, exact: true })
+    const clusters = () => bodies('POST /api/analyses/neighbourhoods.cluster/run')
+    await uses('B').uncheck()
+    await cluster.getByRole('checkbox', { name: 'Extra', exact: true }).check()
+    await cluster.getByLabel('Weight of Extra').fill('0,5')
+    await cluster.getByRole('textbox', { name: 'Name for the result' }).fill('Dense')
+    await cluster.getByRole('checkbox', { name: /^Replace/ }).check()
+    await button('Run').click()
+    await cluster.getByText('has something that is not a number').waitFor()
+    await uses('B').check()
+    await button('Run').click()
+    await cluster.getByText('Broken on purpose').waitFor()
+    assert.deepEqual([clusters().length, clusters()[0].options.channels], [1, []])
+    await uses('B').uncheck()
+    assert.equal(await cluster.getByLabel('Weight of Extra').inputValue(), '0,5')
+    await cluster.getByLabel('Weight of Extra').fill('0.5')
+    answer = false
+    await button('Run').click()
+    await page.waitForTimeout(200)
+    answer = true
+    assert.match(questions.at(-1), /^Replace Dense\? It will also be removed from B, which is not part of this/)
+    assert.equal(clusters().length, 1)
+
+    // Losing every cell type at the centres does not turn into using every cell
+    const centred = await form('Neighbourhoods and regions', 'Make neighbourhoods')
+    await centred.getByRole('checkbox', { name: 'A', exact: true }).check()
+    await centred.getByRole('checkbox', { name: 'B', exact: true }).uncheck()
+    await centred.getByLabel('Positions').selectOption('Centred on cells')
+    await centred.getByRole('checkbox', { name: 'Subset', exact: true }).check()
+    await behind('POST', '/api/gates/rename', { samples: [0], path: ['CD3', 'Subset'], name: 'Part' })
+    await hear()
+    const scans = () => bodies('POST /api/analyses/neighbourhoods.neighbourhoods/run')
+    const earlier = scans().length
+    await button('Run').click()
+    await centred.getByText('Everything chosen for Cells at the centres is gone').waitFor()
+    assert.equal(scans().length, earlier)
+    await centred.getByRole('checkbox', { name: 'Use every cell' }).check()
+    await button('Run').click()
+    await centred.getByText('Broken on purpose').waitFor()
+    assert.deepEqual(scans().at(-1).options.centres, [])
+    await page.unroute('**/run')
+
+    // Regions that no longer match their measurements say so, and are not used again
+    await page.route('**/api/samples/0', async (route) => {
+      const response = await route.fetch()
+      const project = await response.json()
+      project.models.find((m) => m.name === 'Dense').outdated = 'its totals may be wrong'
+      await route.fulfill({ response, json: project })
+    })
+    await contents.click()
+    await dialog.getByLabel('Value of A').fill('3')
+    await dialog.getByLabel('Value of A').press('Enter')
+    await dialog.locator('summary', { hasText: 'Dense: ' }).click()
+    await dialog.getByText('Dense is out of date: its totals may be wrong').waitFor()
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
+    await page.unroute('**/api/samples/0')
+    const reuse = await form('Neighbourhoods and regions', 'Use earlier regions on other samples')
+    await reuse.getByText('Dense is out of date').waitFor()
+    assert.ok(await reuse.locator('option[value=Dense]').isDisabled())
+    step('forms notice what has changed')
+
     // Whole tables stay with a result after CytoMAP has forgotten it
     const summary = await form('Statistics', 'Compare channels between cell types')
     for (const name of ['Cell types', 'Channels']) {
@@ -557,6 +694,16 @@ try {
     await button('Run').click()
     await pane.getByText('Choose at least one sample').waitFor()
     assert.equal(bodies('POST /api/analyses/neighbourhoods.neighbourhoods/run').length, runs)
+    // Changes made quickly in a row each follow the one before
+    await contents.click()
+    const sorted = () => sent.filter(([name]) => name === 'POST /api/samples/order')
+    const [already, { revision }] = [sorted().length, await page.evaluate(async () => (await fetch('/api/project')).json())]
+    await dialog.getByRole('button', { name: 'Sort by group' }).evaluate((b) => { b.click(); b.click() })
+    for (let i = 0; sorted().length < already + 2; i++) { assert.ok(i < 100); await page.waitForTimeout(50) }
+    await (await sorted().at(-1)[1].response()).finished()
+    assert.deepEqual(sorted().slice(already).map(([, r]) => new URL(r.url()).search), [`?revision=${revision}`, `?revision=${revision + 1}`])
+    assert.equal(await dialog.getByRole('alert').count(), 0)
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
     step('settings keep their samples')
 
     // Saving over something asks first, and only offers to replace it when that would work

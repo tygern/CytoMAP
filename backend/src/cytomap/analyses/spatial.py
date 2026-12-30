@@ -778,6 +778,20 @@ def ripley(context: Context, options: RipleyOptions) -> Result:
     heading = ["Sample", "Group", "Cell type", "Distance", "Pairs", "L"]
     heading += ["Lowest at random", "Highest at random"]
     result = Result(tables=[DataTable("Ripley", heading, rows)], notes=notes)
+    partly = [
+        (group, name)
+        for group in sorted({s.group for s in samples})
+        for t, name in enumerate(names)
+        if (own := [i for i, s in enumerate(samples) if s.group == group])
+        and _lacks_some(curves[own, t], tries[own, t])
+        and np.isfinite(tries[own, t]).any()
+    ]
+    if partly:
+        listed = ", ".join(f"{name} in group {group}" for group, name in partly)
+        result.notes.append(
+            f"There is no band for {listed}, since not every sample has one. The table has those "
+            "of the other samples"
+        )
     result.figures += _ripley_figures("Ripley's L", curves, reach, names, samples, tries)
     if options.reference:
         if options.reference not in names:
@@ -830,7 +844,11 @@ def _ripley_figures(
                     )
                 )
             traces.append(plots.points(reach, _mean(own), name, colour, "lines"))
-            if tries is None or not np.isfinite(tries[rows, t]).any():
+            if (
+                tries is None
+                or not np.isfinite(tries[rows, t]).any()
+                or _lacks_some(own, tries[rows, t])
+            ):
                 continue
             # An average varies less than one sample does, so compare it with averages.
             averages = _mean(tries[rows, t])
@@ -844,6 +862,12 @@ def _ripley_figures(
             traces[:0] = behind
         figures.append(plots.figure(f"{title}, group {group}", traces, "Distance", title))
     return figures
+
+
+def _lacks_some(curves: np.ndarray, tries: np.ndarray) -> bool:
+    """Whether the band would describe fewer samples than the average line does."""
+    measured = np.isfinite(curves).any(axis=1)
+    return bool((measured & ~np.isfinite(tries).any(axis=(1, 2))).any())
 
 
 def _mean(values: np.ndarray) -> np.ndarray:

@@ -63,7 +63,8 @@ class Fit:
         )
 
 
-def fit(values: np.ndarray, algorithm: Algorithm, k: int, seed: int = 0) -> Fit:
+def fit(values: np.ndarray, algorithm: Algorithm, k: int, seed: int = 0, starts: int = 5) -> Fit:
+    """k-means keeps the best of several ``starts``, since one can end somewhere much worse."""
     if len(values) < k:
         raise ValueError(f"There are only {len(values)} rows, too few for {k} clusters")
     match algorithm:
@@ -71,7 +72,7 @@ def fit(values: np.ndarray, algorithm: Algorithm, k: int, seed: int = 0) -> Fit:
             centres = _self_organising_map(values, k)
             return Fit(pairwise_distances_argmin(values, centres), k, centres=centres)
         case Algorithm.KMEANS:
-            found = KMeans(k, n_init=1, random_state=seed).fit(values)
+            found = KMeans(k, n_init=starts, random_state=seed).fit(values)
             return Fit(found.labels_, k, centres=found.cluster_centers_)
         case Algorithm.GAUSSIAN:
             if len(values) < 2:
@@ -115,7 +116,7 @@ def suggest_reach(values: np.ndarray, min_points: int, seed: int = 0) -> float:
     if len(values) > 2000:
         few = values[random.choice(len(values), 2000, replace=False)]
     k = min(max(min_points, 2), len(values))
-    search = NearestNeighbors(n_neighbors=k, n_jobs=-1).fit(values)
+    search = NearestNeighbors(n_neighbors=k, algorithm="kd_tree", n_jobs=-1).fit(values)
     far = np.sort(search.kneighbors(few)[0][:, -1])
     if far[-1] <= 0:
         return 1.0  # Every row has identical neighbours, so any distance will do.
@@ -147,57 +148,85 @@ def dbscan(values: np.ndarray, reach: float, min_points: int, progress: Progress
     return Fit(found.labels[number[place.ravel()]], found.n_clusters)
 
 
+class _Near:
+    """Finds the rows within ``reach`` of others, always deciding the same way.
+
+    Left to choose, scikit-learn finds a few rows by a shortcut whose rounding can miss those at
+    exactly ``reach``, and its trees decide such ties differently in different places. Rows that
+    close to the limit are therefore measured directly from their coordinates.
+    """
+
+    def __init__(self, values: np.ndarray, reach: float) -> None:
+        self.values, self.reach = values, reach
+        self.tree = NearestNeighbors(algorithm="kd_tree", n_jobs=-1).fit(values)
+
+    def pairs(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Places in ``rows``, and a row within reach of each. Every row is within its own reach."""
+        values, reach = self.values, self.reach
+        apart, found = self.tree.radius_neighbors(values[rows], reach * (1 + 1e-9))
+        place = np.repeat(np.arange(len(rows)), [len(others) for others in found])
+        other, distance = np.concatenate(found), np.concatenate(apart)
+        close = np.flatnonzero(distance >= reach * (1 - 1e-9))
+        gap = values[rows[place[close]]] - values[other[close]]
+        distance[close] = np.sqrt((gap**2).sum(axis=1))
+        within = distance <= reach
+        return place[within], other[within]
+
+
 def _dbscan(
     values: np.ndarray, copies: np.ndarray, reach: float, min_points: int, progress: Progress
 ) -> Fit:
     """``values`` are all different, and ``copies`` says how many rows each stands for."""
     n = len(values)
     random = np.random.default_rng(0)
-    few = values if n <= 500 else values[random.choice(n, 500, replace=False)]
-    search = NearestNeighbors(radius=reach, n_jobs=-1).fit(values)
-    near = float(np.mean([len(found) for found in search.radius_neighbors(few)[1]]))
+    few = np.arange(n) if n <= 500 else random.choice(n, 500, replace=False)
+    search = _Near(values, reach)
+    near = len(search.pairs(few)[0]) / len(few)
     if near * n > MOST_PAIRS:
         raise ValueError(
             f"Each value has about {near:,.0f} others within {reach:.3g}, which is too many to "
             "compare. Choose a smaller distance, or fewer rows"
         )
     size = int(max(1, min(n, PAIRS_AT_ONCE / max(near, 1))))
-    starts = range(0, n, size)
 
     core = np.zeros(n, dtype=np.bool_)
-    for start in starts:
+    for start in range(0, n, size):
         progress(0.5 * start / n, "Finding crowded rows")
-        found = search.radius_neighbors(values[start : start + size], return_distance=False)
-        # Each value is within reach of itself, so there is always something to add up.
-        starting = np.cumsum([0, *(len(rows) for rows in found[:-1])])
-        near_by = np.add.reduceat(copies[np.concatenate(found)], starting)
-        core[start : start + size] = near_by >= min_points
+        rows = np.arange(start, min(start + size, n))
+        place, other = search.pairs(rows)
+        core[rows] = np.bincount(place, copies[other], len(rows)) >= min_points
     crowded = np.flatnonzero(core)
     if not len(crowded):
         raise ValueError("DBSCAN found no clusters. Try a larger distance or fewer points")
 
     # Join crowded rows that are close together, keeping only one link from each to its group.
-    group = np.arange(len(crowded))
-    inner = NearestNeighbors(radius=reach, n_jobs=-1).fit(values[crowded])
-    labels = np.full(n, -1)
+    group = np.arange(n)
     for start in range(0, len(crowded), size):
         progress(0.5 + 0.4 * start / len(crowded), "Joining crowded rows")
-        found = inner.radius_neighbors(values[crowded[start : start + size]], return_distance=False)
-        one = np.repeat(np.arange(start, start + len(found)), [len(rows) for rows in found])
-        ends = np.concatenate([one, np.arange(len(crowded))]), np.concatenate([*found, group])
-        links = coo_array((np.ones(len(ends[0]), np.int8), ends), shape=(len(crowded),) * 2)
+        rows = crowded[start : start + size]
+        place, other = search.pairs(rows)
+        both = core[other]
+        ends = (
+            np.concatenate([rows[place[both]], np.arange(n)]),
+            np.concatenate([other[both], group]),
+        )
+        links = coo_array((np.ones(len(ends[0]), np.int8), ends), shape=(n, n))
         part = connected_components(links, directed=False)[1]
         group = np.unique(part, return_index=True)[1][part]
-    labels[crowded] = np.unique(group, return_inverse=True)[1]
+    labels = np.full(n, n)
+    labels[crowded] = np.unique(group[crowded], return_inverse=True)[1]
 
     # Other rows join the first cluster within reach, if any.
     others = np.flatnonzero(~core)
+    joined = labels.copy()
     for start in range(0, len(others), size):
         rows = others[start : start + size]
-        found = inner.radius_neighbors(values[rows], return_distance=False)
-        labels[rows] = [labels[crowded[others_near]].min(initial=n) for others_near in found]
-    labels[labels == n] = -1
-    return Fit(labels, int(labels.max()) + 1)
+        place, other = search.pairs(rows)
+        nearest = np.full(len(rows), n)
+        np.minimum.at(nearest, place, labels[other])
+        joined[rows] = nearest
+    joined[joined == n] = -1
+    return Fit(joined, int(joined.max()) + 1)
 
 
 def predict(model: Model, values: np.ndarray) -> np.ndarray:
@@ -273,7 +302,7 @@ def _gap(
     ]
 
     def spread(data: np.ndarray, k: int) -> float:
-        labels = fit(data, algorithm, k, seed).labels
+        labels = fit(data, algorithm, k, seed, starts=1).labels
         total = 0.0
         for label in np.unique(labels):
             members = data[labels == label]

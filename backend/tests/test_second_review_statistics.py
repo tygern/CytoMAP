@@ -536,3 +536,160 @@ def test_embeddings_check_both_names_before_saving_either(data: Any) -> None:
     refused = app.run("embeddings.reduce", data=data, **options)
     assert refused["status"] == "failed" and "P 2 for regions" in refused["message"]
     assert "P 1" not in sample.table(data).channels
+
+
+# Ties at the limit, and markers that a sample lacks
+
+
+def direct(rows: np.ndarray, reach: float, points: int) -> np.ndarray:
+    """scikit-learn's DBSCAN, given every distance worked out from the coordinates."""
+    apart = np.sqrt(((rows[:, None] - rows[None]) ** 2).sum(axis=-1))
+    found = DBSCAN(eps=reach, min_samples=points, metric="precomputed").fit(apart)
+    return np.asarray(found.labels_)
+
+
+def same_clusters(rows: np.ndarray, reach: float, points: int, expected: np.ndarray) -> None:
+    if expected.max() < 0:
+        with pytest.raises(ValueError, match="no clusters"):
+            clustering.dbscan(rows, reach, points)
+    else:
+        np.testing.assert_array_equal(clustering.dbscan(rows, reach, points).labels, expected)
+
+
+@pytest.mark.parametrize(
+    ("values", "reach"), [((1.8, 2.0), 0.2), ((0.9, 1.0), 0.1), ((0.6, 0.7), 0.1)]
+)
+@pytest.mark.parametrize(("copies", "points"), [(20, 10), (6, 10)])
+def test_dbscan_joins_rows_at_exactly_the_distance(
+    values: tuple[float, float], reach: float, copies: int, points: int
+) -> None:
+    rows = np.repeat(values, copies)[:, None]
+    assert clustering.dbscan(rows, reach, points).n_clusters == 1
+    same_clusters(rows, reach, points, DBSCAN(eps=reach, min_samples=points).fit(rows).labels_)
+
+
+def test_dbscan_counts_a_border_row_at_exactly_the_distance() -> None:
+    rows = np.repeat([0.9, 1.0], [20, 2])[:, None]
+    assert (clustering.dbscan(rows, 0.1, 22).labels == 0).all()
+    border = np.array([0.8] * 2 + [0.9] * 20 + [1.0] * 2)[:, None]
+    found = clustering.dbscan(border, 0.1, 24)
+    assert found.n_clusters == 1 and (found.labels == 0).all()
+
+
+@pytest.mark.parametrize("columns", [1, 2, 3, 6, 18])
+def test_dbscan_matches_scikit_learn_at_exact_limits(columns: int) -> None:
+    random = np.random.default_rng(columns)
+    joined = 0
+    for _ in range(60):
+        distinct = int(random.integers(2, 201 if columns < 4 else 60))
+        step, weight = random.choice([0.1, 0.05, 1 / 3, 0.7]), random.choice([1, 1.8, 2])
+        levels = distinct if columns == 1 else int(random.integers(2, 6))
+        values = random.integers(0, levels + 1, (distinct, columns)) * step * weight
+        rows = np.repeat(values, random.integers(1, 7, distinct), axis=0)
+        rows = np.concatenate([rows, rows[:1].repeat(12, axis=0)])[random.permutation(len(rows))]
+        points = int(random.integers(2, 12))
+        # One step along one column. Its rounding is the same however it is added up.
+        reach = float(step * weight)
+        same_clusters(rows, reach, points, direct(rows, reach, points))
+        if columns < 4:  # With more, scikit-learn's own shortcut can miss rows at the limit.
+            plain = DBSCAN(eps=reach, min_samples=points).fit(rows).labels_
+            same_clusters(rows, reach, points, plain)
+            joined += plain.max() >= 0
+        # The distance between two of the rows, in any direction.
+        a, b = rows[random.integers(len(rows), size=2)]
+        if apart := float(np.sqrt(((a - b) ** 2).sum())):
+            same_clusters(rows, apart, points, direct(rows, apart, points))
+    assert columns > 3 or joined > 20
+
+
+HALVED = ["Fraction of maximum", "Fold change from mean"]
+
+
+def absent_in_one() -> App:
+    m = [1, 1, 1, 2, 2, 2]
+    types = {"V": [0] * 6, "All": [1] * 6}, {"V": [0, 0, 1, 1, 1, 1], "All": [1] * 6}
+    names = ("One", "Two")
+    app = App(
+        *[
+            cells(name, own, M=m, W=[1, 2, 3, 5, 4, 6], V=v, X=range(6))
+            for name, own, v in zip(names, types, ([0] * 6, m), strict=True)
+        ]
+    )
+    divide(app, np.repeat([1, 2], 3), np.repeat([1, 2], 3))
+    return app
+
+
+@pytest.mark.parametrize("how", HALVED)
+def test_a_marker_absent_from_one_sample_does_not_halve_the_regions(how: str) -> None:
+    app = absent_in_one()
+    result = app.ok("regions.statistics", model="R", channels=named("V"), intensities=how)
+    each = table(result, "Mean of each region in each sample")
+    divide_by = 2 if how == "Fraction of maximum" else 1.5
+    assert column(each, "V") == pytest.approx([None, None, 1 / divide_by, 2 / divide_by])
+    means = [
+        figure for figure in result["figures"] if "Region" in figure["layout"]["title"]["text"]
+    ]
+    drawn = [figure["data"][-1]["y"][0] for figure in means[:2]]
+    assert drawn == pytest.approx([1 / divide_by, 2 / divide_by])
+    assert any("V in One is 0 everywhere" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize("how", HALVED)
+def test_a_cell_type_absent_from_one_sample_does_not_halve_the_regions(how: str) -> None:
+    options = {"model": "R", "cell_types": kinds("V"), "counts": how}
+    result = absent_in_one().ok("regions.statistics", **options)
+    each = column(table(result, "Mean of each region in each sample"), "V")
+    whole = 1 if how == "Fraction of maximum" else 2 / 3
+    assert each == pytest.approx([None, None, 1 / 3 / whole, 1 / whole])
+    assert any("V in One is 0 everywhere" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize("how", HALVED)
+def test_correlations_leave_out_samples_without_a_marker(how: str) -> None:
+    app = absent_in_one()
+    options = {"model": "R", "channels": named("V", "W"), "intensities": how}
+    alone = app.ok("statistics.correlation", samples=[1], **options)
+    expected = table(alone, "Pearson")["rows"][0][2]
+    pooled = app.ok("statistics.correlation", handling="All samples together", **options)
+    assert table(pooled, "Pearson")["rows"][0][2] == pytest.approx(expected)
+    assert table(pooled, "p-values")["rows"] == table(alone, "p-values")["rows"]
+    assert any("V in One is 0 everywhere" in note for note in pooled["notes"])
+
+
+@pytest.mark.parametrize(
+    "method", ["Pearson", "Spearman", "Kendall", "Covariance", "Average in each region"]
+)
+def test_an_absent_marker_does_not_stop_the_others_being_compared(method: str) -> None:
+    app = absent_in_one()
+    names = named("M", "V", "W")
+    options = {"model": "R", "samples": [0], "intensities": HALVED[0], "method": method}
+    found = app.ok("statistics.correlation", channels=names, **options)
+    without = app.ok("statistics.correlation", channels=named("M", "W"), **options)
+    for full, part in zip(found["tables"], without["tables"], strict=True):
+        assert column(full, "V") == [None] * len(full["rows"])
+        for name in ("M", "W"):
+            own = [
+                v for row, v in zip(full["rows"], column(full, name), strict=True) if row[0] != "V"
+            ]
+            assert own == column(part, name)
+    pairs = app.ok("statistics.correlation", channels=names, **options | {"method": "Pair plots"})
+    assert len(pairs["figures"]) == 1
+
+
+def test_pseudospace_does_not_mix_in_samples_without_a_marker() -> None:
+    app = absent_in_one()
+    options = {"data": "cells", "channels": named("V"), "sort_channels": named("X"), "smoothing": 1}
+    result = app.ok(
+        "statistics.pseudospace", layout="All samples together", intensities=HALVED[0], **options
+    )
+    line = [row[1] for row in result["tables"][0]["rows"]]
+    assert line[::2] == [None] * 6 and line[1::2] == [0.5] * 3 + [1] * 3
+
+
+def test_maps_of_a_type_that_a_sample_lacks_are_blank() -> None:
+    app = absent_in_one()
+    app.ok("neighbourhoods.neighbourhoods", radius=2)
+    result = app.ok("simple_plots.cells_per_neighbourhood", cell_types=kinds("V"), counts=HALVED[0])
+    first, second = (np.array(f["data"][0]["z"], dtype=float) for f in result["figures"])
+    assert np.isnan(first).all() and np.nanmax(second) == 1
+    assert any("V in One is 0 everywhere" in note for note in result["notes"])

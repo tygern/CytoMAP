@@ -27,7 +27,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 from cytomap.core.model import Model
 from cytomap.core.sample import AXES, Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
 from cytomap.io.problems import explain
-from cytomap.io.upgrade import RULES, upgrade
+from cytomap.io.upgrade import RULES, check_models, upgrade
 
 SUFFIX = ".cytomap"
 NUMBERS = "biuf"
@@ -122,6 +122,8 @@ class _SavedModel(_Saved):
     """Python writes and reads infinite and undefined numbers here, though JSON has none."""
     colours: list[str] = []
     names: list[str] = []
+    flat: bool | None = None
+    outdated: str = ""
 
 
 class _SavedDrawing(_Saved):
@@ -144,7 +146,7 @@ class Contents:
     drawings: dict[str, Drawing] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     """What was brought up to date in the samples of an older file."""
-    model_notes: list[str] = field(default_factory=list)
+    older: bool = False
 
 
 def check(
@@ -280,17 +282,19 @@ def load(path: Path) -> Contents:
                 entry["name"]: _load_model(archive, entry) for entry in manifest.get("models", [])
             }
             samples = [_load_sample(archive, entry) for entry in manifest["samples"]]
-            notes: tuple[list[str], list[str]] = [], []
-            if manifest.get("rules", 1) < RULES:
+            notes = []
+            older = manifest.get("rules", 1) < RULES
+            if older:
                 scans = [
                     t for s in manifest["samples"] for t in s.get("neighbourhoods", {}).values()
                 ]
                 notes = upgrade(samples, models, not any("own" in scan for scan in scans))
+            check_models(samples, models)
             return Contents(
                 samples=samples,
                 models=models,
-                notes=notes[0],
-                model_notes=notes[1],
+                notes=notes,
+                older=older,
                 drawings={
                     name: Drawing(**_known(Drawing, drawing))
                     for name, drawing in manifest.get("drawings", {}).items()

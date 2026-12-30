@@ -72,7 +72,14 @@ def inside(surface: Surface, points: np.ndarray) -> np.ndarray:
     if surface.points.shape[1] == 2 and len(test):
         lines = shapely.STRtree(shapely.linestrings(surface.points[surface.faces]))
         edge[lines.query(shapely.points(test), predicate="intersects")[0]] = True
-    result[known] = crossed(surface, test) | edge
+    found = crossed(surface, test) | edge
+    if surface.points.shape[1] == 3:
+        # Faces can also hold points without a corner nearby, such as in a stack that was cropped.
+        low, high = surface.points.min(axis=0), surface.points.max(axis=0)
+        slack = 1e-9 * float((high - low).max())
+        near = ~found & ((test >= low - slack) & (test <= high + slack)).all(axis=1)
+        found[near] = _to_triangles(surface.points[surface.faces], test[near]) <= slack
+    result[known] = found
     return result
 
 

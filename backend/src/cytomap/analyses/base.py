@@ -7,6 +7,7 @@ Extensions written by users work the same way.
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -90,6 +91,8 @@ class Context:
     drawings: Mapping[str, Drawing] = field(default_factory=dict)
     add_samples: Callable[[list[Sample]], None] = lambda samples: None
     """Open new samples in the workspace."""
+    outdated: dict[str, str] = field(default_factory=dict)
+    """What to say about each outdated model that was asked for."""
 
     def choose(self, ids: Sequence[int]) -> list[Sample]:
         if not ids:
@@ -101,7 +104,10 @@ class Context:
     def model(self, name: str) -> Model:
         if name not in self.models:
             raise ValueError(f"There is no model called {name!r}")
-        return self.models[name]
+        model = self.models[name]
+        if model.outdated:
+            self.outdated[name] = model.warning
+        return model
 
 
 @dataclass(frozen=True)
@@ -129,9 +135,17 @@ def analysis[O: Options](
             options = eval(options, function.__globals__)
         if not (isinstance(options, type) and issubclass(options, Options)):
             raise TypeError(f"{function.__name__} needs an 'options' argument that is an Options")
+
+        @wraps(function)
+        def run(context: Context, chosen: O) -> Result:
+            result = function(context, chosen)
+            if context.outdated and isinstance(result, Result):
+                result.notes = [*context.outdated.values(), *result.notes]
+            return result
+
         key = f"{function.__module__.rsplit('.', 1)[-1]}.{function.__name__}"
         description = " ".join((function.__doc__ or "").split())
-        REGISTRY[key] = Analysis(key, title, section, description, options, function)
+        REGISTRY[key] = Analysis(key, title, section, description, options, run)
         return function
 
     return register

@@ -89,18 +89,41 @@ export function range(columns: Float32Array[], log = false): [number, number] {
   return low === high ? (log ? [low / 2, high * 2] : [low - 1, high + 1]) : [low, high]
 }
 
+/** Limits as they can be used: rounded like the values, which arrive with less precision than people type, or 0.2
+ * would be more than 0.2. A log scale has no place for zero, so it leaves those out. */
+function limitsOf({ low, high, log }: AxisSettings): [number | null, number | null] {
+  const usable = (limit: number | null) => (limit !== null && (!log || limit > 0) ? Math.fround(limit) : null)
+  return [usable(low), usable(high)]
+}
+
+/** Whether the limits leave room for nothing at all. */
+export function limitsConflict(settings: AxisSettings): boolean {
+  const [low, high] = limitsOf(settings)
+  return low !== null && high !== null && low > high
+}
+
+/** Whether a value is within the limits that people chose, whatever range is drawn. */
+export function withinLimits(settings: AxisSettings): (value: number) => boolean {
+  const [low, high] = limitsOf(settings)
+  return (value) => (low === null || value >= low) && (high === null || value <= high)
+}
+
 /** Scales for each axis. With `square`, one unit is the same length along every axis. */
 export function makeScales(
   axes: { columns: Float32Array[]; settings: AxisSettings }[], square: boolean, shape = [1, 0.7, 0.7],
 ): Scale[] {
   const ends = axes.map(({ columns, settings }) => {
-    const [low, high] = range(columns, settings.log)
-    // A log scale cannot start at zero, so leave out limits that it cannot use.
-    // Values arrive with less precision than typed limits, so round those too, or 0.2 would be more than 0.2.
-    const usable = (limit: number | null) => (limit !== null && (!settings.log || limit > 0) ? Math.fround(limit) : null)
-    const from = scaled(usable(settings.low) ?? low, settings.log)
-    const to = scaled(usable(settings.high) ?? high, settings.log)
-    return Number.isFinite(from) && Number.isFinite(to) && to > from ? [from, to] : [0, 1]
+    const [least, most] = range(columns, settings.log).map((v) => scaled(v, settings.log))
+    const found: [number, number] = Number.isFinite(least) && Number.isFinite(most) && most > least ? [least, most] : [0, 1]
+    if (limitsConflict(settings)) return found
+    const [low, high] = limitsOf(settings).map((v) => (v === null ? null : scaled(v, settings.log)))
+    const [from, to] = [low ?? found[0], high ?? found[1]]
+    if (to > from) return [from, to]
+    // All of the values are beyond a limit, or both limits are the same. Make room by moving an end that
+    // nobody chose, or else both.
+    const room = settings.log ? 1 : Math.max(Math.abs(from), Math.abs(to)) / 10 || 1
+    if (high === null) return [from, from + room]
+    return low === null ? [to - room, to] : [from - room, to + room]
   })
   const widest = Math.max(...ends.map(([low, high]) => high - low))
   return axes.map(({ settings }, i) => {

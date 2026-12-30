@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { describeError, runAnalysis, type Analysis, type Job, type Model, type Project } from './api'
 import { FileBrowser } from './FileBrowser'
-import { CheckList, chosenSamples, key, mixedNote, NumberInput, shared, Toggle } from './widgets'
+import { CheckList, chosenSamples, holding, key, mixedNote, NumberInput, outdatedNote, shared, Toggle } from './widgets'
 
 /** The parts of a JSON schema that analyses use, plus hints about which control to show. */
 interface Field {
@@ -14,13 +14,17 @@ interface Field {
   widget?: string
   optional?: boolean
   weights?: boolean
+  /** Filled in here rather than by people. */
+  hidden?: boolean
   groups?: boolean
   placeholder?: string
   when?: Record<string, unknown[]>
 }
 type Values = Record<string, unknown>
 /** What a result was made from, with the names of its samples in case they are removed. */
-export interface Submitted { values: Values; samples: { id: number; name: string }[] }
+export interface Submitted { values: Values; samples: { id: number; name: string }[]; seen: Seen }
+/** For each option that is a set of regions, which it was and what its regions were called, in order. */
+type Seen = Record<string, { model: string; names: string[] }>
 type CellType = { path: string[]; weight?: number; group?: number | null }
 type Channel = { name: string; weight?: number }
 type Row = Record<string, string>
@@ -38,11 +42,11 @@ function fieldsOf(analysis: Analysis): [string, Field][] {
 }
 
 /** Settings are remembered while CytoMAP is open, so that an analysis is easy to repeat. */
-const remembered = new Map<string, Values>()
+const remembered = new Map<string, { values: Values; seen: Seen }>()
 
 /** Another workspace has other samples, so start with all of them. */
 export function forgetSamples() {
-  for (const values of remembered.values()) delete values.samples
+  for (const { values } of remembered.values()) delete values.samples
 }
 
 export function AnalysisForm({ analysis, project, initial, onStarted }: {
@@ -52,7 +56,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
   initial?: Submitted
   onStarted: (job: Job, submitted: Submitted) => void
 }) {
-  const fields = fieldsOf(analysis)
+  const fields = fieldsOf(analysis).filter(([, field]) => !field.hidden)
   const [values, setValues] = useState<Values>(() => {
     const start: Values = Object.fromEntries(fields.map(([name, field]) => [name, field.default]))
     start.samples = project.samples.map((s) => s.id)
@@ -62,10 +66,24 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
     }
     // Never swap the samples behind a result for others that nobody chose.
     if (initial) return { ...start, ...initial.values }
-    const last = { ...remembered.get(analysis.id) }
+    const last = { ...remembered.get(analysis.id)?.values }
     if (!chosenSamples(project, (last.samples ?? []) as number[]).length) delete last.samples
     return { ...start, ...last }
   })
+  const namesOf = (name: unknown) => project.models.find((m) => m.name === name)?.names ?? []
+  /** What the regions were when their numbers were last looked at. */
+  const [seen, setSeen] = useState<Seen>(() => {
+    const before = initial?.seen ?? remembered.get(analysis.id)?.seen
+    // Rows that nobody changed start as the regions are now, so there is nothing to compare.
+    const untouched = 'groups' in values && values.groups === undefined
+    return Object.fromEntries(fields.filter(([, f]) => f.widget === 'model').map(([name]) => {
+      const model = String(values[name] ?? '')
+      return [name, !untouched && before?.[name]?.model === model ? before[name] : { model, names: namesOf(model) }]
+    }))
+  })
+  /** Lists that lost everything in them, where people chose to go on with nothing. */
+  const [emptied, setEmptied] = useState<string[]>([])
+  const [drafts] = useState(() => new Map<string, string>())
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
   const [browsing, setBrowsing] = useState<string | null>(null)
@@ -74,26 +92,66 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
   const samples = usesSamples ? chosenSamples(project, values.samples as number[]) : project.samples
   const model = project.models.find((m) => m.name === values.model)
   const available = shared(samples, String(values.data ?? model?.data ?? 'cells'))
-  const change = (name: string, value: unknown) => setValues((old) => {
-    const next = { ...old, [name]: value }
-    if (name === 'model' && 'groups' in old) {
-      next.groups = undefined
-      if ('name' in old) next.name = value ? `${String(value)} named` : ''
-    }
-    return next
-  })
+  const change = (name: string, value: unknown) => {
+    if (name in seen) setSeen((old) => ({ ...old, [name]: { model: String(value), names: namesOf(value) } }))
+    setEmptied((all) => all.filter((n) => n !== name))
+    setValues((old) => {
+      const next = { ...old, [name]: value }
+      if (name === 'model' && 'groups' in old) {
+        next.groups = undefined
+        if ('name' in old) next.name = value ? `${String(value)} named` : ''
+      }
+      return next
+    })
+  }
   const visible = fields.filter(([, field]) =>
     Object.entries(field.when ?? {}).every(([other, allowed]) => allowed.includes(values[other])))
   // Hidden options keep their usual values, so that a forgotten choice has no effect.
-  const chosen = Object.fromEntries(visible.map(([name]) => [name, values[name]]))
+  const chosen: Values = Object.fromEntries(visible.map(([name]) => [name, values[name]]))
   if (usesSamples) chosen.samples = samples.map((s) => s.id)
+  const sending: Values = Object.fromEntries(visible.map(([name, field]) => [name, clean(field, chosen[name], available, project, model)]))
+
+  // Regions are written as numbers, which mean something else once the regions change.
+  const numbered = (name: string) => (name === 'within_model' ? ['within_regions'] : ['groups', 'regions', 'region', 'region_order'])
+    .filter((n) => n in chosen && (n === 'groups' || (chosen[n] ?? '') !== ''))
+  const shuffled = visible.map(([name]) => name).filter((name) => {
+    const now = namesOf(chosen[name])
+    return seen[name]?.model && seen[name].model === chosen[name] && now.length > 0 && numbered(name).length > 0
+      && JSON.stringify(now) !== JSON.stringify(seen[name].names)
+  })
+  const look = (name: string) =>
+    setSeen((old) => ({ ...old, [name]: { model: String(chosen[name]), names: namesOf(chosen[name]) } }))
+  const startAgain = (name: string) => {
+    look(name)
+    const defaults = fields.filter(([other]) => numbered(name).includes(other)).map(([other, field]) => [other, field.default])
+    setValues((old) => ({ ...old, ...Object.fromEntries(defaults) }))
+  }
+  // An empty list often means everything, so losing every choice must not turn into that.
+  const lost = visible.filter(([name, field]) => field.widget === 'cell_types' && samples.length > 0
+    && ((chosen[name] ?? []) as unknown[]).length > 0 && !(sending[name] as unknown[]).length).map(([name]) => name)
+  const nothing = (name: string) => (name === 'centres' ? 'Use every cell' : 'Go on without any')
+
+  const outdated = project.models.filter((m) => m.outdated)
+  const modelTitles = Object.fromEntries(project.models.map((m) => [m.name, m.outdated ? `${m.name} (out of date)` : m.name]))
+  /** Using regions again needs the same measurements that they were found from. */
+  const isReuse = analysis.id === 'neighbourhoods.apply_model'
 
   const removed = usesSamples
     ? initial?.samples.filter(({ id }) => !project.samples.some((s) => s.id === id)).map((s) => s.name) ?? [] : []
 
   const run = async () => {
     setError(null)
-    const wrong = visible.find(([name]) => hasWrongNumber(chosen[name]))
+    if (shuffled.length) {
+      setError('Check the regions first, since they have changed')
+      return
+    }
+    const gone = visible.find(([name]) => lost.includes(name) && !emptied.includes(name))
+    if (gone) {
+      setError(`Everything chosen for ${gone[1].title ?? gone[0]} is gone. Choose again, or tick “${nothing(gone[0])}”`)
+      return
+    }
+    // What is not available is not sent, so it does not matter here.
+    const wrong = visible.find(([name]) => hasWrongNumber(sending[name]))
     if (wrong) {
       setError(`${wrong[1].title ?? wrong[0]} has something that is not a number. Write numbers like 12.5`)
       return
@@ -109,13 +167,24 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
       setError(`Enter a number for ${blank[1].title ?? blank[0]}. It is usually ${String(blank[1].default)}`)
       return
     }
+    // Regions with one name are one set, so making it again takes it away from every other sample.
+    const made = MAKES_REGIONS.has(analysis.id) && sending.replace
+      ? project.models.find((m) => m.name === String(sending.name).trim()) : undefined
+    if (made) {
+      const making = usesSamples ? samples : holding(project.samples, String(chosen.model))
+      const others = holding(project.samples, made.name).filter((s) => !making.includes(s)).map((s) => s.name)
+      if (others.length && !window.confirm(
+        `Replace ${made.name}? It will also be removed from ${others.join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not part of this. `
+        + 'To keep it there, cancel and choose another name.',
+      )) return
+    }
     setStarting(true)
     try {
-      const body = Object.fromEntries(visible.map(([name, field]) =>
-        [name, clean(field, chosen[name], available, project, model)]).filter(([, value]) => value !== undefined))
-      remembered.set(analysis.id, { ...values })
+      const body = Object.fromEntries(Object.entries(sending).filter(([, value]) => value !== undefined))
+      if (fieldsOf(analysis).some(([name, field]) => name === 'names' && field.hidden)) body.names = seen.model.names
+      remembered.set(analysis.id, { values: { ...values }, seen })
       onStarted(await runAnalysis(analysis.id, body), {
-        values: { ...values }, samples: samples.map(({ id, name }) => ({ id, name })),
+        values: { ...values }, samples: samples.map(({ id, name }) => ({ id, name })), seen,
       })
     } catch (reason) {
       setError(describeError(reason))
@@ -127,12 +196,12 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
   const control = (name: string, field: Field) => {
     const value = chosen[name]
     const label = field.title ?? name
-    const select = (options: string[], names: Record<string, string> = {}) => (
+    const select = (options: string[], names: Record<string, string> = {}, refused: string[] = []) => (
       <select aria-label={label} value={String(value ?? '')} onChange={(e) => change(name, e.target.value)}>
         {(field.optional || !options.includes(String(value ?? ''))) && (
           <option value="">{field.optional ? 'None' : options.length ? 'Choose…' : 'None available'}</option>
         )}
-        {options.map((o) => <option key={o} value={o}>{names[o] ?? o}</option>)}
+        {options.map((o) => <option key={o} value={o} disabled={refused.includes(o)}>{names[o] ?? o}</option>)}
       </select>
     )
     switch (field.widget) {
@@ -158,8 +227,8 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
               const own = list.find((c) => key(c.path) === id)
               return (
                 <>
-                  {field.weights && <NumberInput label={`Weight of ${id}`} strict value={own?.weight ?? 1} onChange={(w) => set({ weight: w ?? 1 })} />}
-                  {field.groups && <NumberInput label={`Group of ${id}`} placeholder="Group" strict value={own?.group ?? null} onChange={(g) => set({ group: g })} />}
+                  {field.weights && <NumberInput label={`Weight of ${id}`} strict drafts={drafts} value={own?.weight ?? 1} onChange={(w) => set({ weight: w ?? 1 })} />}
+                  {field.groups && <NumberInput label={`Group of ${id}`} placeholder="Group" strict drafts={drafts} value={own?.group ?? null} onChange={(g) => set({ group: g })} />}
                 </>
               )
             }}
@@ -175,7 +244,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
             onChange={(ids) => change(name, ids.map((id) => list.find((c) => c.name === id) ?? { name: id }))}
             extra={(id) => field.weights && (
               <NumberInput
-                label={`Weight of ${id}`} strict value={list.find((c) => c.name === id)?.weight ?? 1}
+                label={`Weight of ${id}`} strict drafts={drafts} value={list.find((c) => c.name === id)?.weight ?? 1}
                 onChange={(w) => change(name, list.map((c) => (c.name === id ? { ...c, weight: w ?? 1 } : c)))}
               />
             )}
@@ -190,11 +259,12 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
         return (
           <CheckList
             label={label} chosen={((value ?? []) as string[]).filter((v) => names.includes(v))}
-            options={names.map((id) => ({ id, label: id }))} onChange={(ids) => change(name, ids)}
+            options={names.map((id) => ({ id, label: field.widget === 'models' ? modelTitles[id] : id }))} onChange={(ids) => change(name, ids)}
           />
         )
       }
-      case 'model': return select(project.models.map((m) => m.name))
+      case 'model':
+        return select(project.models.map((m) => m.name), modelTitles, isReuse ? outdated.map((m) => m.name) : [])
       case 'surface': return select(available.surfaces)
       case 'channel': return select(available.channels)
       case 'cell_type': return select(available.gates.map(key))
@@ -249,7 +319,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
     }
     if (field.enum) return select(field.enum)
     if (field.type === 'integer' || field.type === 'number') {
-      return <NumberInput label={label} strict value={(value ?? null) as number | null} onChange={(v) => change(name, v)} />
+      return <NumberInput label={label} strict drafts={drafts} value={(value ?? null) as number | null} onChange={(v) => change(name, v)} />
     }
     return (
       <input
@@ -281,6 +351,26 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
                 {control(name, field)}
               </>
             )}
+            {(field.widget === 'model' || field.widget === 'models') && outdated
+              .filter((m) => isReuse || m.name === chosen[name] || (Array.isArray(chosen[name]) && chosen[name].includes(m.name)))
+              .map((m) => <p key={m.name} className="hint">{outdatedNote(m)}</p>)}
+            {shuffled.includes(name) && (
+              <div role="note" className="notes">
+                <p>The regions of {String(chosen[name])} have changed since you wrote these settings.</p>
+                <p>Before: {seen[name].names.map((n, i) => `${i + 1} ${n}`).join(', ')}</p>
+                <p>Now: {namesOf(chosen[name]).map((n, i) => `${i + 1} ${n}`).join(', ')}</p>
+                <div className="buttons">
+                  <button type="button" onClick={() => startAgain(name)}>Start again from the current regions</button>
+                  <button type="button" onClick={() => look(name)}>I have checked the numbers</button>
+                </div>
+              </div>
+            )}
+            {lost.includes(name) && (
+              <Toggle
+                label={nothing(name)} checked={emptied.includes(name)}
+                onChange={(on) => setEmptied((all) => (on ? [...all, name] : all.filter((n) => n !== name)))}
+              />
+            )}
             {field.widget === 'channels' && available.mixed.length > 0 && <p className="hint">{mixedNote(available.mixed)}</p>}
             {missingFrom(field, chosen[name], available, project).length > 0 && (
               <p className="hint">No longer available: {missingFrom(field, chosen[name], available, project).join(', ')}</p>
@@ -290,7 +380,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
         ))}
       </div>
       {error && <p role="alert">{error}</p>}
-      <footer><button className="primary" disabled={starting}>{starting ? 'Starting…' : 'Run'}</button></footer>
+      <footer><button className="primary" disabled={starting || shuffled.length > 0}>{starting ? 'Starting…' : 'Run'}</button></footer>
       {browsed && (
         <FileBrowser
           mode={browsed[1].widget === 'folder' ? 'folder' : 'csv'} onClose={() => setBrowsing(null)}
@@ -300,6 +390,9 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
     </form>
   )
 }
+
+/** Analyses that make a set of regions, and can replace one. */
+const MAKES_REGIONS = new Set(['neighbourhoods.cluster', 'neighbourhoods.annotate'])
 
 const LISTS = new Set(['samples', 'cell_types', 'channels', 'surfaces', 'drawings', 'models', 'region_groups', 'value_groups'])
 

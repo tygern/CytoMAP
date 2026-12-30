@@ -29,7 +29,7 @@ from cytomap.analyses.common import (
     Regions,
     Scale,
     average_regions,
-    blank_empty_channels,
+    blank_undefined,
     can_log,
     coverage,
     coverage_note,
@@ -81,9 +81,11 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
     )
     labels = np.concatenate(found.labels)
     result = Result(notes=found.notes)
-    blank_empty_channels(
+    blank_undefined(
         data,
+        options.cell_types,
         options.channels,
+        options.counts,
         options.intensities,
         options.normalise_per,
         found.samples,
@@ -355,6 +357,16 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
         context,
     )
     result = Result(notes=found.notes)
+    blank_undefined(
+        data,
+        options.cell_types,
+        options.channels,
+        options.counts,
+        options.intensities,
+        "Sample",
+        found.samples,
+        result.notes,
+    )
     share = np.full((len(found.samples), n), np.nan)
     for s, labels in enumerate(found.labels):
         if labels.any():

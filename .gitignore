@@ -9,3 +9,4 @@ out_*.txt
 # Local research data: do not commit
 /sample-data/
 .DS_Store
+__pycache__/

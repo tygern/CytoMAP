@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Column, Project, Sample } from './api'
+import type { Column, Model, Project, Sample } from './api'
 
 export const key = (path: string[]) => path.join('/')
 
@@ -71,15 +71,18 @@ export function CheckList({ options, chosen, onChange, extra, label }: {
 /** A number box that people can clear or leave half typed, such as "-". With `settled`, it waits until
  * people press Enter or move on, for changes that are saved. With `strict`, anything that is not a number is
  * kept for correction and passed on as NaN, so that it cannot be mistaken for the last number. */
-export function NumberInput({ value, onChange, label, placeholder, settled, strict }: {
+export function NumberInput({ value, onChange, label, placeholder, settled, strict, drafts }: {
   value: number | null
   onChange: (value: number | null) => void
   label: string
   placeholder?: string
   settled?: boolean
   strict?: boolean
+  /** Where to keep text that is not a number, in case this box goes away and comes back. */
+  drafts?: Map<string, string>
 }) {
-  const written = (number: number | null) => (number === null || Number.isNaN(number) ? '' : String(number))
+  const written = (number: number | null) =>
+    (Number.isNaN(number) ? drafts?.get(label) ?? '' : number === null ? '' : String(number))
   const [text, setText] = useState(written(value))
   const [shown, setShown] = useState(value)
   if (!Object.is(value, shown)) {
@@ -107,6 +110,7 @@ export function NumberInput({ value, onChange, label, placeholder, settled, stri
         if (next !== null && !Number.isFinite(next)) {
           if (!strict) return
           next = Number.NaN
+          drafts?.set(label, e.target.value)
         }
         setShown(next)
         onChange(next)
@@ -159,6 +163,13 @@ export function shared(samples: Sample[], data: string) {
 
 export const mixedNote = (mixed: string[]) =>
   `${mixed.join(', ')} cannot be used for these samples together, because in some it was made for neighbourhoods and in others it is an average of the cells.`
+
+export const outdatedNote = (model: Model) =>
+  `${model.name} is out of date: ${model.outdated}. Find or draw it again before relying on it.`
+
+/** Samples that hold regions of this name, for their cells or their neighbourhoods. */
+export const holding = (samples: Sample[], regions: string) =>
+  samples.filter((s) => [s, s.raster, s.cell].some((table) => table?.labels.includes(regions)))
 
 /** Put each cell type straight after the one it is inside, wherever they were first seen. */
 export function asTree(paths: string[][]): string[][] {

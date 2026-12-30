@@ -39,13 +39,19 @@ Python (uv, FastAPI) with a React/TypeScript interface, running locally. The MAT
   and Windows. Nobody has yet run the Windows installer, or opened either app on a new computer.
 - [x] **Review:** `docs/review-2026-12-30.md` lists the faults found by testing against MATLAB's source and
   real samples, which have since been fixed
-- [ ] **Comparison:** run the same study through MATLAB and this version. No result has been compared
-  with MATLAB yet; the tests check against known answers instead.
+- [x] **Comparison:** `matlab-check/` runs the original in MATLAB and compares every number. Import, distances
+  between cell types, neighbourhoods, normalising, region statistics, interactions, correlation and
+  cellularity agree, apart from the differences below. Ripley's clustering, surfaces, pseudospace, image
+  import and the dimensionality reductions have not been compared.
 
 ## Differences from MATLAB
 
 Neighbourhoods and regions
 
+- **The original mixes up neighbourhoods that are centred on cells.** It works out several at a time, then
+  puts their averages and cell counts back in the wrong rows and columns. Only their positions, sizes and
+  numbers of cells are right. Doing one at a time gives the same numbers as this version. Regions found
+  from such neighbourhoods in the original cannot be relied on.
 - "Density inside the tissue" divides by the part of each neighbourhood that is inside an outline of
   the tissue. MATLAB divided by the hull of the cells found, which made sparse areas look several times
   too dense, and its "Fast" scan did not correct at all.
@@ -88,10 +94,12 @@ Statistics
   area. It uses one window for all cell types unless changed. MATLAB had nothing to compare with.
   There is no comparison for cell types of more than 30,000 cells, which would take too long.
 - Dispersion uses Clark-Evans, corrected for the tissue's edges, and a corrected Eberhardt index.
-- The volume of a thin section is its area times its thickness.
+- The volume of a thin section is its area times its thickness. MATLAB's outline left out 30 to 56% of the
+  samples compared, so its densities were too high.
 - Cross-correlation is divided by the number of rows. Confidence regions are chi-square
   ellipses, fitted to the rows being compared. MATLAB fitted them to the whole sample.
 - Spearman and Kendall p-values are exact for up to 9 rows, and are labelled as approximate above that.
+  MATLAB uses slightly different approximations, by up to about 1%.
 - Percentages of regions are of the rows that have a region, and the tables count the others.
 - Pseudospace keeps cells that are not of the chosen types, and leaves gaps where nothing was measured.
 - Bars are not stacked if their cell types overlap, because they would add up to more than the whole.
@@ -127,6 +135,10 @@ Other
 - In equations, anything worked out from a blank is blank, including comparisons, and so is dividing by
   zero. MATLAB gives false and infinity. If a name means two things, add (channel), (cell type),
   (average) or (total).
+- Regions that are out of date, such as after a sample's scale changes, keep their labels but cannot be used
+  on more samples until they are found or drawn again.
+- Adding a cell type marks one cell for each row of the file. If several fit equally well, it picks one and
+  says so.
 - Opening a workspace from an earlier version brings some results up to date and lists what changed. The
   file stays as it was until it is saved.
 - Exported neighbourhoods say whether each channel is a total or an average.

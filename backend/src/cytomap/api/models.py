@@ -52,6 +52,8 @@ class ModelInfo(BaseModel):
     settings: dict[str, Any]
     reusable: bool
     """Whether it can be applied to other samples."""
+    outdated: str
+    """Why it must be found or drawn again before relying on it, or empty."""
 
 
 class DrawingInfo(BaseModel):

@@ -10,6 +10,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.csv as pa_csv
 from pydantic import Field
+from scipy.sparse import csr_array
+from scipy.sparse.csgraph import maximum_bipartite_matching
 
 from cytomap.analyses import plots
 from cytomap.analyses.base import (
@@ -257,34 +259,44 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
         {k: sample.channels[c].round(6) for k, c in zip(keys, shared, strict=True)}
     )
     given = pd.DataFrame({k: incoming[c].round(6) for k, c in zip(keys, shared, strict=True)})
+    copies = given.groupby(keys, dropna=False)[keys[0]].transform("size").to_numpy()
     given = given.drop_duplicates()
     known["cell"], given["row"] = known.index, given.index
     pairs = known.merge(given, on=keys)[["cell", "row"]]
+    # Each row is one cell. Cells that are all the same are told apart by nothing in the file.
+    exact = pairs[pairs.groupby("row").cumcount().to_numpy() < copies[pairs["row"]]]
     # A blank is unknown, and may have been filled when the sample was imported. So it does not make
     # a cell different, as long as everything known about both agrees.
     axes = [k for k, c in zip(keys, shared, strict=True) if c in AXES]
     values = [k for k in keys if k not in axes]
     unmatched = given[~given["row"].isin(pairs["row"])]
-    if len(unmatched) and values:
-        near = known.merge(unmatched, on=axes, suffixes=("", " given"))
-        agrees = np.ones(len(near), dtype=np.bool_)
-        for key in values:
-            a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
-            agrees &= (a == b) | np.isnan(a) | np.isnan(b)
-        pairs = pd.concat([pairs, near.loc[agrees, ["cell", "row"]]], ignore_index=True)
-    place, rows = pairs["cell"].to_numpy(), pairs["row"].to_numpy()
-    fresh = np.setdiff1d(given["row"].to_numpy(), rows)
-    alike = pairs.assign(z=sample.channels["Z"][place]).groupby("row")
-    if "Z" not in shared and (alike["z"].nunique() > 1).any():
+    near = known[~known["cell"].isin(exact["cell"])].merge(
+        unmatched, on=axes, suffixes=("", " given")
+    )
+    agrees = np.ones(len(near), dtype=np.bool_)
+    for key in values:
+        a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
+        agrees &= (a == b) | np.isnan(a) | np.isnan(b)
+    near = near.loc[agrees, ["cell", "row"]]
+    possible = pd.concat([pairs, near], ignore_index=True)
+    depths = pd.Series(sample.channels["Z"][possible["cell"]]).groupby(possible["row"].to_numpy())
+    if "Z" not in shared and (depths.nunique() > 1).any():
         raise ValueError(
             "The file has no Z positions, and some of its cells are above others in the sample, so "
             "CytoMAP cannot tell which are meant. Add a Z column to the file"
         )
-    guessed = len(shared) < len(sample.channels) or (len(unmatched) and len(values))
-    if guessed and (several := int((alike.size() > 1).sum())):
+    chosen = pd.concat([exact, _one_to_one(near)], ignore_index=True)
+    place = chosen["cell"].to_numpy()
+    fresh = np.setdiff1d(given["row"].to_numpy(), chosen["row"].to_numpy())
+    guessed = near[near.duplicated("row", keep=False) | near.duplicated("cell", keep=False)]
+    several = guessed["row"].nunique()
+    if len(shared) < len(sample.channels):
+        found = pairs["row"].value_counts()
+        several += int((found.to_numpy() > copies[found.index]).sum())
+    if several:
         notes.append(
             f"{several:,} cells in the file could each be one of several cells in the same place, "
-            "and all of those were marked"
+            "or the same one as another, so which were marked was a guess"
         )
     flags = np.zeros(len(sample), dtype=np.bool_)
     flags[place] = True
@@ -314,6 +326,17 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
             "Make them again to use them"
         )
     return result
+
+
+def _one_to_one(pairs: pd.DataFrame) -> pd.DataFrame:
+    """As many of these pairs as possible, using each cell and each row once."""
+    if pairs.empty:
+        return pairs
+    cells, cell = np.unique(pairs["cell"], return_inverse=True)
+    rows, row = np.unique(pairs["row"], return_inverse=True)
+    links = csr_array((np.ones(len(pairs)), (row, cell)), shape=(len(rows), len(cells)))
+    found = maximum_bipartite_matching(links, perm_type="column")
+    return pd.DataFrame({"cell": cells[found[found >= 0]], "row": rows[found >= 0]})
 
 
 class NewSampleOptions(Options):

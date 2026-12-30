@@ -287,10 +287,14 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
     score = _order_score(context, samples, options, data)[usable]
     average = np.array(
         [
-            score[found.labels == i].mean() if (found.labels == i).any() else np.inf
+            np.nanmean(own) if np.isfinite(own := score[found.labels == i]).any() else np.inf
             for i in range(found.n_clusters)
         ]
     )
+    if unknown := int((~np.isfinite(average)).sum()):
+        result.notes.append(
+            f"{unknown} of the regions had no value to number them by, so they come last"
+        )
     found = found.reordered(np.argsort(average, kind="stable"))
     settings = options.model_dump(mode="json", exclude={"samples", "name", "replace"})
     if note := clustering.empty_note(found.labels, found.n_clusters):
@@ -304,12 +308,24 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
         found.centres,
         found.mixture,
         data.scaling,
+        samples[0].neighbourhoods[options.data].flat
+        if options.data != "cells" and _uses_density(options)
+        else None,
     )
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = found.labels + 1
     forget_regions(context, name)
     _store(context, model, samples, data, labels, result)
     return result
+
+
+def _uses_density(options: ClusterOptions) -> bool:
+    counts = {Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY}
+    intensities = {IntensityNormalisation.DENSITY, IntensityNormalisation.CORRECTED_DENSITY}
+    return bool(
+        (options.cell_types and options.counts in counts)
+        or (options.channels and options.intensities in intensities)
+    )
 
 
 def check_name(name: str, samples: Iterable[Sample]) -> None:
@@ -337,7 +353,11 @@ def _order_score(
         Normalisation.RAW,
         IntensityNormalisation.SUM,
         context,
-        drop_empty=True,
+        rows=[
+            np.isin(np.arange(len(sample.table(options.data))), data.row_in_sample[own])
+            for i, sample in enumerate(samples)
+            for own in [data.sample_of_row == i]
+        ],
     )
     if options.order_by == "Total of all values":
         return raw.values.sum(axis=1)
@@ -347,8 +367,7 @@ def _order_score(
         columns = dict(zip(raw.names, raw.values.T, strict=True))
         if missing := [n for n in names_in(options.order_equation) if n not in columns]:
             raise ValueError(f"Choose {missing[0]} above to use it in the equation")
-        score = evaluate(options.order_equation, columns, len(raw.values))
-        return np.where(np.isfinite(score), score, 0)
+        return evaluate(options.order_equation, columns, len(raw.values))
     return raw.values[:, raw.find(options.order_name)]
 
 
@@ -441,6 +460,11 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
     model = context.model(options.model)
     if model.centres is None and model.mixture is None:
         clustering.predict(model, np.empty((0, 0)))
+    if model.outdated:
+        raise ValueError(
+            f"{model.name} cannot be used on more samples, because {model.outdated}. Find the "
+            "regions again first"
+        )
     samples = context.choose(options.samples)
     settings = {k: v for k, v in model.options.items() if k != "samples"}
     used = ClusterOptions.model_validate(settings | {"samples": options.samples})
@@ -452,6 +476,15 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
             f"{model.name} was made by an earlier version, which did not keep how it normalised "
             "the samples together. Find the regions again to use them on more samples"
         )
+    if used.data != "cells" and model.flat is not None:
+        for sample in samples:
+            table = sample.neighbourhoods.get(used.data)
+            if table is not None and table.flat != model.flat:
+                kinds = ("areas", "volumes") if model.flat else ("volumes", "areas")
+                raise ValueError(
+                    f"{model.name} was found from densities of {kinds[0]}, but those of "
+                    f"{sample.name} are for {kinds[1]}. Find regions in samples of one kind"
+                )
     data, usable = _values(context, samples, used, model.scaling if together else None)
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = clustering.predict(model, data.values[usable])
@@ -474,6 +507,8 @@ class AnnotateOptions(Options):
     groups: Annotated[
         list[RegionGroup], Field(title="Regions", json_schema_extra=widget("region_groups"))
     ]
+    names: Annotated[list[str], Field(json_schema_extra={"hidden": True})] = []
+    """The names of the regions when they were chosen, to notice if they have changed since."""
     replace: Annotated[bool, Field(title="Replace an earlier result with this name")] = False
 
 
@@ -484,6 +519,7 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
     Regions that are left out become unassigned.
     """
     old = context.model(options.model)
+    _check_names(old, options.names)
     name = new_name(options.name, context.models, options.replace)
     if not options.groups:
         raise ValueError("Keep at least one region")
@@ -502,6 +538,8 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
         len(options.groups),
         colours=[g.colour for g in options.groups],
         names=[g.name.strip() or f"Region {i}" for i, g in enumerate(options.groups, 1)],
+        flat=old.flat,
+        outdated=old.outdated,
     )
     check_name(name, context.samples.values())
     unchanged = np.array_equal(becomes, np.arange(old.n_clusters + 1))
@@ -565,6 +603,7 @@ def combine(context: Context, options: CombineOptions) -> Result:
         ]
     names = distinct(names)
     new = Model(name, "Combined", data, {"made_from": options.models}, len(kinds), names=names)
+    new.outdated = next((m.outdated for m in models if m.outdated), "")
     result = Result(changed=True)
     for (sample, table), code in zip(tables, codes, strict=True):
         match = (code[:, None] == kinds[None]).all(axis=2)
@@ -583,6 +622,8 @@ class ClusterTypesOptions(Options):
         list[RegionGroup],
         Field(title="Cell types to make", json_schema_extra=widget("region_groups")),
     ]
+    names: Annotated[list[str], Field(json_schema_extra={"hidden": True})] = []
+    """The names of the regions when they were chosen, to notice if they have changed since."""
     replace: Annotated[bool, Field(title="Replace cell types with these names")] = False
 
 
@@ -590,6 +631,7 @@ class ClusterTypesOptions(Options):
 def cell_types_from_clusters(context: Context, options: ClusterTypesOptions) -> Result:
     """Turn the cells in each cluster or region into a cell type."""
     model = context.model(options.model)
+    _check_names(model, options.names)
     _different_names([group.name for group in options.groups])
     if any(not group.regions.strip() for group in options.groups):
         raise ValueError("Say which regions each cell type is made from")
@@ -607,6 +649,14 @@ def cell_types_from_clusters(context: Context, options: ClusterTypesOptions) -> 
         raise ValueError(f"No cells have been divided using {model.name}")
     table = DataTable("Cell types", ["Sample", "Cell type", "Cells"], rows)
     return Result(tables=[table], changed=True)
+
+
+def _check_names(model: Model, seen: list[str]) -> None:
+    if seen and seen != model.names:
+        raise ValueError(
+            f"The regions of {model.name} have changed since you chose them. Check which is which "
+            "and run this again"
+        )
 
 
 def _different_names(names: list[str]) -> None:

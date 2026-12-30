@@ -84,8 +84,10 @@ def create_app(
 
     @app.exception_handler(Conflict)
     def conflict(_: Request, error: Conflict) -> Response:
-        """``can_replace`` tells the interface whether to offer to send ``overwrite``."""
-        return JSONResponse({"detail": str(error), "can_replace": error.can_replace}, 409)
+        """``can_replace`` tells the interface whether to offer to send ``overwrite``, and
+        ``stale`` that it should load the project again."""
+        body = {"detail": str(error), "can_replace": error.can_replace, "stale": error.stale}
+        return JSONResponse(body, 409)
 
     def find(sample_id: int) -> Sample:
         if (sample := project.samples.get(sample_id)) is None:
@@ -189,10 +191,12 @@ def create_app(
         return describe(notes)
 
     @app.delete("/api/samples/{sample_id}")
-    def remove_sample(sample_id: int) -> ProjectInfo:
+    def remove_sample(sample_id: int, revision: int | None = None) -> ProjectInfo:
         def work() -> None:
-            find(sample_id)
-            project.remove(sample_id)
+            with project.lock:
+                project.must_be_at(revision)
+                find(sample_id)
+                project.remove(sample_id)
 
         jobs.exclusively(work)
         return describe()

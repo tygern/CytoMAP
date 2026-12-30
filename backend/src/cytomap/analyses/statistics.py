@@ -43,7 +43,7 @@ from cytomap.analyses.common import (
     SampleHandling,
     Scale,
     average_label,
-    blank_empty_channels,
+    blank_undefined,
     can_log,
     cell_type_groups,
     chosen_regions,
@@ -364,9 +364,8 @@ def _channel_values(
         options.normalise_per,
         rows=rows,
     )
-    blank_empty_channels(
-        data, options.channels, options.values, options.normalise_per, samples, notes
-    )
+    raw, per = Normalisation.RAW, options.normalise_per
+    blank_undefined(data, [], options.channels, raw, options.values, per, samples, notes)
     return data
 
 
@@ -412,8 +411,15 @@ def cell_heatmap(context: Context, options: CellHeatmapOptions) -> Result:
         drop_empty=bool(options.cell_types),
         allow_missing=True,
     )
-    blank_empty_channels(
-        data, options.channels, options.values, options.normalise_per, samples, result.notes
+    blank_undefined(
+        data,
+        options.cell_types,
+        options.channels,
+        Normalisation.RAW,
+        options.values,
+        options.normalise_per,
+        samples,
+        result.notes,
     )
     values = data.values[:, len(options.cell_types) :]
     logged = options.scale == "Log" and can_log([str(options.values)], result.notes)
@@ -973,9 +979,18 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
         options.normalise_per,
     )
     labels = np.concatenate(found.labels)
-    values = log(data.values) if options.transform == "Log" else data.values
     result = Result(notes=found.notes)
-    usable = np.isfinite(values).all(axis=1)
+    blank_undefined(
+        data,
+        options.cell_types,
+        options.channels,
+        options.counts,
+        options.intensities,
+        options.normalise_per,
+        found.samples,
+        result.notes,
+    )
+    values = log(data.values) if options.transform == "Log" else data.values
     groups = region_groups(options.regions, found.model)
     handled = sample_groups(found.samples, options.handling)
     centred = options.method not in ("Average in each region", "Pair plots")
@@ -986,29 +1001,42 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
             context.progress(n / len(handled), f"Comparing values in {sample_name}")
             title = f"{sample_name}, {region_name}"
             chosen = own & np.isin(labels, regions)
+            # Something blank in all of these rows cannot be compared, but the rest still can.
+            shown = np.isfinite(values[chosen]).any(axis=0)
+            usable = np.isfinite(values[:, shown]).all(axis=1)
             rows = chosen & usable
             if left := int((chosen & ~usable).sum()):
                 result.notes.append(f"{title}: left out {left:,} rows with undefined values")
             if options.middle < 1 and rows.any():
                 # What is usual depends on the rows compared, not on the rest of the tissue.
                 before = int(rows.sum())
-                rows = _within_interval(values, rows, options.middle)
+                rows = _within_interval(values[:, shown], rows, options.middle)
                 after = int(rows.sum())
                 result.notes.append(
                     f"{title}: kept {after:,} of {before:,} rows, and left out "
                     f"{before - after:,} outside the confidence interval"
                 )
-            if rows.sum() < 3:
+            if rows.sum() < 3 or not shown.any():
                 result.notes.append(f"{title}: too few rows")
                 continue
+            names = [name for name, one in zip(data.names, shown, strict=True) if one]
             if options.method == "Pair plots":
                 result.figures.append(
-                    _pairs(title, values[rows], labels[rows], data.names, found.model)
+                    _pairs(title, values[rows][:, shown], labels[rows], names, found.model)
                 )
                 continue
             matrix, chance, row_names, exact = _relate(
-                values[rows], labels[rows], regions, data.names, options.method, found.model.names
+                values[rows][:, shown],
+                labels[rows],
+                regions,
+                names,
+                options.method,
+                found.model.names,
             )
+            if not shown.all():
+                matrix = _with_blanks(matrix, shown, centred)
+                chance = None if chance is None else _with_blanks(chance, shown, centred)
+                row_names = data.names if centred else row_names
             matrices[sample_name, region_name] = matrix
             correlations = chance is not None
             figure = plots.heatmap(
@@ -1062,6 +1090,13 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
                 "approximation, which is close unless there are few rows or many ties"
             )
     return result
+
+
+def _with_blanks(matrix: np.ndarray, shown: np.ndarray, square: bool) -> np.ndarray:
+    """Put back the columns that were left out, and the rows too if they are the same things."""
+    full = np.full((len(shown) if square else len(matrix), len(shown)), np.nan)
+    full[np.ix_(shown if square else np.ones(len(matrix), np.bool_), shown)] = matrix
+    return full
 
 
 def _within_interval(values: np.ndarray, rows: np.ndarray, level: float) -> np.ndarray:
@@ -1316,6 +1351,16 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
     windows = windows or [options.smoothing] * len(shown.names)
     what = "cells" if options.data == "cells" else "neighbourhoods"
     result = Result()
+    blank_undefined(
+        shown,
+        options.cell_types,
+        options.channels,
+        counts,
+        options.intensities,
+        options.normalise_per,
+        samples,
+        result.notes,
+    )
     kinds = [str(counts)] * bool(options.cell_types)
     kinds += [str(options.intensities)] * bool(options.channels)
     logged = options.scale == "Log" and can_log(kinds, result.notes)

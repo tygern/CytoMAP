@@ -885,7 +885,7 @@ def test_old_regions_follow_their_neighbourhoods(tmp_path: Path) -> None:
     assert "Gone" not in sample.labels
     assert "4 cells changed their region of Kept" in notes
     assert "no longer have regions of Gone" in notes
-    assert "Totals may have been drawn on the total" in notes
+    assert "Totals is out of date: it may have been drawn on the total" in notes
 
 
 @pytest.mark.parametrize(
@@ -1017,3 +1017,256 @@ def test_a_region_is_not_used_without_the_one_that_it_is_within() -> None:
     app.ok("neighbourhoods.apply_model", model="R")
     app.ok("neighbourhoods.apply_model", model="Sub")
     np.testing.assert_array_equal(sample.labels["Sub"] > 0, sample.labels["R"] == 1)
+
+
+# Results that must be found again
+
+
+def warned(notes: list[str], name: str, about: str) -> bool:
+    return len([n for n in notes if n.startswith(f"{name} is out of date") and about in n]) == 1
+
+
+def shown(app: App, name: str) -> dict[str, Any]:
+    models = app.client.get("/api/project").json()["models"]
+    return next(model for model in models if model["name"] == name)
+
+
+def divide(app: App, name: str, **more: Any) -> dict[str, Any]:
+    choice = {"number": "Choose myself", "n_clusters": 2, "name": name}
+    return app.ok("neighbourhoods.cluster", **choice | more)
+
+
+ON_M = {"data": "cells", "channels": [{"name": "M"}]}
+INSIDE = {"within_model": "R", "within_regions": "1"}
+
+
+@pytest.mark.parametrize("route", ["project/add", "models/import"])
+def test_regions_never_use_a_stranger_as_their_parent(tmp_path: Path, route: str) -> None:
+    source = App(two_places(M=[1, 2, 1, 2, 20, 21, 20, 21]))
+    divide(source, "R", **ON_M)
+    divide(source, "Sub", **ON_M, **INSIDE)
+    assert source.client.delete("/api/models/R").is_success
+    assert "R, which it is within, was removed" in shown(source, "Sub")["outdated"]
+    assert not shown(source, "Sub")["reusable"]
+    save(source, tmp_path, "source")
+
+    app = App(two_places(M=[20, 21, 20, 21, 1, 2, 1, 2]))
+    divide(app, "R", **ON_M)
+    path = str(tmp_path / "source.cytomap")
+    notes = app.client.post(f"/api/{route}", json={"path": path}).json()["warnings"]
+    assert warned(notes, "Sub", "was removed")
+    assert app.project.models["Sub"].options["within_model"] == "R (not in the file)"
+    assert app.run("neighbourhoods.apply_model", model="Sub")["status"] == "failed"
+
+
+def test_a_file_that_lost_a_parent_is_noticed(tmp_path: Path) -> None:
+    app = App(two_places(M=range(8)))
+    divide(app, "R", **ON_M)
+    divide(app, "Sub", **ON_M, **INSIDE)
+    save(app, tmp_path, "a")
+    path = tmp_path / "b.cytomap"
+    repack(tmp_path / "a.cytomap", path, lambda manifest: manifest["models"].pop(0))
+    open_file(app, path, discard=True)
+    assert "is not in the file" in shown(app, "Sub")["outdated"]
+
+
+def test_replacing_regions_outdates_those_within() -> None:
+    app = App(two_places(M=range(8), N=[1, 9, 1, 9, 1, 9, 1, 9]))
+    divide(app, "R", **ON_M)
+    divide(app, "Sub", **ON_M, **INSIDE)
+    divide(app, "R", **ON_M, replace=True)
+    assert shown(app, "Sub")["outdated"] == ""
+    divide(app, "R", data="cells", channels=[{"name": "N"}], replace=True)
+    assert "was found again" in shown(app, "Sub")["outdated"]
+    assert shown(app, "R")["outdated"] == ""
+    divide(app, "Sub", **ON_M, **INSIDE, replace=True)
+    assert shown(app, "Sub")["outdated"] == ""
+
+
+def test_calibration_outdates_densities_for_good(tmp_path: Path) -> None:
+    app = App(two_places(gates={"T": [1, 1, 1, 1, 0, 0, 0, 1]}))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    divide(app, "Dense", cell_types=[T], counts="Density")
+    changed = app.client.patch("/api/samples/0", json={"microns": 10}).json()
+    assert warned(changed["warnings"], "Dense", "calibrated")
+    save(app, tmp_path, "a")
+    opened = open_file(app, tmp_path / "a.cytomap").json()
+    assert "calibrated" in opened["models"][0]["outdated"]
+    refused = app.run("neighbourhoods.apply_model", model="Dense")
+    assert refused["status"] == "failed"
+    result = app.ok(
+        "manage.export",
+        folder=str(tmp_path), channels=[{"name": "X"}], cell_types=[], model="Dense", regions="1",
+    )  # fmt: skip
+    assert warned(result["notes"], "Dense", "calibrated")
+    divide(app, "Dense", cell_types=[T], counts="Density", replace=True)
+    assert shown(app, "Dense")["outdated"] == ""
+    assert app.project.models["Dense"].flat is True
+
+
+def test_a_failed_change_does_not_leave_a_mark() -> None:
+    app = App(two_places(M=range(8)))
+    app.project.models["R"] = Model("R", "k-means", "cells", {}, 2)
+    with pytest.raises(RuntimeError), app.project.all_or_nothing():
+        app.project.models["R"].outdated = "it failed"
+        raise RuntimeError
+    assert app.project.models["R"].outdated == ""
+
+
+def forget_units(manifest: dict[str, Any]) -> None:
+    for model in manifest["models"]:
+        del model["flat"], model["outdated"]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_units_of_old_densities(tmp_path: Path, complete: bool) -> None:
+    app = App(two_places(gates={"T": [1, 1, 1, 1, 0, 0, 0, 1]}))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    divide(app, "Dense", cell_types=[T], counts="Density")
+
+    def older(manifest: dict[str, Any]) -> None:
+        forget_units(manifest)
+        if not complete:
+            manifest["models"][0]["options"]["samples"].append("Elsewhere")
+
+    open_file(app, old_file(app, tmp_path, older), discard=True)
+    model = app.project.models["Dense"]
+    assert model.flat is (True if complete else None)
+    assert ("areas or for volumes" in model.outdated) is not complete
+
+
+def old_cells(tmp_path: Path, change: Callable[[Sample], object]) -> tuple[App, list[str]]:
+    """A workspace with regions of neighbourhoods and of cells, opened as if it were old."""
+    app = App(two_places(M=[0, 0, 0, 0, 5, 6, 7, 8]))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    divide(app, "Cells", **ON_M)
+    divide(app, "Hoods", channels=[{"name": "Cells per neighbourhood"}])
+    change(app.project.samples[0])
+    path = old_file(app, tmp_path, forget_units)
+    notes = open_file(app, path, discard=True).json()["warnings"]
+    save(app, tmp_path, "again")
+    open_file(app, tmp_path / "again.cytomap", discard=True)
+    return app, notes
+
+
+def test_old_regions_that_are_still_right_are_not_outdated(tmp_path: Path) -> None:
+    app, notes = old_cells(tmp_path, lambda sample: None)
+    assert not shown(app, "Cells")["outdated"] and not shown(app, "Hoods")["outdated"]
+    assert shown(app, "Cells")["reusable"]
+    assert [n for n in notes if "Channels made from equations" in n]
+
+
+def test_old_regions_that_left_out_zeros_are_outdated(tmp_path: Path) -> None:
+    def leave_out(sample: Sample) -> None:
+        sample.labels["Cells"] = np.where(sample.channels["M"] == 0, 0, 1).astype(np.int32)
+
+    app, notes = old_cells(tmp_path, leave_out)
+    assert warned(notes, "Cells", "left out rows that measure 0")
+    assert "left out rows" in shown(app, "Cells")["outdated"]
+
+
+def test_old_regions_of_empty_space_are_outdated(tmp_path: Path) -> None:
+    def fill(sample: Sample) -> None:
+        table = sample.neighbourhoods["raster"]
+        table.labels["Hoods"] = np.maximum(table.labels["Hoods"], 1)
+
+    app, notes = old_cells(tmp_path, fill)
+    assert warned(notes, "Hoods", "without any cells")
+    assert not shown(app, "Hoods")["reusable"]
+
+
+@pytest.mark.parametrize("mode", ["Corrected", "MATLAB slow"])
+def test_old_volumes_are_worked_out_again(tmp_path: Path, mode: str) -> None:
+    random = np.random.default_rng(1)
+    places = {axis: random.uniform(0, 30, 400) for axis in "XYZ"}
+    app = App(cells(**places, gates={"T": np.arange(400) % 2}))
+    app.ok("neighbourhoods.neighbourhoods", radius=10, calculation=mode)
+    divide(app, "Dense", cell_types=[T], counts="Density inside the tissue")
+    table = app.project.samples[0].neighbourhoods["raster"]
+    assert table.dimensions == 3 and table.effective_size is not None
+    right = table.effective_size
+    table.effective_size = right * 3
+    open_file(app, old_file(app, tmp_path, forget_units), discard=True)
+    [sample] = app.project.samples.values()
+    table = sample.neighbourhoods["raster"]
+    if mode == "Corrected":
+        assert table.effective_size is None
+        assert "volumes inside the tissue" in shown(app, "Dense")["outdated"]
+    else:
+        np.testing.assert_array_equal(table.effective_size, right * 3)
+        assert not shown(app, "Dense")["outdated"]
+
+
+def test_an_old_shared_result_gets_one_name_everywhere(tmp_path: Path) -> None:
+    app = App(two_places(M=range(8)), two_places(M=range(8), P=range(8)))
+    app.project.samples[1].name = "B"
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    for sample in app.project.samples.values():
+        table = sample.neighbourhoods["raster"]
+        table.set_own("P", table.channels["X"] * 1.5)
+    divide(app, "R", data="raster", channels=[{"name": "P"}], intensities="Sum")
+    before = [s.labels["R"] for s in app.project.samples.values()]
+    region(app, "G", x={"name": "P"}, samples=[1])
+
+    def older(manifest: dict[str, Any]) -> None:
+        forget_units(manifest)
+        manifest["samples"][1]["neighbourhoods"]["raster"].pop("own", None)
+
+    open_file(app, old_file(app, tmp_path, older), discard=True)
+    new = "P (neighbourhoods)"
+    for sample in app.project.samples.values():
+        assert sample.neighbourhoods["raster"].own == {new}
+    assert app.project.models["G"].options["axes"] == [new, "Y"]
+    assert not shown(app, "R")["outdated"] and not shown(app, "G")["outdated"]
+    app.ok("neighbourhoods.apply_model", model="R")
+    for sample, labels in zip(app.project.samples.values(), before, strict=True):
+        np.testing.assert_array_equal(sample.labels["R"], labels)
+
+
+def test_a_stale_page_cannot_remove_anything() -> None:
+    app = App(two_places(M=range(8)), two_places(M=range(8)))
+    app.project.samples[1].name = "B"
+    app.project.models["R"] = Model("R", "k-means", "cells", {}, 2)
+    app.project.drawings["D"] = Drawing("spots", [[[1.0, 2.0]]])
+    seen = app.project.revision
+    assert app.client.patch("/api/samples/0", json={"group": 2}).json()["revision"] == seen + 1
+    before = app.client.get("/api/project").json()
+    for method, url, body in [
+        ("DELETE", "/api/models/R", None),
+        ("DELETE", "/api/drawings/D", None),
+        ("DELETE", "/api/drawings/Gone", None),
+        ("DELETE", "/api/samples/1", None),
+        ("DELETE", "/api/samples/9", None),
+        ("DELETE", "/api/samples/0/surfaces/Edge", None),
+        ("POST", "/api/samples/order", [1, 0]),
+    ]:
+        refused = app.client.request(method, f"{url}?revision={seen}", json=body)
+        assert refused.status_code == 409 and refused.json()["stale"] is True, url
+    assert app.client.get("/api/project").json() == before
+    now = seen + 1
+    for url in ("models/R", "drawings/D", "samples/1"):
+        done = app.client.delete(f"/api/{url}?revision={now}")
+        assert done.status_code == 200, done.text
+        now = done.json()["revision"]
+    assert not app.project.models and not app.project.drawings and list(app.project.samples) == [0]
+
+
+def test_different_rows_are_never_one_cell(tmp_path: Path) -> None:
+    file = tmp_path / "t.csv"
+    app = App(cells(X=[0, 10], Y=[0, 10], M=[np.nan, 3]))
+    file.write_text("X,Y,Z,M\n0,0,0,1\n0,0,0,2\n")
+    notes = app.ok("manage.add_type", file=str(file), name="New")["notes"]
+    sample = app.project.samples[0]
+    assert "Marked 1 existing cells and added 1 new ones" in notes[0]
+    assert "a guess" in " ".join(notes)
+    assert len(sample) == 3 and sample.gates[("New",)].tolist() == [True, False, True]
+    assert sample.channels["M"][2] in (1, 2)
+
+    # Two cells that the file cannot tell apart, listed once and then twice.
+    app = App(cells(X=[5, 5], M=[1, 2]))
+    file.write_text("X,Y,Z\n5,0,0\n")
+    notes = app.ok("manage.add_type", file=str(file), name="One")["notes"]
+    assert "Marked 1 existing" in notes[0] and "a guess" in " ".join(notes)
+    file.write_text("X,Y,Z\n5,0,0\n5,0,0\n")
+    notes = app.ok("manage.add_type", file=str(file), name="Two")["notes"]
+    assert "Marked 2 existing cells and added 0 new ones" in notes[0] and len(notes) == 1

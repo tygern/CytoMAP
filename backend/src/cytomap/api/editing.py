@@ -31,7 +31,6 @@ from cytomap.core.editing import (
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import labels_for_cells
-from cytomap.core.prepare import Normalisation
 from cytomap.core.sample import (
     AXES,
     CELL_COUNT,
@@ -41,8 +40,9 @@ from cytomap.core.sample import (
     Neighbourhoods,
     Sample,
 )
+from cytomap.io.upgrade import densities_of
 from cytomap.jobs import Jobs
-from cytomap.project import Conflict, Project
+from cytomap.project import Project, outdate_within
 
 
 def editing_routes(
@@ -60,11 +60,7 @@ def editing_routes(
         def work() -> object:
             # Held throughout, so that nobody sees half of the change.
             with project.lock:
-                if seen is not None and seen != project.revision:
-                    raise Conflict(
-                        "The samples have changed since this was shown, so nothing was saved. "
-                        "Look at it again, then save it"
-                    )
+                project.must_be_at(seen)
                 with project.all_or_nothing():
                     notes = action()
                 project.changed()
@@ -206,6 +202,7 @@ def editing_routes(
     def edit_sample(sample_id: int, request: SampleChange) -> ProjectInfo:
         def work() -> list[str]:
             sample = find(sample_id)
+            stale = _from_densities(project, sample)
             if request.name is not None:
                 name = checked_name(request.name)
                 if any(s.name == name for s in project.samples.values() if s is not sample):
@@ -218,27 +215,26 @@ def editing_routes(
             if request.microns is None or request.microns == sample.microns:
                 return []
             set_microns(sample, request.microns)
-            if not (stale := _from_densities(project, sample)):
-                return []
-            return [
-                f"{sample.name}: {', '.join(stale)} came from densities in the old units, and was "
-                "kept as it is. Find the regions again, or use them on this sample again"
-            ]
+            for model in stale:
+                model.outdated = model.outdated or (
+                    f"it uses densities, and {sample.name} was calibrated after it was found"
+                )
+            return [model.warning for model in stale]
 
         return change(work, request.revision)
 
     @router.post("/samples/order")
-    def reorder(ids: list[int]) -> ProjectInfo:
+    def reorder(ids: list[int], revision: int | None = None) -> ProjectInfo:
         def work() -> None:
             if sorted(ids) != sorted(project.samples):
                 raise ValueError("The samples have changed. Try again")
             project.samples = {i: project.samples[i] for i in ids}
 
-        return change(work)
+        return change(work, revision)
 
     @router.delete("/samples/{sample_id}/surfaces/{name}")
-    def remove_surface(sample_id: int, name: str) -> ProjectInfo:
-        return change(lambda: find(sample_id).surfaces.pop(name, None))
+    def remove_surface(sample_id: int, name: str, revision: int | None = None) -> ProjectInfo:
+        return change(lambda: find(sample_id).surfaces.pop(name, None), revision)
 
     @router.patch("/samples/{sample_id}/surfaces/{name}")
     def edit_surface(sample_id: int, name: str, request: SurfaceChange) -> ProjectInfo:
@@ -268,28 +264,25 @@ def editing_routes(
         return change(lambda: project.drawings.update({name: made}), drawing.revision)
 
     @router.delete("/drawings/{name}")
-    def remove_drawing(name: str) -> ProjectInfo:
-        if name not in project.drawings:
-            raise HTTPException(404, "That drawing no longer exists")
-        return change(lambda: project.drawings.pop(name))
+    def remove_drawing(name: str, revision: int | None = None) -> ProjectInfo:
+        def work() -> None:
+            if project.drawings.pop(name, None) is None:
+                raise HTTPException(404, "That drawing no longer exists")
+
+        return change(work, revision)
 
     return router
 
 
-def _from_densities(project: Project, sample: Sample) -> list[str]:
-    """Regions of this sample that depend on the size of its neighbourhoods."""
-    densities = {Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY}
-    return [
-        name
-        for name, model in project.models.items()
-        if model.data != "cells"
-        and model.data in sample.neighbourhoods
-        and name in sample.neighbourhoods[model.data].labels
-        and (
-            (model.options.get("cell_types") and model.options.get("counts") in densities)
-            or (model.options.get("channels") and model.options.get("intensities") in densities)
-        )
-    ]
+def _from_densities(project: Project, sample: Sample) -> list[Model]:
+    """Regions that depend on the size of this sample's neighbourhoods."""
+
+    def used(model: Model) -> bool:
+        table = sample.neighbourhoods.get(model.data) if model.data != "cells" else None
+        trained = sample.name in model.options.get("samples", [])
+        return trained or (table is not None and model.name in table.labels)
+
+    return [m for m in project.models.values() if densities_of(m) and used(m)]
 
 
 def checked_name(name: str) -> str:
@@ -353,6 +346,8 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
         table.labels[name] = labels
         if isinstance(table, Neighbourhoods):
             sample.labels[name] = labels_for_cells(sample, table, labels)
+    if name in project.models:
+        outdate_within(project.models, name, "drawn again")
     project.models[name] = Model(name, "Drawn", gate.data, options, 1, names=[name])
 
 

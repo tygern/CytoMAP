@@ -273,7 +273,7 @@ try {
     await value.fill('')
     await value.press('Enter')
     await page.waitForTimeout(300)
-    assert.deepEqual(saved, [{ annotation: 12.5 }, { annotation: null }])
+    assert.deepEqual(saved.map((body) => body.annotation), [12.5, null])
     await page.getByRole('button', { name: 'Close', exact: true }).click()
     const menu = await pane.getByRole('combobox', { name: 'Change Lost' }).locator('option').allInnerTexts()
     assert.ok(menu.length && !menu.includes('Adjust the gate'), `${menu}`)
