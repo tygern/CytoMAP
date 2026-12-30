@@ -1,0 +1,205 @@
+"""Draw similar cells or neighbourhoods close together."""
+
+from typing import Annotated, Literal
+
+import numpy as np
+from pydantic import Field
+
+from cytomap.analyses import plots
+from cytomap.analyses.base import (
+    Context,
+    DataChoice,
+    DataTable,
+    Figure,
+    Options,
+    Result,
+    SampleIds,
+    WeightedCellTypes,
+    WeightedChannels,
+    analysis,
+    when,
+)
+from cytomap.analyses.common import NormalisePer, features
+from cytomap.core import embedding
+from cytomap.core.prepare import IntensityNormalisation, Normalisation
+
+Method = Literal[
+    "UMAP",
+    "t-SNE",
+    "PHATE",
+    "Principal components",
+    "Locally linear embedding",
+    "Hessian locally linear embedding",
+    "TSCAN",
+]
+Metric = Literal["euclidean", "manhattan", "chebyshev", "cosine", "correlation"]
+LINEAR = "Locally linear embedding", "Hessian locally linear embedding"
+
+
+class EmbeddingOptions(Options):
+    name: Annotated[str, Field(title="Name for the new channels")] = ""
+    """Blank uses the name of the method."""
+    samples: SampleIds
+    data: DataChoice = "raster"
+    cell_types: WeightedCellTypes = []
+    """For individual cells, these choose which cells to use, and only channels are compared."""
+    channels: WeightedChannels = []
+    counts: Annotated[
+        Normalisation,
+        Field(title="Cell type values", json_schema_extra=when(data=["raster", "cell"])),
+    ] = Normalisation.STANDARDISED
+    intensities: Annotated[IntensityNormalisation, Field(title="Channel values")] = (
+        IntensityNormalisation.STANDARDISED
+    )
+    normalise_per: NormalisePer = "Sample"
+    method: Annotated[Method, Field(title="Method")] = "UMAP"
+    neighbours: Annotated[
+        int,
+        Field(
+            ge=2,
+            le=500,
+            title="Neighbours",
+            json_schema_extra=when(method=["UMAP", "PHATE", *LINEAR]),
+        ),
+    ] = 15
+    """Higher values show the overall arrangement and lower values show fine detail."""
+    min_distance: Annotated[
+        float, Field(ge=0, lt=1, title="Closest spacing", json_schema_extra=when(method="UMAP"))
+    ] = 0.3
+    perplexity: Annotated[
+        float, Field(gt=1, title="Perplexity", json_schema_extra=when(method="t-SNE"))
+    ] = 30
+    exaggeration: Annotated[
+        float, Field(ge=1, title="Exaggeration", json_schema_extra=when(method="t-SNE"))
+    ] = 4
+    exact: Annotated[bool, Field(title="Exact (slow)", json_schema_extra=when(method="t-SNE"))] = (
+        False
+    )
+    metric: Annotated[
+        Metric, Field(title="Distance", json_schema_extra=when(method=["UMAP", "t-SNE"]))
+    ] = "euclidean"
+    decay: Annotated[float, Field(gt=0, title="Decay", json_schema_extra=when(method="PHATE"))] = 40
+    steps: Annotated[
+        int, Field(ge=0, le=500, title="Steps", json_schema_extra=when(method="PHATE"))
+    ] = 0
+    """How far to spread along the data. 0 chooses automatically."""
+    states: Annotated[
+        int, Field(ge=1, le=50, title="States", json_schema_extra=when(method="TSCAN"))
+    ] = 2
+    limit: Annotated[int, Field(ge=100, title="Most rows to use")] = 20_000
+    """A random selection is used if there are more. The rest are left blank."""
+    seed: Annotated[int, Field(ge=0, title="Random seed")] = 0
+
+
+@analysis("Dimensionality reduction", "Advanced")
+def reduce(context: Context, options: EmbeddingOptions) -> Result:
+    """Place similar rows close together in a picture. The result is saved as two channels."""
+    if options.data == "cells" and not options.channels:
+        raise ValueError("Choose at least one channel to compare individual cells")
+    samples = context.choose(options.samples)
+    data = features(
+        samples,
+        options.data,
+        options.cell_types,
+        options.channels,
+        Normalisation.RAW if options.data == "cells" else options.counts,
+        options.intensities,
+        context,
+        options.normalise_per,
+        drop_empty=True,
+    )
+    names, values = data.names, data.values
+    if options.data == "cells":
+        skip = len(options.cell_types)
+        names, values = names[skip:], values[:, skip:]
+    if values.shape[1] < 2:
+        raise ValueError("Choose at least two values to compare")
+    result = Result(changed=True)
+    rows = np.flatnonzero(np.isfinite(values).all(axis=1))
+    if len(rows) > options.limit:
+        result.notes.append(f"Used {options.limit:,} of {len(rows):,} rows, chosen at random")
+        rows = rows[plots.thin(len(rows), options.limit, options.seed)]
+    if len(rows) < 10:
+        raise ValueError("There are too few rows to compare")
+    context.progress(0.1, f"Working out {options.method}. This part cannot show its progress")
+    chosen = values[rows]
+    colour_by, states = None, None
+    match options.method:
+        case "UMAP":
+            placed = embedding.umap(
+                chosen, options.neighbours, options.min_distance, options.metric, options.seed
+            )
+        case "t-SNE":
+            placed = embedding.tsne(
+                chosen,
+                options.perplexity,
+                options.exaggeration,
+                options.metric,
+                options.exact,
+                options.seed,
+            )
+        case "PHATE":
+            placed = embedding.phate(
+                chosen, options.neighbours, options.decay, options.steps or None, options.seed
+            )
+        case "Principal components":
+            scores, loadings, share = embedding.pca(chosen)
+            placed = scores[:, :2]
+            result.figures.append(_loadings(loadings, names))
+            columns = [f"Component {i + 1}" for i in range(loadings.shape[1])]
+            result.tables += [
+                plots.matrix_table("Loadings", loadings, columns, names),
+                DataTable(
+                    "Variation explained",
+                    ["Component", "%"],
+                    [[c, 100 * s] for c, s in zip(columns, share, strict=False)],
+                ),
+            ]
+        case "TSCAN":
+            placed, states = embedding.tscan(chosen, options.states, options.seed)
+        case _:
+            hessian = options.method.startswith("Hessian")
+            placed = embedding.lle(chosen, options.neighbours, hessian, options.seed)
+    context.progress(0.95, "Saving")
+    name = options.name.strip() or options.method
+    full = np.full((len(values), 2), np.nan)
+    full[rows] = placed
+    for i, sample in enumerate(samples):
+        table = sample.table(options.data)
+        own = data.sample_of_row == i
+        for axis in (0, 1):
+            column = np.full(len(table), np.nan)
+            column[data.row_in_sample[own]] = full[own, axis]
+            table.channels[f"{name} {axis + 1}"] = column
+    few = plots.thin(len(placed), 20_000)
+    owner = data.sample_of_row[rows]
+    traces: list[dict[str, object]] = []
+    if states is not None:
+        colour_by = [(f"State {k + 1}", states == k) for k in range(options.states)]
+    for title, member in colour_by or [(s.name, owner == i) for i, s in enumerate(samples)]:
+        drawn = few[member[few]]
+        colour = plots.CATEGORICAL[len(traces) % len(plots.CATEGORICAL)]
+        marker = {"size": 3, "color": colour}
+        traces.append(
+            plots.points(placed[drawn, 0], placed[drawn, 1], title, marker=marker)
+            | {"type": "scattergl"}
+        )
+    result.figures.insert(0, plots.figure(name, traces, f"{name} 1", f"{name} 2"))
+    result.notes.append(f"Plot {name} 1 and {name} 2 in the main window to colour or gate them")
+    return result
+
+
+def _loadings(loadings: np.ndarray, names: list[str]) -> Figure:
+    lines = [
+        plots.points(
+            [0, x],
+            [0, y],
+            name,
+            plots.CATEGORICAL[i % 10],
+            "lines+text",
+            text=["", name],
+            textposition="top center",
+        )
+        for i, (name, (x, y)) in enumerate(zip(names, loadings[:, :2], strict=True))
+    ]
+    return plots.figure("What makes up each component", lines, "Component 1", "Component 2")

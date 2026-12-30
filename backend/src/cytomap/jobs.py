@@ -67,6 +67,7 @@ class Jobs:
         except Cancelled:
             status = "cancelled"
         except ValueError as error:
+            log.info("%s stopped", job.title, exc_info=True)
             job.message = str(error)
         except MemoryError:
             job.message = "This computer ran out of memory. Try fewer samples or a smaller radius"

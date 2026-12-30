@@ -34,10 +34,10 @@ def test_rejects_other_hosts(signed_in: TestClient) -> None:
 
 
 def test_points_are_arrow_float32(signed_in: TestClient) -> None:
-    response = signed_in.get("/api/samples/0/points", params={"x": "X", "y": "Y"})
+    response = signed_in.post("/api/samples/0/points", json={"columns": ["X", "Y"]})
     table = pa.ipc.open_stream(response.content).read_all()
     assert table.schema.types == [pa.float32(), pa.float32()]
-    assert table["x"].to_pylist() == [1, 5, 20]
+    assert table["c0"].to_pylist() == [1, 5, 20]
 
 
 def test_gate_preview(signed_in: TestClient) -> None:
@@ -47,16 +47,18 @@ def test_gate_preview(signed_in: TestClient) -> None:
 
 
 def test_bad_requests(signed_in: TestClient) -> None:
-    assert signed_in.get("/api/samples/9/points?x=X&y=Y").status_code == 404
-    assert signed_in.get("/api/samples/0/points?x=X&y=nope").status_code == 404
+    assert signed_in.post("/api/samples/9/points", json={"columns": ["X"]}).status_code == 404
+    assert signed_in.post("/api/samples/0/points", json={"columns": ["nope"]}).status_code == 404
     line = {"x": "X", "y": "Y", "vertices": [[0, 0], [10, 0]]}
     assert signed_in.post("/api/samples/0/gate-preview", json=line).status_code == 422
 
 
-def test_gate_members(signed_in: TestClient) -> None:
-    response = signed_in.get("/api/samples/0/gates/0/members")
-    assert pa.ipc.open_stream(response.content).read_all()["member"].to_pylist() == [1, 0, 1]
-    assert signed_in.get("/api/samples/0/gates/1/members").status_code == 404
+def test_points_in_a_gate(signed_in: TestClient) -> None:
+    request = {"columns": ["X"], "gate": ["T"]}
+    response = signed_in.post("/api/samples/0/points", json=request)
+    assert pa.ipc.open_stream(response.content).read_all()["c0"].to_pylist() == [1, 20]
+    request["gate"] = ["nope"]
+    assert signed_in.post("/api/samples/0/points", json=request).status_code == 404
 
 
 def test_import_save_and_reopen(signed_in: TestClient, tmp_path: Path) -> None:

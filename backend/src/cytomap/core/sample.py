@@ -19,7 +19,7 @@ CELL_COUNT = "Cells per neighbourhood"
 _POSITION_WORD = "(position|pos|centroid|center|centre)?"
 
 
-@dataclass
+@dataclass(eq=False)
 class Table:
     """Rows are cells or neighbourhoods."""
 
@@ -53,7 +53,7 @@ class Table:
         return np.column_stack([self.channels[axis] for axis in AXES])
 
 
-@dataclass
+@dataclass(eq=False)
 class Neighbourhoods(Table):
     counts: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
     """All cells in each neighbourhood, whatever their type."""
@@ -85,18 +85,33 @@ class GateShape:
     points: list[tuple[float, float]]
 
 
-@dataclass
+@dataclass(eq=False)
 class Surface:
-    """A tissue boundary: triangles in 3D, or line segments in 2D, joining ``points``."""
+    """A boundary: triangles in 3D, or line segments in 2D, joining ``points``."""
 
     points: NDArray[np.float64]
     faces: NDArray[np.int32]
     size: float
+    """Area or volume inside, in the units of ``axes``."""
+    edge: float
+    """Length of the outline, or area of the outside."""
     alpha: float
-    source: str
+    smallest_region: float = 0
+    largest_hole: float = 0
+    axes: tuple[str, ...] = ("X", "Y")
+    source: str = ""
 
 
 @dataclass
+class Drawing:
+    """Spots or outlines drawn by hand, used for measuring distances in every sample."""
+
+    kind: Literal["spots", "outlines"]
+    parts: list[list[list[float]]]
+    """Each outline's corners. Spots are all in the first part, and may have a Z."""
+
+
+@dataclass(eq=False)
 class Sample(Table):
     """One tissue sample. Tissue position is always in the channels X, Y and Z."""
 

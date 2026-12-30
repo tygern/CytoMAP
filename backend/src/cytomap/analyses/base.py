@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from cytomap.core.model import Model
 from cytomap.core.progress import Progress
-from cytomap.core.sample import DataType, GatePath, Sample
+from cytomap.core.sample import DataType, Drawing, GatePath, Sample
 
 type Figure = dict[str, Any]
 """A Plotly figure: ``data`` and ``layout``."""
@@ -22,6 +22,8 @@ type Figure = dict[str, Any]
 class CellType(BaseModel):
     path: list[str]
     weight: float = 1
+    group: int | None = None
+    """Cell types with the same number are combined, where an analysis offers that."""
 
 
 class Channel(BaseModel):
@@ -40,12 +42,20 @@ CellTypes = Annotated[
 WeightedCellTypes = Annotated[
     list[CellType], Field(title="Cell types", json_schema_extra=widget("cell_types", weights=True))
 ]
+GroupedCellTypes = Annotated[
+    list[CellType], Field(title="Cell types", json_schema_extra=widget("cell_types", groups=True))
+]
 Channels = Annotated[list[Channel], Field(title="Channels", json_schema_extra=widget("channels"))]
 WeightedChannels = Annotated[
     list[Channel], Field(title="Channels", json_schema_extra=widget("channels", weights=True))
 ]
 ModelName = Annotated[str, Field(json_schema_extra=widget("model"))]
 ChannelName = Annotated[str, Field(json_schema_extra=widget("channel"))]
+SurfaceNames = Annotated[list[str], Field(title="Surfaces", json_schema_extra=widget("surfaces"))]
+DrawingNames = Annotated[
+    list[str], Field(title="Spots and outlines", json_schema_extra=widget("drawings"))
+]
+FolderPath = Annotated[str, Field(title="Save in", json_schema_extra=widget("folder"))]
 SurfaceName = Annotated[str, Field(json_schema_extra=widget("surface"))]
 DataChoice = Annotated[DataType, Field(title="Analyse", json_schema_extra=widget("data_type"))]
 
@@ -77,6 +87,9 @@ class Context:
     samples: Mapping[int, Sample]
     models: dict[str, Model]
     progress: Progress
+    drawings: Mapping[str, Drawing] = field(default_factory=dict)
+    add_samples: Callable[[list[Sample]], None] = lambda samples: None
+    """Open new samples in the workspace."""
 
     def choose(self, ids: Sequence[int]) -> list[Sample]:
         if not ids:
@@ -119,6 +132,13 @@ def analysis[O: Options](
         return function
 
     return register
+
+
+def when(**fields: Any) -> dict[str, Any]:
+    """Only show an option while others have one of the given values."""
+    return {
+        "when": {k: v if isinstance(v, list) else [v] for k, v in fields.items()},
+    }
 
 
 def gate_weights(cell_types: Sequence[CellType]) -> dict[GatePath, float]:

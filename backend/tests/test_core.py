@@ -1,0 +1,152 @@
+import numpy as np
+import pytest
+
+from cytomap.core import clustering, distances, embedding, surfaces
+from cytomap.core.clustering import Algorithm, Criterion
+from cytomap.core.equations import evaluate
+from cytomap.core.model import Model
+
+random = np.random.default_rng(1)
+BLOBS = np.concatenate([random.normal(m, 0.3, (200, 3)) for m in (0, 5, 10)])
+TRUTH = np.repeat([0, 1, 2], 200)
+
+
+def same_groups(a: np.ndarray, b: np.ndarray) -> bool:
+    return len(np.unique(np.column_stack([a, b]), axis=0)) == len(np.unique(a)) == len(np.unique(b))
+
+
+@pytest.mark.parametrize("algorithm", [Algorithm.SOM, Algorithm.KMEANS, Algorithm.GAUSSIAN])
+def test_clusters_separate_groups(algorithm: Algorithm) -> None:
+    found = clustering.fit(BLOBS, algorithm, 3)
+    assert same_groups(found.labels, TRUTH)
+    turned = found.reordered(np.array([2, 0, 1]))
+    assert same_groups(turned.labels, TRUTH)
+    model = Model("m", algorithm, "cells", {}, 3, turned.centres, turned.mixture)
+    np.testing.assert_array_equal(clustering.predict(model, BLOBS), turned.labels + 1)
+
+
+@pytest.mark.parametrize("k", [1, 2, 7])
+def test_self_organising_map_numbers(k: int) -> None:
+    assert clustering.fit(BLOBS, Algorithm.SOM, k).labels.max() == k - 1
+
+
+@pytest.mark.parametrize(
+    "criterion", [Criterion.DAVIES_BOULDIN, Criterion.CALINSKI_HARABASZ, Criterion.GAP]
+)
+def test_finds_the_number_of_clusters(criterion: Criterion) -> None:
+    assert clustering.choose_number(BLOBS, Algorithm.KMEANS, criterion, 6)[0] == 3
+
+
+def test_dbscan_leaves_out_noise() -> None:
+    found = clustering.dbscan(np.vstack([BLOBS, [[99, 99, 99]]]), 1.5, 5)
+    assert found.n_clusters == 3 and found.labels[-1] == -1
+    assert found.reordered(np.array([1, 2, 0])).labels[-1] == -1
+
+
+def ring(dimensions: int) -> np.ndarray:
+    grid = np.stack(np.meshgrid(*[np.arange(-10.0, 11)] * dimensions), axis=-1)
+    points = grid.reshape(-1, dimensions)
+    return points[np.linalg.norm(points, axis=1) >= 4]
+
+
+@pytest.mark.parametrize("dimensions", [2, 3])
+def test_surface_with_a_hole(dimensions: int) -> None:
+    points = ring(dimensions)
+    centre, far = np.zeros((1, dimensions)), np.full((1, dimensions), 10.5)
+    hollow = surfaces.alpha_shape(points, 1.5)
+    filled = surfaces.alpha_shape(points, 1.5, largest_hole=1000)
+    assert not surfaces.inside(hollow, centre)[0] and surfaces.inside(filled, centre)[0]
+    assert filled.size == pytest.approx(20**dimensions)
+    assert filled.edge == pytest.approx(2 * dimensions * 20 ** (dimensions - 1))
+    assert surfaces.inside(hollow, points).all()
+    test = random.uniform(-12, 12, (3000, dimensions))
+    np.testing.assert_array_equal(surfaces.inside(filled, test), (np.abs(test) <= 10).all(axis=1))
+    assert (
+        surfaces.signed_distance(filled, far)[0] < 0 < surfaces.signed_distance(filled, centre)[0]
+    )
+    assert surfaces.tissue_size(points) == pytest.approx(hollow.size, rel=0.2)
+
+
+def test_surface_drops_small_pieces() -> None:
+    points = np.vstack([ring(2), [[50, 50], [51, 50], [50, 51]]])
+    assert surfaces.alpha_shape(points, 1.5).points.max() == 51
+    assert surfaces.alpha_shape(points, 1.5, smallest_region=5).points.max() == 10
+    with pytest.raises(ValueError, match="No surface"):
+        surfaces.alpha_shape(points, 0.1)
+
+
+def test_distances() -> None:
+    points = random.uniform(0, 100, (300, 3))
+    member = random.random(300) < 0.2
+    apart = np.linalg.norm(points[:, None] - points[None, member], axis=2)
+    apart[apart == 0] = np.nan
+    np.testing.assert_allclose(distances.to_other_members(points, member), np.nanmin(apart, axis=1))
+    np.testing.assert_array_equal(
+        distances.count_within(points, member, 20), (apart <= 20).sum(axis=1)
+    )
+    assert np.isnan(distances.to_other_members(points, member & False)).all()
+
+
+def test_signed_distance_to_polygons() -> None:
+    square = np.array([[0, 0], [10, 0], [10, 10], [0, 10.0]])
+    xy = np.array([[5, 5], [5, 12], [13, 14], [21, 5], [np.nan, 0]])
+    found = distances.to_polygons(xy, [square, square + [20, 0]])
+    np.testing.assert_allclose(found, [5, -2, -5, 1, np.nan])
+
+
+def test_equations() -> None:
+    columns = {"CD4+ a": np.array([1.0, 4, 9]), "b": np.array([2.0, 2, 0])}
+    for equation, expected in {
+        "[CD4+ a] ./ ([b] + 1)": [1 / 3, 4 / 3, 9],
+        "sqrt([CD4+ a]) ^ 2 - max([CD4+ a])": [-8, -5, 0],
+        "([CD4+ a] > 2) & ~([b] == 0)": [0, 1, 0],
+        "max([CD4+ a], [b])": [2, 4, 9],
+        "3": [3, 3, 3],
+    }.items():
+        np.testing.assert_allclose(evaluate(equation, columns, 3), expected)
+
+
+@pytest.mark.parametrize(
+    "equation",
+    ["__import__('os')", "[b].__class__", "b + 1", "(lambda: 1)()", "[b", "open([b])", "'a' * 9"],
+)
+def test_equations_cannot_run_code(equation: str) -> None:
+    with pytest.raises(ValueError):
+        evaluate(equation, {"b": np.ones(3)}, 3)
+
+
+def separation(placed: np.ndarray) -> float:
+    """How far apart the groups are, relative to their own size."""
+    middles = np.array([placed[i == TRUTH].mean(axis=0) for i in range(3)])
+    within = max(placed[i == TRUTH].std(axis=0).max() for i in range(3))
+    return float(np.linalg.norm(middles - np.roll(middles, 1, axis=0), axis=1).min() / within)
+
+
+def test_embeddings_keep_groups_apart() -> None:
+    placed = {
+        "pca": embedding.pca(BLOBS)[0][:, :2],
+        "tsne": embedding.tsne(BLOBS, 30, 4, "euclidean", False, 0),
+        "umap": embedding.umap(BLOBS, 15, 0.3, "euclidean", 0),
+        "phate": embedding.phate(BLOBS, 5, 40, 20, 0),
+        "tscan": embedding.tscan(BLOBS, 3, 0)[0],
+    }
+    assert {name: separation(p) > 2 for name, p in placed.items()} == dict.fromkeys(placed, True)
+
+
+def test_phate_with_landmarks() -> None:
+    line = np.linspace(0, 1, 3000)[:, None] * [1, 2, 3] + random.normal(0, 0.005, (3000, 3))
+    placed = embedding.phate(line, 5, 40, None, 0)
+    few = placed[::30]
+    apart = np.linalg.norm(few[:, None] - few[None], axis=2) + np.diag(np.full(100, np.inf))
+    steps = np.abs(apart.argmin(axis=1) - np.arange(100))
+    assert np.quantile(steps, 0.9) <= 2
+
+
+@pytest.mark.parametrize("hessian", [False, True])
+def test_lle(hessian: bool) -> None:
+    sheet = random.uniform(0, 1, (400, 2))
+    bent = np.column_stack([np.cos(2 * sheet[:, 0]), np.sin(2 * sheet[:, 0]), sheet[:, 1]])
+    placed = embedding.lle(bent, 12, hessian, 0)
+    fitted = np.linalg.lstsq(np.column_stack([placed, np.ones(400)]), sheet, rcond=None)[0]
+    left_over = sheet - np.column_stack([placed, np.ones(400)]) @ fitted
+    assert left_over.std() < 0.15

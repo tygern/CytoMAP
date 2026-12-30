@@ -1,6 +1,6 @@
 """Pieces shared by several analyses."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -79,6 +79,87 @@ def features(
         drop_empty=drop_empty,
         progress=context.progress,
     )
+
+
+SampleHandling = Annotated[
+    Literal["Each sample", "Each sample group", "All samples together"], Field(title="Figures for")
+]
+
+
+def sample_groups(samples: Sequence[Sample], how: str) -> list[tuple[str, list[int]]]:
+    """Names, and positions in ``samples``, of the sets to analyse together."""
+    if how == "Each sample":
+        return [(sample.name, [i]) for i, sample in enumerate(samples)]
+    if how == "All samples together":
+        return [("All samples", list(range(len(samples))))]
+    numbers = sorted({sample.group for sample in samples})
+    return [
+        (f"Group {n}", [i for i, sample in enumerate(samples) if sample.group == n])
+        for n in numbers
+    ]
+
+
+def cell_type_groups(cell_types: Sequence[CellType]) -> list[tuple[str, list[CellType]]]:
+    """Cell types that share a group number are combined; those without one stay separate."""
+    groups: dict[object, list[CellType]] = {}
+    for i, cell_type in enumerate(cell_types):
+        key = ("alone", i) if cell_type.group is None else cell_type.group
+        groups.setdefault(key, []).append(cell_type)
+    return [(" and ".join(c.path[-1] for c in group), group) for group in groups.values()]
+
+
+RegionGroups = Annotated[
+    str, Field(title="Regions", json_schema_extra=widget("text", placeholder="1, 2 | 3, 4"))
+]
+"""Lists of region numbers, with | between groups. Blank means all regions together."""
+
+
+def region_groups(text: str, model: Model) -> list[tuple[str, list[int]]]:
+    if not text.strip():
+        return [("All regions", list(range(1, model.n_clusters + 1)))]
+    groups = []
+    for part in text.split("|"):
+        numbers = numbers_in(part)
+        if bad := [n for n in numbers if not 0 <= n <= model.n_clusters]:
+            raise ValueError(f"{model.name} has no region {bad[0]}")
+        if not numbers:
+            raise ValueError("Each group of regions needs at least one number")
+        names = [model.names[n - 1] if n else "Outside every region" for n in numbers]
+        groups.append((", ".join(names), numbers))
+    return groups
+
+
+def numbers_in(text: str) -> list[int]:
+    """Read whole numbers and ranges, such as "1, 3-5"."""
+    numbers: list[int] = []
+    for part in text.replace(",", " ").split():
+        first, _, last = part.partition("-")
+        if not first.isdigit() or (last and not last.isdigit()):
+            raise ValueError(f"Write numbers such as 1, 3-5, not {text.strip()!r}")
+        numbers += range(int(first), int(last or first) + 1)
+    return list(dict.fromkeys(numbers))
+
+
+def members(sample: Sample, cell_types: Sequence[CellType]) -> np.ndarray:
+    """Cells of any of the given types, or every cell if none are given."""
+    if not cell_types:
+        return np.ones(len(sample), dtype=np.bool_)
+    found = np.zeros(len(sample), dtype=np.bool_)
+    for cell_type in cell_types:
+        path = tuple(cell_type.path)
+        if path not in sample.gates:
+            raise ValueError(f"{sample.name} has no cell type called {'/'.join(path)}")
+        found |= sample.gates[path].astype(np.bool_)
+    return found
+
+
+def new_name(wanted: str, taken: Iterable[str], replace: bool = False) -> str:
+    name = wanted.strip()
+    if not name:
+        raise ValueError("Give it a name")
+    if name in taken and not replace:
+        raise ValueError(f"There is already something called {name}. Choose another name")
+    return name
 
 
 def order_numbers(text: str, available: Sequence[int]) -> list[int]:

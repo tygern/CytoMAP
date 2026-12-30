@@ -20,19 +20,26 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from cytomap.core.model import Model
-from cytomap.core.sample import GateShape, Neighbourhoods, Sample, Surface, Table
+from cytomap.core.sample import Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
 
 SUFFIX = ".cytomap"
 FORMAT_VERSION = 1
+SURFACE_FIELDS = ("size", "edge", "alpha", "smallest_region", "largest_hole", "axes", "source")
 
 
 @dataclass
 class Contents:
     samples: list[Sample]
     models: dict[str, Model] = field(default_factory=dict)
+    drawings: dict[str, Drawing] = field(default_factory=dict)
 
 
-def save(path: Path, samples: Sequence[Sample], models: dict[str, Model] | None = None) -> None:
+def save(
+    path: Path,
+    samples: Sequence[Sample],
+    models: dict[str, Model] | None = None,
+    drawings: dict[str, Drawing] | None = None,
+) -> None:
     """Write the workspace, leaving any existing file untouched if something goes wrong."""
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
     try:
@@ -49,6 +56,7 @@ def save(path: Path, samples: Sequence[Sample], models: dict[str, Model] | None 
                     _save_model(archive, f"models/{i}", model)
                     for i, model in enumerate((models or {}).values())
                 ],
+                "drawings": {name: asdict(d) for name, d in (drawings or {}).items()},
             }
             archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
         os.replace(temporary, path)
@@ -67,6 +75,7 @@ def load(path: Path) -> Contents:
             return Contents(
                 samples=[_load_sample(archive, entry) for entry in manifest["samples"]],
                 models={model.name: model for model in models},
+                drawings={k: Drawing(**d) for k, d in manifest.get("drawings", {}).items()},
             )
     except (zipfile.BadZipFile, KeyError, json.JSONDecodeError, pa.ArrowException) as error:
         raise ValueError(f"{path.name} is damaged or is not a CytoMAP workspace") from error
@@ -86,9 +95,7 @@ def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[s
         surfaces[name] = {
             "points": _save_array(archive, f"{place}/surface{i}-points", surface.points),
             "faces": _save_array(archive, f"{place}/surface{i}-faces", surface.faces),
-            "size": surface.size,
-            "alpha": surface.alpha,
-            "source": surface.source,
+            **{key: getattr(surface, key) for key in SURFACE_FIELDS},
         }
     return _save_table(archive, f"{place}/cells", sample) | {
         "name": sample.name,
@@ -126,9 +133,8 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
         sample.surfaces[name] = Surface(
             points=_load_array(archive, saved["points"]),
             faces=_load_array(archive, saved["faces"]),
-            size=saved["size"],
-            alpha=saved["alpha"],
-            source=saved["source"],
+            axes=tuple(saved["axes"]),
+            **{key: saved[key] for key in SURFACE_FIELDS if key != "axes"},
         )
     return sample
 

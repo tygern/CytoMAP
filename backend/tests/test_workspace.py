@@ -46,7 +46,9 @@ def test_keeps_analysis_results(tmp_path: Path) -> None:
         gates={("T",): np.ones(6, dtype=bool)},
         labels={"Regions": np.arange(6, dtype=np.int32)},
         shapes={("T",): GateShape(("X", "Y"), [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)])},
-        surfaces={"S": Surface(np.eye(3), np.array([[0, 1, 2]], np.int32), 1.5, 20, "T")},
+        surfaces={
+            "S": Surface(np.eye(3), np.array([[0, 1, 2]], np.int32), 1.5, 2.5, 20.0, source="T")
+        },
     )
     hoods = sample.neighbourhoods["cell"] = cell_centred(sample, [], 2, silent)
     effective_size(sample, hoods, silent)

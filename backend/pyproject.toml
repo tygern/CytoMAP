@@ -7,11 +7,17 @@ license = "MIT"
 dependencies = [
     "fastapi",
     "flowkit>=1.3",
+    "h5py>=3.16.0",
+    "numba>=0.61",
     "numpy",
+    "orjson>=3.13.0",
     "pandas",
+    "pillow>=13.0.0",
     "pyarrow",
+    "scikit-learn>=1.10.0",
     "scipy",
     "shapely>=2",
+    "umap-learn>=0.6.1",
     "uvicorn",
 ]
 
@@ -19,7 +25,13 @@ dependencies = [
 cytomap = "cytomap.cli:main"
 
 [dependency-groups]
-dev = ["httpx", "mypy", "pytest", "ruff"]
+dev = [
+    "httpx",
+    "mypy",
+    "pytest",
+    "pytest-xdist>=3.9.0",
+    "ruff",
+]
 package = ["pyinstaller"]
 
 [build-system]
@@ -31,7 +43,7 @@ packages = ["src/cytomap"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -n 6 --dist loadgroup"
 filterwarnings = [
     "ignore:WSP references",
     "ignore:FCS file .* reported incorrect data offset",
@@ -39,6 +51,9 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_analyses.py" = ["E501"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
@@ -50,6 +65,9 @@ packages = ["cytomap"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["flowkit.*", "pandas.*", "pyarrow.*", "scipy.*", "shapely.*", "sklearn.*", "umap.*", "plotly.*"]
+module = ["flowkit.*", "pandas.*", "pyarrow.*", "scipy.*", "shapely.*", "sklearn.*", "umap.*", "h5py.*", "PIL.*", "plotly.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
+
+[tool.uv]
+prerelease = "disallow"

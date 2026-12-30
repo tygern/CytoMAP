@@ -7,7 +7,12 @@ from pathlib import Path
 from cytomap.api.models import FileEntry, FolderListing
 from cytomap.io.workspace import SUFFIX
 
-KINDS = {".csv": "csv", ".wsp": "flowjo", SUFFIX: "workspace"}
+KINDS = {
+    ".csv": "csv",
+    ".wsp": "flowjo",
+    SUFFIX: "workspace",
+    **dict.fromkeys((".ims", ".png", ".jpg", ".jpeg", ".tif", ".tiff"), "image"),
+}
 DRIVES = "drives"
 """Stands for the list of drives on Windows, which has no single top folder."""
 

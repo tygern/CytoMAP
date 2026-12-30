@@ -137,6 +137,17 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
     return Sample(name=source.name, channels=columns, gates=gates), warnings
 
 
+def read_cells(path: Path) -> dict[str, np.ndarray]:
+    """Every numeric column of one file, with the positions called X, Y and Z."""
+    [file] = _inspect_sample(path, [path]).files
+    table = _read(file, [])
+    positions = {guess_position(table.columns, axis): axis for axis in AXES}
+    return {
+        positions.get(name, name): table[name].to_numpy(dtype=np.float64, copy=True)
+        for name in table.columns
+    }
+
+
 def _check_names(options: CsvOptions) -> None:
     positions = {c for c in options.positions.values() if c is not None}
     channels = [new for old, new in options.channels.items() if old not in positions]

@@ -1,0 +1,198 @@
+"""Run analyses and hand over their results."""
+
+import csv
+import io
+import re
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import numpy as np
+import orjson
+from fastapi import APIRouter, HTTPException, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ValidationError
+
+from cytomap.analyses.base import REGISTRY, Context, DataTable, Result
+from cytomap.api.models import (
+    AnalysisInfo,
+    JobInfo,
+    ModelInfo,
+    PathRequest,
+    ProjectInfo,
+    ResultInfo,
+    RunRequest,
+    TableInfo,
+)
+from cytomap.core.model import Model
+from cytomap.core.progress import Progress
+from cytomap.jobs import Job, Jobs
+from cytomap.project import Project
+
+SHOWN_ROWS = 500
+
+
+def analysis_routes(
+    project: Project, jobs: Jobs, describe: Callable[..., ProjectInfo]
+) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.get("/analyses")
+    def list_analyses() -> list[AnalysisInfo]:
+        return [
+            AnalysisInfo(
+                id=a.id,
+                title=a.title,
+                section=a.section,
+                description=a.description,
+                options=a.options.model_json_schema(),
+            )
+            for a in REGISTRY.values()
+        ]
+
+    @router.post("/analyses/{analysis_id}/run")
+    def run(analysis_id: str, request: RunRequest) -> JobInfo:
+        if (chosen := REGISTRY.get(analysis_id)) is None:
+            raise HTTPException(404, "That analysis is not available")
+        try:
+            options = chosen.options.model_validate(request.options)
+        except ValidationError as error:
+            raise ValueError(_explain(error, chosen.options.model_json_schema())) from None
+
+        def work(progress: Progress) -> Result:
+            made: list[Any] = []
+            context = Context(
+                project.samples, project.models, progress, project.drawings, made.extend
+            )
+            try:
+                result = chosen.run(context, options)
+            finally:
+                # Even a stopped analysis may have changed the first few samples.
+                project.changed()
+            project.add(made)
+            return result
+
+        return _describe(jobs.start(chosen.title, work), with_result=False)
+
+    def find(job_id: int) -> Job:
+        if (job := jobs.jobs.get(job_id)) is None:
+            raise HTTPException(404, "That result is no longer available. Run it again")
+        return job
+
+    @router.get("/jobs/{job_id}", response_model=JobInfo)
+    def get_job(job_id: int) -> Response:
+        # Figures can be large and are already plain data, so skip checking them again.
+        return Response(to_json(_describe(find(job_id))), media_type="application/json")
+
+    @router.delete("/jobs/{job_id}")
+    def cancel(job_id: int) -> JobInfo:
+        job = find(job_id)
+        job.stop.set()
+        return _describe(job, with_result=False)
+
+    @router.get("/jobs/{job_id}/tables/{index}", response_class=Response)
+    def download(job_id: int, index: int) -> Response:
+        job = find(job_id)
+        if job.result is None or not 0 <= index < len(job.result.tables):
+            raise HTTPException(404, "That table is no longer available")
+        table = job.result.tables[index]
+        name = re.sub(r"[^\w .-]", "_", f"{job.title} {table.title}", flags=re.ASCII)[:100]
+        headers = {"Content-Disposition": f'attachment; filename="{name}.csv"'}
+        return StreamingResponse(_csv(table), media_type="text/csv", headers=headers)
+
+    @router.delete("/models/{name}")
+    def remove_model(name: str) -> ProjectInfo:
+        def remove() -> None:
+            project.models.pop(name, None)
+            for sample in project.samples.values():
+                for table in (sample, *sample.neighbourhoods.values()):
+                    table.labels.pop(name, None)
+            project.changed()
+
+        jobs.exclusively(remove)
+        return describe()
+
+    @router.post("/models/import")
+    def import_models(request: PathRequest) -> ProjectInfo:
+        added = jobs.exclusively(lambda: project.import_models(request.path))
+        return describe(
+            [f"Added {', '.join(added)}" if added else "That file has no saved regions"]
+        )
+
+    return router
+
+
+def describe_model(model: Model) -> ModelInfo:
+    return ModelInfo(
+        name=model.name,
+        algorithm=model.algorithm,
+        data=model.data,
+        n_clusters=model.n_clusters,
+        colours=model.colours,
+        names=model.names,
+        settings=model.options,
+        reusable=model.centres is not None or model.mixture is not None,
+    )
+
+
+def _describe(job: Job, with_result: bool = True) -> JobInfo:
+    result = None
+    if with_result and job.status == "done" and job.result is not None:
+        result = ResultInfo(
+            figures=job.result.figures,
+            tables=[
+                TableInfo(
+                    title=table.title,
+                    columns=table.columns,
+                    rows=[list(row) for row in table.rows[:SHOWN_ROWS]],
+                    n_rows=len(table.rows),
+                )
+                for table in job.result.tables
+            ],
+            notes=job.result.notes,
+            changed=job.result.changed,
+        )
+    return JobInfo(
+        id=job.id,
+        title=job.title,
+        status=job.status,
+        fraction=job.fraction,
+        message=job.message,
+        result=result,
+    )
+
+
+def to_json(value: Any) -> bytes:
+    """NumPy values are written directly, with undefined numbers as null."""
+
+    def convert(item: Any) -> Any:
+        if isinstance(item, BaseModel):
+            return dict(item)
+        if isinstance(item, np.ndarray | np.generic):
+            return item.tolist()
+        raise TypeError(f"Cannot send {type(item).__name__}")
+
+    return orjson.dumps(value, convert, orjson.OPT_SERIALIZE_NUMPY)
+
+
+def _csv(table: DataTable) -> Iterator[str]:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    # The mark tells Excel that names may hold accents and symbols.
+    buffer.write("\ufeff")
+    writer.writerow(table.columns)
+    for row in table.rows:
+        writer.writerow(["" if item is None or item != item else item for item in row])
+        if buffer.tell() > 100_000:
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate()
+    yield buffer.getvalue()
+
+
+def _explain(error: ValidationError, schema: dict[str, Any]) -> str:
+    parts = []
+    for problem in error.errors():
+        name = str(problem["loc"][0]) if problem["loc"] else ""
+        title = schema["properties"].get(name, {}).get("title", name.replace("_", " "))
+        parts.append(f"{title}: {problem['msg'].removeprefix('Value error, ').lower()}")
+    return "; ".join(parts)

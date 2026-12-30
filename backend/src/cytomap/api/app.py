@@ -4,39 +4,42 @@ import secrets
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-import numpy as np
-import pyarrow as pa
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from cytomap.api.analysis import analysis_routes, describe_model
+from cytomap.api.editing import editing_routes
 from cytomap.api.files import list_folder
 from cytomap.api.models import (
     CsvImportRequest,
     CsvInspectionInfo,
     CsvSampleInfo,
+    DrawingInfo,
     FolderListing,
     GateInfo,
     PathRequest,
-    PolygonGate,
     PositionColumns,
     ProjectInfo,
     SampleInfo,
     SaveRequest,
+    ScanInfo,
+    SurfaceInfo,
 )
-from cytomap.core.gating import cells_in_polygon
-from cytomap.core.sample import Sample
+from cytomap.api.plotting import plotting_routes
+from cytomap.core.sample import Neighbourhoods, Sample
 from cytomap.io import csv_import, flowjo
 from cytomap.io.workspace import SUFFIX
+from cytomap.jobs import Busy, Jobs
 from cytomap.project import Project
 
-ARROW = "application/vnd.apache.arrow.stream"
 COOKIE = "cytomap_session"
 
 
 def create_app(project: Project, token: str, static_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
+    jobs = Jobs()
 
     @app.middleware("http")
     async def require_token(
@@ -65,23 +68,27 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
             return JSONResponse({"detail": f"{name} no longer exists"}, 404)
         return JSONResponse({"detail": f"{name}: {error.strerror or error}"}, 500)
 
+    @app.exception_handler(Busy)
+    def busy(_: Request, error: Busy) -> Response:
+        return JSONResponse({"detail": str(error)}, 409)
+
     def find(sample_id: int) -> Sample:
         if (sample := project.samples.get(sample_id)) is None:
             raise HTTPException(404, "That sample is no longer open")
         return sample
-
-    def channel(sample: Sample, name: str) -> np.ndarray:
-        if name not in sample.channels:
-            raise HTTPException(404, f"No channel named {name!r}")
-        return sample.channels[name]
 
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
             return ProjectInfo(
                 path=str(project.path) if project.path else None,
                 unsaved=project.unsaved,
-                samples=[_describe(i, sample) for i, sample in project.samples.items()],
+                samples=[_describe(i, sample) for i, sample in list(project.samples.items())],
                 warnings=warnings or [],
+                models=[describe_model(model) for model in list(project.models.values())],
+                drawings={
+                    name: DrawingInfo(kind=drawing.kind, parts=drawing.parts)
+                    for name, drawing in list(project.drawings.items())
+                },
             )
 
     @app.get("/launch", include_in_schema=False)
@@ -102,7 +109,7 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
 
     @app.post("/api/project/open")
     def open_project(request: PathRequest) -> ProjectInfo:
-        project.open(Path(request.path))
+        jobs.exclusively(lambda: project.open(Path(request.path)))
         return describe()
 
     @app.post("/api/project/save")
@@ -113,7 +120,7 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
         path = Path(request.folder) / f"{name}{SUFFIX}"
         if path.exists() and path != project.path and not request.overwrite:
             raise HTTPException(409, f"{path.name} already exists")
-        project.save(path)
+        jobs.exclusively(lambda: project.save(path))
         return describe()
 
     @app.post("/api/import/csv/inspect")
@@ -151,41 +158,24 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
             sample.group, sample.annotation = choice.group, choice.annotation
             samples.append(sample)
             warnings += notes
-        project.add(samples)
+        jobs.exclusively(lambda: project.add(samples))
         return describe(warnings)
 
     @app.post("/api/import/flowjo")
     def import_flowjo(request: PathRequest) -> ProjectInfo:
-        project.add(flowjo.load_workspace(Path(request.path)))
+        samples = flowjo.load_workspace(Path(request.path))
+        jobs.exclusively(lambda: project.add(samples))
         return describe()
 
     @app.delete("/api/samples/{sample_id}")
     def remove_sample(sample_id: int) -> ProjectInfo:
         find(sample_id)
-        project.remove(sample_id)
+        jobs.exclusively(lambda: project.remove(sample_id))
         return describe()
 
-    @app.get("/api/samples/{sample_id}/points", response_class=Response)
-    def points(sample_id: int, x: str, y: str) -> Response:
-        sample = find(sample_id)
-        return _arrow(
-            x=channel(sample, x).astype(np.float32), y=channel(sample, y).astype(np.float32)
-        )
-
-    @app.get("/api/samples/{sample_id}/gates/{index}/members", response_class=Response)
-    def gate_members(sample_id: int, index: int) -> Response:
-        gates = list(find(sample_id).gates.values())
-        if not 0 <= index < len(gates):
-            raise HTTPException(404, "That gate no longer exists")
-        return _arrow(member=gates[index].astype(np.uint8))
-
-    @app.post("/api/samples/{sample_id}/gate-preview", response_class=Response)
-    def gate_preview(sample_id: int, gate: PolygonGate) -> Response:
-        sample = find(sample_id)
-        members = cells_in_polygon(
-            channel(sample, gate.x), channel(sample, gate.y), np.array(gate.vertices)
-        )
-        return _arrow(member=members.astype(np.uint8))
+    app.include_router(analysis_routes(project, jobs, describe))
+    app.include_router(editing_routes(project, jobs, find, describe))
+    app.include_router(plotting_routes(jobs, find))
 
     if static_dir is not None:
         app.mount("/", StaticFiles(directory=static_dir, html=True))
@@ -193,6 +183,7 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
 
 
 def _describe(sample_id: int, sample: Sample) -> SampleInfo:
+    shapes = sample.shapes
     return SampleInfo(
         id=sample_id,
         name=sample.name,
@@ -201,15 +192,32 @@ def _describe(sample_id: int, sample: Sample) -> SampleInfo:
         n_cells=sample.n_cells,
         channels=list(sample.channels),
         gates=[
-            GateInfo(path=list(path), count=int(members.sum()))
-            for path, members in sample.gates.items()
+            GateInfo(
+                path=list(path),
+                count=int(members.sum()),
+                axes=list(shapes[path].axes) if path in shapes else None,
+                points=shapes[path].points if path in shapes else [],
+            )
+            for path, members in list(sample.gates.items())
+        ],
+        labels=list(sample.labels),
+        raster=_scan(sample, sample.neighbourhoods.get("raster")),
+        cell=_scan(sample, sample.neighbourhoods.get("cell")),
+        surfaces=[
+            SurfaceInfo(name=name, size=surface.size, axes=list(surface.axes))
+            for name, surface in list(sample.surfaces.items())
         ],
     )
 
 
-def _arrow(**columns: np.ndarray) -> Response:
-    table = pa.table(columns)
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, table.schema) as writer:
-        writer.write_table(table)
-    return Response(sink.getvalue().to_pybytes(), media_type=ARROW)
+def _scan(sample: Sample, table: Neighbourhoods | None) -> ScanInfo | None:
+    if table is None:
+        return None
+    own = [name for name in table.column_names() if name not in table.labels]
+    return ScanInfo(
+        count=len(table),
+        radius=table.radius,
+        # Channels made since the scan are worked out when they are needed.
+        channels=list(dict.fromkeys([*own, *sample.channels])),
+        labels=list(table.labels),
+    )

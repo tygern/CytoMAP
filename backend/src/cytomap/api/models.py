@@ -1,13 +1,48 @@
 """Shapes of the JSON exchanged with the interface."""
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from cytomap.core.sample import DataType
 
 
 class GateInfo(BaseModel):
     path: list[str]
     count: int
+    axes: list[str] | None
+    """Set, along with the corners, for gates drawn in CytoMAP."""
+    points: list[tuple[float, float]]
+
+
+class ScanInfo(BaseModel):
+    count: int
+    radius: float
+    channels: list[str]
+    labels: list[str]
+
+
+class SurfaceInfo(BaseModel):
+    name: str
+    size: float
+    axes: list[str]
+
+
+class ModelInfo(BaseModel):
+    name: str
+    algorithm: str
+    data: DataType
+    n_clusters: int
+    colours: list[str]
+    names: list[str]
+    settings: dict[str, Any]
+    reusable: bool
+    """Whether it can be applied to other samples."""
+
+
+class DrawingInfo(BaseModel):
+    kind: Literal["spots", "outlines"]
+    parts: list[list[list[float]]]
 
 
 class SampleInfo(BaseModel):
@@ -18,6 +53,10 @@ class SampleInfo(BaseModel):
     n_cells: int
     channels: list[str]
     gates: list[GateInfo]
+    labels: list[str]
+    raster: ScanInfo | None
+    cell: ScanInfo | None
+    surfaces: list[SurfaceInfo]
 
 
 class ProjectInfo(BaseModel):
@@ -25,12 +64,14 @@ class ProjectInfo(BaseModel):
     unsaved: bool
     samples: list[SampleInfo]
     warnings: list[str]
+    models: list[ModelInfo]
+    drawings: dict[str, DrawingInfo]
 
 
 class FileEntry(BaseModel):
     name: str
     path: str
-    kind: Literal["folder", "csv", "flowjo", "workspace"]
+    kind: Literal["folder", "csv", "flowjo", "workspace", "image"]
 
 
 class FolderListing(BaseModel):
@@ -92,3 +133,115 @@ class PolygonGate(BaseModel):
     x: str
     y: str
     vertices: list[tuple[float, float]]
+    data: DataType = "cells"
+
+
+class NewGate(PolygonGate):
+    samples: list[int]
+    parents: list[list[str]] = []
+    """Cell types to split. Leave empty to use every row."""
+    name: str
+    replace: bool = False
+
+
+class GateRequest(BaseModel):
+    samples: list[int]
+    path: list[str]
+
+
+class RenameGate(GateRequest):
+    name: str
+
+
+class ChannelRequest(BaseModel):
+    samples: list[int]
+    data: DataType = "cells"
+    name: str
+    new_name: str | None = None
+    """Leave out to delete the channel."""
+
+
+class SampleChange(BaseModel):
+    name: str | None = None
+    group: int | None = None
+    annotation: float | None = None
+
+
+class RegionFilter(BaseModel):
+    model: str
+    regions: list[int]
+
+
+class PointsRequest(BaseModel):
+    data: DataType = "cells"
+    columns: list[str]
+    """Channels, or cell types written as "Parent/Child"."""
+    gate: list[str] | None = None
+    region: RegionFilter | None = None
+
+
+class SurfaceShape(BaseModel):
+    points: list[list[float]]
+    faces: list[list[int]]
+    axes: list[str]
+
+
+class AnalysisInfo(BaseModel):
+    id: str
+    title: str
+    section: str
+    description: str
+    options: dict[str, Any]
+    """JSON schema that the form is built from."""
+
+
+class RunRequest(BaseModel):
+    options: dict[str, Any]
+
+
+class TableInfo(BaseModel):
+    title: str
+    columns: list[str]
+    rows: list[list[Any]]
+    n_rows: int
+    """There may be more rows than are included here. Download the table to get them all."""
+
+
+class ResultInfo(BaseModel):
+    figures: list[dict[str, Any]]
+    tables: list[TableInfo]
+    notes: list[str]
+    changed: bool
+
+
+class JobInfo(BaseModel):
+    id: int
+    title: str
+    status: Literal["running", "done", "failed", "cancelled"]
+    fraction: float
+    message: str
+    result: ResultInfo | None
+
+
+class ImageChannelInfo(BaseModel):
+    name: str
+    colour: str
+    low: float
+    high: float
+
+
+class ImageInfo(BaseModel):
+    channels: list[ImageChannelInfo]
+    extent: tuple[float, float, float, float]
+
+
+class ShownChannel(BaseModel):
+    index: int = Field(ge=0)
+    colour: str = Field(pattern="^#[0-9a-fA-F]{6}$")
+    low: float
+    high: float
+
+
+class ImageRequest(BaseModel):
+    path: str
+    channels: list[ShownChannel]
