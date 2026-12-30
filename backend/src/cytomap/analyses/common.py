@@ -183,10 +183,34 @@ class RegionAverages:
     overall: np.ndarray
     """Average of the regions in each sample, then of the samples. Samples and regions count
     equally, however large they are, as in MATLAB."""
+    largest: np.ndarray
+    """The value furthest from 0 in any row, to tell real averages from rounding."""
 
     @property
     def fold(self) -> np.ndarray:
-        return self.region / np.where(self.overall == 0, np.nan, self.overall)[:, None]
+        return self.region / self._usable(self.overall)[:, None]
+
+    @property
+    def fraction(self) -> np.ndarray:
+        """Compared with the highest average of any region in any sample."""
+        highest = np.where(np.isfinite(self.each), self.each, -np.inf).max(axis=(0, 2))
+        return self.region / self._usable(highest)[:, None]
+
+    def _usable(self, below: np.ndarray) -> np.ndarray:
+        """Blank unless clearly above 0, because dividing by anything else means nothing."""
+        good = np.isfinite(below) & (below > 1e-9 * self.largest)
+        return np.where(good, below, np.nan)
+
+
+def undefined_note(what: str, values: np.ndarray, names: Sequence[str]) -> list[str]:
+    """A note naming the rows of a comparison that are blank for every region."""
+    blank = [n for n, row in zip(names, values, strict=True) if not np.isfinite(row).any()]
+    if not blank:
+        return []
+    return [
+        f"{what} is blank for {', '.join(blank)}, because what it would be divided by is not "
+        "above 0"
+    ]
 
 
 FOLD_NOTE = (
@@ -203,7 +227,8 @@ def average_regions(
     for s, (own, label) in enumerate(zip(values, labels, strict=True)):
         for region in range(n):
             each[s, :, region] = nanmean(own[label == region + 1], 0)
-    return RegionAverages(each, nanmean(each, 0), nanmean(nanmean(each, 2), 0))
+    size = np.array([np.where(np.isfinite(v), np.abs(v), 0).max(axis=0, initial=0) for v in values])
+    return RegionAverages(each, nanmean(each, 0), nanmean(nanmean(each, 2), 0), size.max(axis=0))
 
 
 def nanmean(values: np.ndarray, axis: int) -> np.ndarray:
@@ -237,10 +262,46 @@ def coverage_note(found: Regions) -> str:
 
 def can_log(kinds: Iterable[str], notes: list[str]) -> bool:
     """Whether a log scale suits these ways of normalising, with a note if it does not."""
-    if "Standardised" not in kinds:
-        return True
-    notes.append("Standardised values can be negative, so the log scale was not used")
-    return False
+    kinds = list(kinds)
+    if Normalisation.STANDARDISED in kinds:
+        notes.append("Standardised values can be negative, so the log scale was not used")
+        return False
+    for how in (IntensityNormalisation.BINARY, Normalisation.BINARY):
+        if how in kinds:
+            notes.append(f"{how} is only ever yes or no, so the log scale was not used")
+            return False
+    return True
+
+
+def blank_empty_channels(
+    data: Prepared,
+    channels: Sequence[Channel],
+    how: IntensityNormalisation,
+    per: str,
+    samples: Sequence[Sample],
+    notes: list[str],
+) -> None:
+    """Blank channels that are 0 everywhere, if they were to be divided by their maximum or mean.
+
+    Clustering counts those as 0 so that it can go on, but a report should not show a number for
+    something that has no meaning. The channels must be the last columns.
+    """
+    if how not in (IntensityNormalisation.MAXIMUM, IntensityNormalisation.FOLD_CHANGE):
+        return
+    first = data.values.shape[1] - len(channels)
+    everyone = np.ones(len(data.values), dtype=np.bool_)
+    groups = [("", everyone)]
+    if per == "Sample":
+        groups = [(f" in {s.name}", data.sample_of_row == i) for i, s in enumerate(samples)]
+    for c, channel in enumerate(channels):
+        for where, rows in groups:
+            own = data.values[rows, first + c]
+            known = own[np.isfinite(own)]
+            if channel.weight and len(known) and not known.any():
+                data.values[rows, first + c] = np.nan
+                notes.append(
+                    f"{channel.name}{where} is 0 everywhere, so {str(how).lower()} is blank"
+                )
 
 
 RegionGroups = Annotated[

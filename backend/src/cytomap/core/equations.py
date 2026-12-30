@@ -75,7 +75,8 @@ def names_in(equation: str) -> list[str]:
 def evaluate(equation: str, columns: dict[str, np.ndarray], length: int) -> np.ndarray:
     """``columns`` must hold everything in ``names_in(equation)``.
 
-    Infinite and undefined results, such as from dividing by zero, are blank.
+    Infinite and undefined results, such as from dividing by zero, are blank. So is anything worked
+    out from a blank value, apart from summaries such as the mean, which leave blanks out.
     """
     if len(equation) > 2000:
         raise ValueError("The equation is too long")
@@ -84,13 +85,21 @@ def evaluate(equation: str, columns: dict[str, np.ndarray], length: int) -> np.n
             result = _Reader(_pieces(equation), columns).read()
     except RecursionError:
         raise ValueError(UNREADABLE) from None
-    values = np.asarray(result, dtype=np.float64)
-    return np.broadcast_to(np.where(np.isfinite(values), values, np.nan), length).copy()
+    return np.broadcast_to(_number(result), length).copy()
 
 
-def _number(value: Any) -> Any:
-    """True and false count as 1 and 0. NumPy would otherwise say that true + true is true."""
-    return np.asarray(value, dtype=np.float64)
+def _number(value: Any) -> np.ndarray:
+    """True and false count as 1 and 0, and infinity is blank."""
+    values = np.asarray(value, dtype=np.float64)
+    return np.where(np.isfinite(values), values, np.nan)
+
+
+def _apply(function: Callable[..., Any], *values: np.ndarray) -> np.ndarray:
+    """Blank wherever any of the values is, though NumPy says that blank > 1 is false."""
+    result = _number(function(*values))
+    return np.where(
+        np.any([np.isnan(np.broadcast_to(v, result.shape)) for v in values], axis=0), np.nan, result
+    )
 
 
 def _pieces(equation: str) -> list[tuple[str, str]]:
@@ -152,10 +161,7 @@ class _Reader:
             if number == _COMPARISONS and used > 1:
                 raise ValueError("Join comparisons with &, such as [CD3] > 1 & [CD3] < 5")
             self.at += 1
-            other = self.level(number + 1)
-            if number > _COMPARISONS:
-                value, other = _number(value), _number(other)
-            value = _LEVELS[number][sign](value, other)
+            value = _apply(_LEVELS[number][sign], value, self.level(number + 1))
         return value
 
     def signed(self) -> Any:
@@ -164,8 +170,8 @@ class _Reader:
             self.at += 1
             value = self.signed()
             if sign == "~":
-                return np.logical_not(value)
-            return -_number(value) if sign == "-" else _number(value)
+                return _apply(np.logical_not, value)
+            return -value if sign == "-" else value
         return self.power()
 
     def power(self) -> Any:
@@ -176,7 +182,7 @@ class _Reader:
             while (sign := self.sign()) and sign in "-+":
                 direction = -direction if sign == "-" else direction
                 self.at += 1
-            value = np.power(_number(value), direction * _number(self.atom()))
+            value = _apply(np.power, value, direction * self.atom())
         return value
 
     def atom(self) -> Any:
@@ -185,9 +191,9 @@ class _Reader:
         kind, text = self.pieces[self.at]
         self.at += 1
         if kind == "number":
-            return np.float64(text)
+            return _number(float(text))
         if kind == "name":
-            return np.asarray(self.columns[text], dtype=np.float64)
+            return _number(self.columns[text])
         if kind == "word":
             if self.sign() != "(":
                 raise ValueError(f"Put channel names in square brackets: [{text}]")
@@ -200,17 +206,17 @@ class _Reader:
 
     def call(self, name: str) -> Any:
         self.expect("(")
-        values = [_number(self.level(0))]
+        values = [self.level(0)]
         while self.sign() == ",":
             self.at += 1
-            values.append(_number(self.level(0)))
+            values.append(self.level(0))
         self.expect(")")
         if len(values) == 1 and name in _EACH:
-            return _EACH[name](values[0])
+            return _apply(_EACH[name], values[0])
         if len(values) == 1 and name in _SUMMARY:
             if np.isnan(values[0]).all():
-                return np.float64("nan")
-            return _SUMMARY[name](values[0])
+                return _number(np.nan)
+            return _number(_SUMMARY[name](values[0]))
         if len(values) == 2 and name in _PAIR:
-            return _PAIR[name](*values)
+            return _apply(_PAIR[name], *values)
         raise ValueError(f"{name}(…) is not available. Use {', '.join(FUNCTIONS)}")

@@ -29,7 +29,8 @@ def alpha_shape(
         raise ValueError("The radius must be more than 0")
     points, simplices, neighbours = _triangulate(points)
     sizes, radii = _measure(points, simplices)
-    kept = radii <= alpha
+    # Join pieces that only touch across flat gaps before deciding which are small.
+    kept = _fill_flat(points, simplices, neighbours, sizes, radii <= alpha)
     kept = _drop_small(kept, neighbours, sizes, smallest_region)
     if largest_hole > 0 and not kept.all():
         # Holes are the gaps that do not reach the outside.
@@ -67,8 +68,11 @@ def inside(surface: Surface, points: np.ndarray) -> np.ndarray:
     result = np.zeros(len(points), dtype=np.bool_)
     test = points[known]
     crossed = _below_odd_lines if surface.points.shape[1] == 2 else _above_odd_faces
-    corner = cKDTree(surface.points).query(test, distance_upper_bound=1e-9)[0] == 0
-    result[known] = crossed(surface, test) | corner
+    edge = cKDTree(surface.points).query(test, distance_upper_bound=1e-9)[0] == 0
+    if surface.points.shape[1] == 2 and len(test):
+        lines = shapely.STRtree(shapely.linestrings(surface.points[surface.faces]))
+        edge[lines.query(shapely.points(test), predicate="intersects")[0]] = True
+    result[known] = crossed(surface, test) | edge
     return result
 
 

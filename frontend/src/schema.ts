@@ -475,6 +475,8 @@ export interface components {
         };
         /** ChannelRequest */
         ChannelRequest: {
+            /** Revision */
+            revision?: number | null;
             /** Samples */
             samples: number[];
             /**
@@ -570,6 +572,23 @@ export interface components {
             /** N Files */
             n_files: number;
         };
+        /** DrawingChange */
+        DrawingChange: {
+            /** Revision */
+            revision?: number | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "spots" | "outlines";
+            /** Parts */
+            parts: number[][][];
+            /**
+             * Colour
+             * @default
+             */
+            colour: string;
+        };
         /** DrawingInfo */
         DrawingInfo: {
             /**
@@ -640,6 +659,8 @@ export interface components {
         };
         /** GateRequest */
         GateRequest: {
+            /** Revision */
+            revision?: number | null;
             /** Samples */
             samples: number[];
             /** Path */
@@ -723,6 +744,8 @@ export interface components {
         };
         /** NewGate */
         NewGate: {
+            /** Revision */
+            revision?: number | null;
             x: components["schemas"]["ColumnRef"];
             y: components["schemas"]["ColumnRef"];
             /**
@@ -863,6 +886,8 @@ export interface components {
         };
         /** RenameGate */
         RenameGate: {
+            /** Revision */
+            revision?: number | null;
             /** Samples */
             samples: number[];
             /** Path */
@@ -892,6 +917,8 @@ export interface components {
         };
         /** SampleChange */
         SampleChange: {
+            /** Revision */
+            revision?: number | null;
             /** Name */
             name?: string | null;
             /** Group */
@@ -964,6 +991,8 @@ export interface components {
         };
         /** SurfaceChange */
         SurfaceChange: {
+            /** Revision */
+            revision?: number | null;
             /** Colour */
             colour: string;
             /** Opacity */
@@ -1826,7 +1855,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DrawingInfo"];
+                "application/json": components["schemas"]["DrawingChange"];
             };
         };
         responses: {

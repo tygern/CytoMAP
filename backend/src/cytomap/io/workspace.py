@@ -12,7 +12,7 @@ import shutil
 import time
 import zipfile
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, fields
 from importlib.metadata import version
@@ -22,13 +22,15 @@ from typing import IO, Annotated, Any, Literal
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from cytomap.core.model import Model
 from cytomap.core.sample import AXES, Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
 from cytomap.io.problems import explain
+from cytomap.io.upgrade import RULES, upgrade
 
 SUFFIX = ".cytomap"
+NUMBERS = "biuf"
 FORMAT_VERSION = 1
 BUSY_FILES = os.name == "nt"
 """Virus scanners and synced folders on Windows can hold a file for a moment."""
@@ -52,6 +54,7 @@ def _all_different[T](names: list[T]) -> list[T]:
     return names
 
 
+type _Two[T] = Annotated[list[T], Field(min_length=2, max_length=2)]
 type _Names = Annotated[list[str], AfterValidator(_all_different)]
 
 
@@ -70,9 +73,9 @@ class _SavedTable(_Saved):
 
 class _SavedShape(_Saved):
     gate: list[str]
-    axes: list[str]
-    points: list[list[float]]
-    log: list[bool] = [False, False]
+    axes: _Two[str]
+    points: list[_Two[float]]
+    log: _Two[bool] = [False, False]
 
 
 class _SavedHoods(_SavedTable):
@@ -128,6 +131,7 @@ class _SavedDrawing(_Saved):
 
 
 class _Manifest(_Saved):
+    rules: int = 1
     samples: list[_SavedSample]
     models: list[_SavedModel] = []
     drawings: dict[str, _SavedDrawing] = {}
@@ -138,6 +142,29 @@ class Contents:
     samples: list[Sample]
     models: dict[str, Model] = field(default_factory=dict)
     drawings: dict[str, Drawing] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    """What was brought up to date in the samples of an older file."""
+    model_notes: list[str] = field(default_factory=list)
+
+
+def check(
+    samples: Sequence[Sample], models: Mapping[str, Model], drawings: Mapping[str, Drawing]
+) -> None:
+    """Refuse anything that could be saved but not opened again, without saving it."""
+    try:
+        _check_manifest(_describe(None, samples, models, drawings))
+        for sample in samples:
+            for table in (sample, *sample.neighbourhoods.values()):
+                if missing := [axis for axis in AXES if axis not in table.channels]:
+                    raise ValueError(f"{sample.name} has no {', '.join(missing)}")
+    except ValidationError as error:
+        problem = error.errors()[0]
+        place = " ".join(str(part) for part in problem["loc"])
+        raise ValueError(
+            f"This could not be opened again if it were saved: {place}. {problem['msg']}"
+        ) from error
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ValueError(f"This could not be opened again if it were saved: {error}") from error
 
 
 def save(
@@ -156,6 +183,7 @@ def save(
     # Save through a shortcut to the real file, rather than replacing the shortcut.
     target = path.resolve()
     temporary = target.with_name(f".{target.stem[:100]}-{secrets.token_hex(4)}.tmp")
+    check(samples, models or {}, drawings or {})
     try:
         # Unlike tempfile, this lets other people read the file if they can read the user's others.
         with temporary.open("xb") as file:
@@ -192,24 +220,42 @@ def _replace(temporary: Path, target: Path) -> None:
 def _write(
     file: IO[bytes],
     samples: Sequence[Sample],
-    models: dict[str, Model],
-    drawings: dict[str, Drawing],
+    models: Mapping[str, Model],
+    drawings: Mapping[str, Drawing],
 ) -> None:
     # Parquet compresses its own data, so the archive does not need to.
     with zipfile.ZipFile(file, "w") as archive:
-        manifest = {
-            "format_version": FORMAT_VERSION,
-            "cytomap_version": version("cytomap"),
-            "samples": [
-                _save_sample(archive, f"samples/{i}", sample) for i, sample in enumerate(samples)
-            ],
-            "models": [
-                _save_model(archive, f"models/{i}", model)
-                for i, model in enumerate(models.values())
-            ],
-            "drawings": {name: asdict(d) for name, d in drawings.items()},
-        }
+        manifest = _describe(archive, samples, models, drawings)
         archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+
+
+def _describe(
+    archive: zipfile.ZipFile | None,
+    samples: Sequence[Sample],
+    models: Mapping[str, Model],
+    drawings: Mapping[str, Drawing],
+) -> dict[str, Any]:
+    """The manifest. Tables and arrays go in the archive, if there is one."""
+    return {
+        "format_version": FORMAT_VERSION,
+        "rules": RULES,
+        "cytomap_version": version("cytomap"),
+        "samples": [
+            _save_sample(archive, f"samples/{i}", sample) for i, sample in enumerate(samples)
+        ],
+        "models": [
+            _save_model(archive, f"models/{i}", model) for i, model in enumerate(models.values())
+        ],
+        "drawings": {name: asdict(d) for name, d in drawings.items()},
+    }
+
+
+def _check_manifest(manifest: Any) -> Any:
+    """As it will be read. Python's tuples become lists, for example."""
+    manifest = json.loads(json.dumps(manifest), object_pairs_hook=_object)
+    _Manifest.model_validate(manifest)
+    _all_different([model["name"] for model in manifest.get("models", [])])
+    return manifest
 
 
 def fingerprint(path: Path) -> object:
@@ -229,12 +275,22 @@ def load(path: Path) -> Contents:
             newer = manifest["format_version"] > FORMAT_VERSION
             if newer:
                 raise ValueError("Unknown format")
-            _Manifest.model_validate(manifest)
-            _all_different([model["name"] for model in manifest.get("models", [])])
-            models = [_load_model(archive, entry) for entry in manifest.get("models", [])]
+            _check_manifest(manifest)
+            models = {
+                entry["name"]: _load_model(archive, entry) for entry in manifest.get("models", [])
+            }
+            samples = [_load_sample(archive, entry) for entry in manifest["samples"]]
+            notes: tuple[list[str], list[str]] = [], []
+            if manifest.get("rules", 1) < RULES:
+                scans = [
+                    t for s in manifest["samples"] for t in s.get("neighbourhoods", {}).values()
+                ]
+                notes = upgrade(samples, models, not any("own" in scan for scan in scans))
             return Contents(
-                samples=[_load_sample(archive, entry) for entry in manifest["samples"]],
-                models={model.name: model for model in models},
+                samples=samples,
+                models=models,
+                notes=notes[0],
+                model_notes=notes[1],
                 drawings={
                     name: Drawing(**_known(Drawing, drawing))
                     for name, drawing in manifest.get("drawings", {}).items()
@@ -261,7 +317,7 @@ def _known(kind: type, entry: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in entry.items() if key in names}
 
 
-def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[str, Any]:
+def _save_sample(archive: zipfile.ZipFile | None, place: str, sample: Sample) -> dict[str, Any]:
     hoods = {}
     for scan, table in sample.neighbourhoods.items():
         extra: dict[str, np.ndarray] = {"counts": table.counts}
@@ -326,7 +382,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
             **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
         )
-        _check_neighbourhoods(sample, sample.neighbourhoods[scan])
+        _check_neighbourhoods(sample.neighbourhoods[scan])
     for name, saved in entry.get("surfaces", {}).items():
         sample.surfaces[name] = Surface(
             points=_load_array(archive, saved["points"]),
@@ -337,22 +393,16 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
     return sample
 
 
-def _check_neighbourhoods(sample: Sample, table: Neighbourhoods) -> None:
+def _check_neighbourhoods(table: Neighbourhoods) -> None:
     if not set(AXES) <= table.channels.keys():
         raise ValueError("The neighbourhoods have no positions")
     lengths = {len(values) for values in (table.counts, *table.measured.values())}
     if lengths != {len(table)}:
         raise ValueError("The neighbourhoods have different lengths")
-    for name in list(table.channels):
-        if name in AXES or name in table.own or name in table.measured or table.averaged:
-            continue
-        if not np.isfinite(sample.channels[name]).all():
-            # Older files did not say how many cells had a value, so count again when it is needed.
-            table.forget(channel=name)
 
 
 def _save_table(
-    archive: zipfile.ZipFile,
+    archive: zipfile.ZipFile | None,
     place: str,
     table: Table,
     extra: dict[str, np.ndarray] | None = None,
@@ -362,8 +412,15 @@ def _save_table(
     }
     columns |= {f"g{i}": values for i, values in enumerate(table.gates.values())}
     columns |= {f"l{i}": values for i, values in enumerate(table.labels.values())}
-    with archive.open(f"{place}.parquet", "w", force_zip64=True) as member:
-        pq.write_table(pa.table(columns | (extra or {})), member, compression="zstd")
+    columns |= extra or {}
+    for values in columns.values():
+        if not isinstance(values, np.ndarray) or values.dtype.kind not in NUMBERS:
+            raise ValueError("A channel, cell type or set of regions does not hold numbers")
+        if values.shape != (len(table),):
+            raise ValueError("Columns have different lengths")
+    if archive:
+        with archive.open(f"{place}.parquet", "w", force_zip64=True) as member:
+            pq.write_table(pa.table(columns), member, compression="zstd")
     return {
         "table": f"{place}.parquet",
         "channels": list(table.channels),
@@ -380,7 +437,7 @@ def _load_table(
     def column(name: str) -> np.ndarray:
         # Arrow lends out read-only memory, but labels and channels can be edited.
         values = np.array(table[name].to_numpy())
-        if values.dtype.kind not in "biuf":
+        if values.dtype.kind not in NUMBERS:
             raise ValueError("A column does not hold numbers")
         return values
 
@@ -398,7 +455,7 @@ def _load_table(
     )
 
 
-def _save_model(archive: zipfile.ZipFile, place: str, model: Model) -> dict[str, Any]:
+def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> dict[str, Any]:
     entry = asdict(model)
     if model.centres is not None:
         entry["centres"] = _save_array(archive, f"{place}-centres", model.centres)
@@ -419,7 +476,11 @@ def _load_model(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Model:
     return model
 
 
-def _save_array(archive: zipfile.ZipFile, place: str, values: np.ndarray) -> str:
+def _save_array(archive: zipfile.ZipFile | None, place: str, values: np.ndarray) -> str:
+    if not isinstance(values, np.ndarray) or values.dtype.kind not in NUMBERS:
+        raise ValueError("Something is not an array of numbers")
+    if archive is None:
+        return f"{place}.npy"
     buffer = io.BytesIO()
     np.save(buffer, values, allow_pickle=False)
     archive.writestr(f"{place}.npy", buffer.getvalue())

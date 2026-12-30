@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { describeError, runAnalysis, type Analysis, type Job, type Model, type Project } from './api'
 import { FileBrowser } from './FileBrowser'
-import { CheckList, chosenSamples, key, NumberInput, shared, Toggle } from './widgets'
+import { CheckList, chosenSamples, key, mixedNote, NumberInput, shared, Toggle } from './widgets'
 
 /** The parts of a JSON schema that analyses use, plus hints about which control to show. */
 interface Field {
@@ -18,7 +18,9 @@ interface Field {
   placeholder?: string
   when?: Record<string, unknown[]>
 }
-export type Values = Record<string, unknown>
+type Values = Record<string, unknown>
+/** What a result was made from, with the names of its samples in case they are removed. */
+export interface Submitted { values: Values; samples: { id: number; name: string }[] }
 type CellType = { path: string[]; weight?: number; group?: number | null }
 type Channel = { name: string; weight?: number }
 type Row = Record<string, string>
@@ -46,9 +48,9 @@ export function forgetSamples() {
 export function AnalysisForm({ analysis, project, initial, onStarted }: {
   analysis: Analysis
   project: Project
-  /** The settings that made a result, to change them. Otherwise, the last ones used are offered. */
-  initial?: Values
-  onStarted: (job: Job, values: Values) => void
+  /** What made a result, to change it. Otherwise, the last settings used are offered. */
+  initial?: Submitted
+  onStarted: (job: Job, submitted: Submitted) => void
 }) {
   const fields = fieldsOf(analysis)
   const [values, setValues] = useState<Values>(() => {
@@ -58,7 +60,9 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
       const ready = ['raster', 'cell'].find((d) => shared(project.samples, d).ready)
       if (start.data !== 'cells' && start.data !== ready) start.data = ready ?? 'cells'
     }
-    const last = { ...(initial ?? remembered.get(analysis.id)) }
+    // Never swap the samples behind a result for others that nobody chose.
+    if (initial) return { ...start, ...initial.values }
+    const last = { ...remembered.get(analysis.id) }
     if (!chosenSamples(project, (last.samples ?? []) as number[]).length) delete last.samples
     return { ...start, ...last }
   })
@@ -84,8 +88,20 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
   const chosen = Object.fromEntries(visible.map(([name]) => [name, values[name]]))
   if (usesSamples) chosen.samples = samples.map((s) => s.id)
 
+  const removed = usesSamples
+    ? initial?.samples.filter(({ id }) => !project.samples.some((s) => s.id === id)).map((s) => s.name) ?? [] : []
+
   const run = async () => {
     setError(null)
+    const wrong = visible.find(([name]) => hasWrongNumber(chosen[name]))
+    if (wrong) {
+      setError(`${wrong[1].title ?? wrong[0]} has something that is not a number. Write numbers like 12.5`)
+      return
+    }
+    if (usesSamples && !samples.length) {
+      setError('Choose at least one sample')
+      return
+    }
     // The server would quietly use its own number instead.
     const blank = visible.find(([name, field]) =>
       (field.type === 'integer' || field.type === 'number') && typeof chosen[name] !== 'number')
@@ -98,7 +114,9 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
       const body = Object.fromEntries(visible.map(([name, field]) =>
         [name, clean(field, chosen[name], available, project, model)]).filter(([, value]) => value !== undefined))
       remembered.set(analysis.id, { ...values })
-      onStarted(await runAnalysis(analysis.id, body), { ...values })
+      onStarted(await runAnalysis(analysis.id, body), {
+        values: { ...values }, samples: samples.map(({ id, name }) => ({ id, name })),
+      })
     } catch (reason) {
       setError(describeError(reason))
     } finally {
@@ -140,8 +158,8 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
               const own = list.find((c) => key(c.path) === id)
               return (
                 <>
-                  {field.weights && <NumberInput label={`Weight of ${id}`} value={own?.weight ?? 1} onChange={(w) => set({ weight: w ?? 1 })} />}
-                  {field.groups && <NumberInput label={`Group of ${id}`} placeholder="Group" value={own?.group ?? null} onChange={(g) => set({ group: g })} />}
+                  {field.weights && <NumberInput label={`Weight of ${id}`} strict value={own?.weight ?? 1} onChange={(w) => set({ weight: w ?? 1 })} />}
+                  {field.groups && <NumberInput label={`Group of ${id}`} placeholder="Group" strict value={own?.group ?? null} onChange={(g) => set({ group: g })} />}
                 </>
               )
             }}
@@ -157,7 +175,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
             onChange={(ids) => change(name, ids.map((id) => list.find((c) => c.name === id) ?? { name: id }))}
             extra={(id) => field.weights && (
               <NumberInput
-                label={`Weight of ${id}`} value={list.find((c) => c.name === id)?.weight ?? 1}
+                label={`Weight of ${id}`} strict value={list.find((c) => c.name === id)?.weight ?? 1}
                 onChange={(w) => change(name, list.map((c) => (c.name === id ? { ...c, weight: w ?? 1 } : c)))}
               />
             )}
@@ -216,12 +234,13 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
               onChange={(e) => change(name, `${String(value ?? '')}[${e.target.value}]`)}
             >
               <option value="">Insert…</option>
+              {/* Say which is meant if a name is used twice, or already ends like one of these. */}
               {available.channels.map((c) => {
-                const both = available.gates.some((g) => key(g) === c)
+                const both = available.gates.some((g) => key(g) === c) || / \((channel|cell type|average|total)\)$/.test(c)
                 return <option key={`channel:${c}`}>{both ? `${c} (channel)` : c}</option>
               })}
               {available.gates.map((g) => {
-                const both = available.channels.includes(key(g))
+                const both = available.channels.includes(key(g)) || / \((channel|cell type|average|total)\)$/.test(key(g))
                 return <option key={`gate:${key(g)}`}>{both ? `${key(g)} (cell type)` : key(g)}</option>
               })}
             </select>
@@ -230,7 +249,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
     }
     if (field.enum) return select(field.enum)
     if (field.type === 'integer' || field.type === 'number') {
-      return <NumberInput label={label} value={(value ?? null) as number | null} onChange={(v) => change(name, v)} />
+      return <NumberInput label={label} strict value={(value ?? null) as number | null} onChange={(v) => change(name, v)} />
     }
     return (
       <input
@@ -245,6 +264,12 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
     <form className="analysis" onSubmit={(e) => { e.preventDefault(); void run() }}>
       <h2>{analysis.title}</h2>
       <p>{analysis.description}</p>
+      {removed.length > 0 && (
+        <p role="note" className="notes">
+          {removed.join(', ')} {removed.length === 1 ? 'was' : 'were'} used for this result, but {removed.length === 1 ? 'is' : 'are'} no
+          longer in the workspace.{!samples.length && ' Choose which samples to use now.'}
+        </p>
+      )}
       <div className="fields">
         {visible.map(([name, field]) => (
           <div key={name} className={field.widget && LISTS.has(field.widget) ? 'field wide' : 'field'}>
@@ -255,6 +280,10 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
                 <h3>{field.title ?? name}</h3>
                 {control(name, field)}
               </>
+            )}
+            {field.widget === 'channels' && available.mixed.length > 0 && <p className="hint">{mixedNote(available.mixed)}</p>}
+            {missingFrom(field, chosen[name], available, project).length > 0 && (
+              <p className="hint">No longer available: {missingFrom(field, chosen[name], available, project).join(', ')}</p>
             )}
             {field.description && <p className="hint">{field.description}</p>}
           </div>
@@ -276,6 +305,19 @@ const LISTS = new Set(['samples', 'cell_types', 'channels', 'surfaces', 'drawing
 
 const regionRows = (model?: Project['models'][number]): Row[] =>
   model?.names.map((name, i) => ({ name, regions: String(i + 1), colour: model.colours[i] })) ?? []
+
+/** Text that is not a number is kept as NaN, perhaps as a weight inside a list. */
+const hasWrongNumber = (value: unknown): boolean =>
+  Number.isNaN(value) || (typeof value === 'object' && value !== null && Object.values(value).some(hasWrongNumber))
+
+/** Choices in a list that no longer exist, by name. */
+function missingFrom(field: Field, value: unknown, available: ReturnType<typeof shared>, project: Project): string[] {
+  const names = (list: unknown) => ((list ?? []) as (string | { name?: string; path?: string[] })[])
+    .map((item) => (typeof item === 'string' ? item : item.name ?? key(item.path ?? [])))
+  if (!field.widget || !['cell_types', 'channels', 'surfaces', 'drawings', 'models'].includes(field.widget)) return []
+  const left = names(clean(field, value, available, project))
+  return names(value).filter((name) => !left.includes(name))
+}
 
 /** Leave out choices that no longer exist, such as a cell type that was renamed. */
 function clean(field: Field, value: unknown, available: ReturnType<typeof shared>, project: Project, model?: Model): unknown {

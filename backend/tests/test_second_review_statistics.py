@@ -7,12 +7,14 @@ from typing import Any
 import numpy as np
 import pytest
 from scipy import stats
+from sklearn.cluster import DBSCAN
 from test_out_of_date import App
 
 from cytomap.analyses import plots
 from cytomap.analyses.base import CellType
 from cytomap.analyses.common import cell_type_groups
 from cytomap.analyses.statistics import smooth_rows
+from cytomap.core import clustering
 from cytomap.core.model import Model
 from cytomap.core.sample import Neighbourhoods, Sample
 
@@ -407,3 +409,130 @@ def test_types_with_the_same_last_name_are_told_apart() -> None:
     paths = [("T", "On"), ("B", "On"), ("B", "Off")]
     grouped = cell_type_groups([CellType(path=list(p), group=1) for p in paths])
     assert grouped[0][0] == "T/On and B/On and Off"
+
+
+# Checks of the fixes
+
+
+def test_region_reports_do_not_divide_by_rounding_errors_or_negatives() -> None:
+    v = np.repeat([0.1, 0.2], 3)
+    channels = {"Centred": v - v.mean(), "Negative": -v, "Absent": 0 * v, "Good": v}
+    app = App(cells(gates={"T": [1] * 6, "None": [0] * 6}, **channels))
+    divide(app, np.repeat([1, 2], 3))
+    result = app.ok("regions.statistics", model="R", channels=named(*channels))
+    fold, fraction = table(result, "Fold change"), table(result, "Fraction of maximum")
+    for row in range(3):
+        assert fold["rows"][row][1:] == [None, None]
+    assert fold["rows"][3][1:] == pytest.approx([2 / 3, 4 / 3])
+    assert fraction["rows"][0][1:] == pytest.approx([-1, 1])
+    assert fraction["rows"][1][1:] == fraction["rows"][2][1:] == [None, None]
+    assert fraction["rows"][3][1:] == pytest.approx([0.5, 1])
+    notes = " ".join(result["notes"])
+    assert "Fold change is blank for Centred, Negative, Absent," in notes
+    assert "Fraction of maximum is blank for Negative, Absent," in notes
+    enriched = app.ok("manage.enriched", model="R")
+    assert any("blank for None," in note for note in enriched["notes"])
+
+
+def test_averages_that_are_only_rounding_errors_are_not_compared() -> None:
+    # Each region averages to about 0, so only the size of the rows shows that this is rounding.
+    values = np.array([0.1, 0.2, -0.3, 0.7, -0.1, -0.6])
+    app = App(cells(M=values))
+    divide(app, np.repeat([1, 2], 3))
+    result = app.ok("regions.statistics", model="R", channels=named("M"))
+    assert table(result, "Fold change")["rows"][0][1:] == [None, None]
+    assert table(result, "Fraction of maximum")["rows"][0][1:] == [None, None]
+
+
+@pytest.mark.parametrize("how", ["Fraction of maximum", "Fold change from mean"])
+def test_a_marker_that_is_absent_is_blank_not_zero(how: str) -> None:
+    app = App(
+        cells("One", {"T": [1, 1]}, M=[0, 0], X=[0, 1]),
+        cells("Two", {"T": [1, 1]}, M=[1, 3], X=[0, 1]),
+    )
+    options = {"cell_types": kinds("T"), "channels": named("M"), "values": how}
+    result = app.ok("statistics.compare", **options)
+    means = column(result["tables"][0], "Mean")
+    assert means[0] is None and means[1] > 0
+    assert any("M in One is 0 everywhere" in note for note in result["notes"])
+    heatmap = app.ok("statistics.cell_heatmap", **options)
+    assert column(heatmap["tables"][0], "M") == [None]
+    # Over both samples together, 0 is a real fraction of something.
+    whole = app.ok("statistics.compare", **options, normalise_per="Dataset")
+    assert column(whole["tables"][0], "Mean")[0] == 0
+
+
+def test_positivity_is_not_put_on_a_log_scale() -> None:
+    sample = cells(gates={"T": [1] * 5 + [0] * 5, "B": [0] * 5 + [1] * 5}, V=[0] * 4 + [2] * 6)
+    options = {"cell_types": kinds("T", "B"), "channels": named("V"), "values": "More than 1"}
+    app = App(sample)
+    result = app.ok("statistics.cell_heatmap", scale="Log", **options)
+    assert column(result["tables"][0], "V") == pytest.approx([0.2, 1])
+    assert any("log scale was not used" in note for note in result["notes"])
+    divide(app, np.repeat([1, 2], 5))
+    regions = app.ok(
+        "regions.heatmap", model="R", cell_types=kinds("T"), counts="Present or absent"
+    )
+    trace = regions["figures"][0]["data"][0]
+    assert trace["colorbar"]["title"]["text"] == "Present or absent" and None not in trace["z"][0]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_dbscan_with_many_identical_rows_matches_scikit_learn(seed: int) -> None:
+    random = np.random.default_rng(seed)
+    rows = random.integers(-8, 9, (600, 1 + seed % 3)) * 0.5
+    rows[random.random(600) < 0.4] = 0
+    rows[random.random(600) < 0.1] *= -1  # Makes some zeros negative.
+    for reach, points in ((0.4, 5), (0.5, 12), (0.8, 30)):
+        expected = DBSCAN(eps=reach, min_samples=points).fit(rows)
+        if expected.labels_.max() < 0:
+            continue
+        found = clustering.dbscan(rows, reach, points)
+        core = expected.core_sample_indices_
+        np.testing.assert_array_equal(found.labels[core], expected.labels_[core])
+        np.testing.assert_array_equal(found.labels, expected.labels_)
+
+
+def test_dbscan_can_use_a_marker_that_most_cells_lack(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clustering, "MOST_PAIRS", 100_000)
+    values = np.concatenate([np.zeros(5000), np.arange(1, 101)])[:, None]
+    found = clustering.dbscan(values, 1e-8, 5)
+    assert found.n_clusters == 1 and (found.labels == np.repeat([0, -1], [5000, 100])).all()
+
+
+def embedded() -> tuple[App, Sample, dict[str, Any]]:
+    random = np.random.default_rng(0)
+    x, y, a, b = random.random((4, 150)) * 40
+    sample = cells(X=x, Y=y, A=a, B=b)
+    app = App(sample)
+    app.ok("neighbourhoods.neighbourhoods", radius=10)
+    app.ok("neighbourhoods.neighbourhoods", radius=10, method="Centred on cells")
+    return app, sample, {"channels": named("A", "B"), "method": "Principal components", "name": "P"}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "clash"),
+    [
+        ("cells", "raster", "channel of the cells"),
+        ("raster", "cells", "neighbourhoods"),
+        ("raster", "cell", "neighbourhoods"),
+    ],
+)
+def test_embeddings_do_not_share_a_name(first: str, second: str, clash: str) -> None:
+    app, sample, options = embedded()
+    app.ok("embeddings.reduce", data=first, **options)
+    kept = sample.table(first).channels["P 1"].copy()  # type: ignore[arg-type]
+    refused = app.run("embeddings.reduce", data=second, **options)
+    assert refused["status"] == "failed"
+    assert "P 1" in refused["message"] and clash in refused["message"]
+    np.testing.assert_array_equal(sample.table(first).channels["P 1"], kept)  # type: ignore[arg-type]
+    app.ok("embeddings.reduce", data=first, **options)  # The same analysis can run again.
+
+
+@pytest.mark.parametrize("data", ["cells", "raster"])
+def test_embeddings_check_both_names_before_saving_either(data: Any) -> None:
+    app, sample, options = embedded()
+    sample.neighbourhoods["cell"].labels["P 2"] = np.ones(150, dtype=np.int32)
+    refused = app.run("embeddings.reduce", data=data, **options)
+    assert refused["status"] == "failed" and "P 2 for regions" in refused["message"]
+    assert "P 1" not in sample.table(data).channels

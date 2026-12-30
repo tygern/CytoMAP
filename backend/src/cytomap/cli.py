@@ -33,7 +33,7 @@ def open_path(project: Project, path: Path) -> list[str]:
     """Returns anything the user should know."""
     notes: list[str] = []
     if path.suffix.lower() == SUFFIX:
-        project.open(path)
+        notes = project.open(path)
     elif path.suffix.lower() == ".wsp":
         samples, notes = flowjo.load_workspace(path)
         project.add(samples)

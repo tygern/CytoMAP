@@ -139,10 +139,10 @@ def prepare(
         gate_values = _columns(sample, counted, list(gates), "cell type", len(table))
         read = table.column
         if isinstance(table, Neighbourhoods):
-            # MATLAB's slow scan normalised averages, so do the same unless a total is needed.
-            summed = not table.averaged or as_counts in _NEED_TOTALS
-            average = intensities == IntensityNormalisation.AVERAGE or not summed
-            read = table.average if average else table.total
+            if intensities == IntensityNormalisation.AVERAGE:
+                read = table.average
+            elif not table.averaged or as_counts in _NEED_TOTALS:
+                read = table.total  # Otherwise repeat MATLAB, whose slow scan had averages.
         columns = {name: read(name) for name in table.column_names() if name in channels}
         channel_values = _columns(sample, columns, list(channels), "channel", len(table))
         keep = np.ones(len(table), dtype=np.bool_)
@@ -153,6 +153,8 @@ def prepare(
                 keep = np.any(gate_values != 0, axis=1)
             if channels and data != "cells":
                 measured = np.isfinite(channel_values).any(axis=1)
+                if isinstance(table, Neighbourhoods):
+                    measured &= table.counts > 0  # Empty space is not a kind of tissue.
                 keep = keep | measured if gates else measured
         info = _size_info(sample, table, needs_size, progress)[keep]
         gate_values, channel_values = gate_values[keep], channel_values[keep]
@@ -171,6 +173,7 @@ def prepare(
 
     gate_values, channel_values = np.concatenate(gate_parts), np.concatenate(channel_parts)
     info = np.concatenate(info_parts)
+    _check_dimensions(samples, data, counts if gates else None, as_counts if channels else None)
     if not per_sample and len(gate_values):
         if scaling is None:
             scaling = {
@@ -208,10 +211,27 @@ def prepare(
     )
 
 
-def needs_scaling(counts: Normalisation, intensities: IntensityNormalisation) -> bool:
-    """Whether normalising depends on which rows are normalised together."""
+def _check_dimensions(samples: Sequence[Sample], data: DataType, *used: object) -> None:
+    """Cells in each mm2 and in each mm3 are different kinds of number."""
+    densities = (Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY)
+    if data == "cells" or not any(how in densities for how in used):
+        return
+    flat = {s.name: s.neighbourhoods[data].flat for s in samples}
+    if len(set(flat.values())) > 1:
+        names = ", ".join(name for name, is_flat in flat.items() if is_flat)
+        raise ValueError(
+            f"{names} has no depth, so its densities are for areas while the others are for "
+            "volumes. Use samples of one kind, or normalise another way"
+        )
+
+
+def needs_scaling(counts: Normalisation | None, intensities: IntensityNormalisation | None) -> bool:
+    """Whether normalising depends on which rows are normalised together.
+
+    Give None for whichever of cell types and channels are not used.
+    """
     together = (*_TOGETHER, Normalisation.COMPOSITION_AND_DENSITY)
-    return counts in together or _AS_COUNTS[intensities] in together
+    return counts in together or (intensities is not None and _AS_COUNTS[intensities] in together)
 
 
 def normalise(

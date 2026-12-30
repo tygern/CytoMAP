@@ -120,17 +120,18 @@ export const removeSurface = (id: number, name: string) =>
   project(send('DELETE', `/api/samples/${id}/surfaces/${encode(name)}`))
 export const editSurface = (id: number, name: string, change: Schemas['SurfaceChange']) =>
   project(send('PATCH', `/api/samples/${id}/surfaces/${encode(name)}`, change))
+/** With the revision it was drawn on, so that the server can refuse if things have moved on. */
 export const saveGate = (gate: NewGate) => project(post('/api/gates', gate))
-export const renameGate = (samples: number[], path: string[], name: string) =>
-  project(post('/api/gates/rename', { samples, path, name }))
-export const removeGate = (samples: number[], path: string[]) =>
-  project(post('/api/gates/remove', { samples, path }))
+export const renameGate = (samples: number[], path: string[], name: string, revision: number) =>
+  project(post('/api/gates/rename', { samples, path, name, revision }))
+export const removeGate = (samples: number[], path: string[], revision: number) =>
+  project(post('/api/gates/remove', { samples, path, revision }))
 export const editChannel = (body: Schemas['ChannelRequest']) =>
   project(post('/api/channels', body))
 export const removeModel = (name: string) =>
   project(send('DELETE', `/api/models/${encode(name)}`))
 export const importModels = (path: string) => project(post('/api/models/import', { path }))
-export const saveDrawing = (name: string, drawing: Drawing) =>
+export const saveDrawing = (name: string, drawing: Schemas['DrawingChange']) =>
   project(send('PUT', `/api/drawings/${encode(name)}`, drawing))
 export const removeDrawing = (name: string) =>
   project(send('DELETE', `/api/drawings/${encode(name)}`))

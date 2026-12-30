@@ -1,7 +1,7 @@
 """The samples currently open, and where they were last saved."""
 
 import copy
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -111,7 +111,7 @@ class Project:
             self.samples, self.models, self.drawings = samples, draft.models, draft.drawings
             if changed or draft.added:
                 self.changed()
-            self.add([copy_columns(sample) for sample in draft.added])
+            self.add(draft.added)
 
     def view(self, sample_id: int) -> Sample | None:
         """A copy for drawing, so that a change made meanwhile is seen as a whole or not at all."""
@@ -152,10 +152,16 @@ class Project:
             self.path, self._on_disk = path, workspace.fingerprint(path)
             self.unsaved = False
 
-    def open(self, path: Path) -> None:
+    def open(
+        self, path: Path, check: Callable[["Project"], object] = lambda new: None
+    ) -> list[str]:
+        """``check`` may refuse the new contents before they take the place of the old ones.
+
+        Returns notes about results that were brought up to date.
+        """
         on_disk = workspace.fingerprint(path)
         contents = workspace.load(path)
-        new = Project(contents.samples)
+        new = _checked(contents, check, path)
         with self.lock:
             first = self._next_id
             self.samples = {first + key: sample for key, sample in new.samples.items()}
@@ -165,10 +171,15 @@ class Project:
             self.changed()
             self._opened_at = self.revision
             self.unsaved = False
+        return _update_notes(path, [*contents.notes, *contents.model_notes])
 
-    def combine(self, path: Path) -> list[str]:
+    def combine(
+        self, path: Path, check: Callable[["Project"], object] = lambda new: None
+    ) -> list[str]:
         """Add everything in another workspace, renaming whatever would clash. Returns notes."""
         contents = workspace.load(path)
+        _checked(contents, check, path)
+        updated = _update_notes(path, [*contents.notes, *contents.model_notes])
         with self.lock:
             models, notes = self._renamed(contents)
             drawings = dict(self.drawings)
@@ -177,17 +188,20 @@ class Project:
             self.models, self.drawings = self.models | models, drawings
             self.changed()
             self.add(contents.samples)
-        return notes
+        return [*updated, *notes]
 
-    def import_models(self, path: str) -> list[str]:
-        """Add the regions saved in another workspace, ready to use on these samples."""
+    def import_models(self, path: str) -> tuple[list[str], list[str]]:
+        """Add the regions saved in another workspace, ready to use on these samples.
+
+        Returns their names and any notes.
+        """
         contents = workspace.load(Path(path))
         with self.lock:
-            models, _ = self._renamed(contents)
+            models, notes = self._renamed(contents)
             self.models = self.models | models
             if models:
                 self.changed()
-        return list(models)
+        return list(models), [*_update_notes(Path(path), contents.model_notes), *notes]
 
     def _renamed(self, contents: workspace.Contents) -> tuple[dict[str, Model], list[str]]:
         """Give incoming regions names that nothing else has, wherever those names are used."""
@@ -206,7 +220,7 @@ class Project:
                 table.labels = {names.get(name, name): v for name, v in table.labels.items()}
         for model in incoming.values():
             model.name = names[model.name]
-            for key in ("within", "made_from"):
+            for key in ("within", "within_model", "made_from"):
                 used = model.options.get(key)
                 if isinstance(used, str):
                     model.options[key] = names.get(used, used)
@@ -214,6 +228,25 @@ class Project:
                     model.options[key] = [names.get(name, name) for name in used]
         notes = [f"{old} was added as {new}" for old, new in names.items() if old != new]
         return {model.name: model for model in incoming.values()}, notes
+
+
+def _checked(
+    contents: workspace.Contents, check: Callable[[Project], object], path: Path
+) -> Project:
+    new = Project(contents.samples)
+    new.models, new.drawings = contents.models, contents.drawings
+    try:
+        check(new)
+    except ValueError as error:
+        raise ValueError(f"{path.name} is damaged or is not a CytoMAP workspace") from error
+    return new
+
+
+def _update_notes(path: Path, notes: list[str]) -> list[str]:
+    if not notes:
+        return []
+    start = f"{path.name} was saved by an earlier version, so some results were brought up to date"
+    return [f"{start}. The file itself is unchanged until you save", *notes]
 
 
 def check_draft(draft: Draft) -> None:
@@ -227,6 +260,9 @@ def check_draft(draft: Draft) -> None:
     for sample in draft.added:
         if missing := [axis for axis in AXES if axis not in sample.channels]:
             raise ValueError(f"{sample.name} has no {', '.join(missing)}")
+    workspace.check([*draft.samples.values(), *draft.added], draft.models, draft.drawings)
+    # Extensions may go on using what they added, so keep a copy.
+    draft.added = [copy_columns(sample) for sample in draft.added]
 
 
 def _copy_model(model: Model) -> Model:

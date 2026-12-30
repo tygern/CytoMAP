@@ -180,13 +180,18 @@ class GateCount(BaseModel):
     total: int
 
 
-class NewGate(PolygonGate):
+class Edit(BaseModel):
+    revision: int | None = None
+    """The project's revision on screen. The change is refused if anything has changed since."""
+
+
+class NewGate(PolygonGate, Edit):
     samples: list[int]
     name: str
     replace: bool = False
 
 
-class GateRequest(BaseModel):
+class GateRequest(Edit):
     samples: list[int]
     path: list[str]
 
@@ -195,7 +200,7 @@ class RenameGate(GateRequest):
     name: str
 
 
-class ChannelRequest(BaseModel):
+class ChannelRequest(Edit):
     samples: list[int]
     data: DataType = "cells"
     name: str
@@ -203,7 +208,7 @@ class ChannelRequest(BaseModel):
     """Leave out to delete the channel."""
 
 
-class SampleChange(BaseModel):
+class SampleChange(Edit):
     name: str | None = None
     group: int | None = None
     annotation: float | None = None
@@ -211,9 +216,13 @@ class SampleChange(BaseModel):
     """Micrometres in one unit of the positions."""
 
 
-class SurfaceChange(BaseModel):
+class SurfaceChange(Edit):
     colour: str = Field(pattern="^(#[0-9a-fA-F]{6})?$")
     opacity: float = Field(ge=0, le=1)
+
+
+class DrawingChange(DrawingInfo, Edit):
+    pass
 
 
 class PointsRequest(BaseModel):

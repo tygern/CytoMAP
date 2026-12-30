@@ -137,19 +137,22 @@ def _find_files(path: Path, entries: dict[str, _Entry], notes: list[str]) -> lis
         names = dict.fromkeys(n.lower() for n in (entry.file_name, name) if n)
         named.update(names)
         alike = [file for n in names for file in nearby.get(n, [])]
-        referred = _referred(path.parent, entry)
-        if referred is None and not alike:
+        exact = entry.stored_at if entry.stored_at and entry.stored_at.is_file() else None
+        if moved := _moved(path.parent, entry):
+            alike.insert(0, moved)
+        if exact is None and not alike:
             continue
-        file = referred or alike[0]
-        if others := [other for other in alike if not _same_contents(file, other)]:
-            if referred is None:
+        file = exact or alike[0]
+        others = [other for other in dict.fromkeys(alike) if not _same_contents(file, other)]
+        if others:
+            if exact is None:
                 raise ValueError(
                     f"{name} could be any of these files, which are different: "
                     f"{', '.join(str(f.relative_to(path.parent)) for f in (file, *others))}. "
                     f"Keep only the right one near {path.name}"
                 )
             notes.append(
-                f"{name}: used {referred}, which {path.name} refers to, and not "
+                f"{name}: used {exact}, which {path.name} refers to, and not "
                 f"{', '.join(str(f.relative_to(path.parent)) for f in others)}, which is different"
             )
         if data := _read_fcs(file, name, notes):
@@ -174,12 +177,10 @@ def _find_files(path: Path, entries: dict[str, _Entry], notes: list[str]) -> lis
     return list(found.values())
 
 
-def _referred(folder: Path, entry: _Entry) -> Path | None:
-    """Where the workspace says the file is, or the same place within a folder that has moved."""
+def _moved(folder: Path, entry: _Entry) -> Path | None:
+    """The same place within a folder that has moved, which could be some other study's."""
     if entry.stored_at is None:
         return None
-    if entry.stored_at.is_file():
-        return entry.stored_at
     parts = [part for part in entry.stored_at.parts if part not in (entry.stored_at.anchor, "..")]
     for start in range(len(parts) - 1):
         if (file := folder.joinpath(*parts[start:])).is_file():

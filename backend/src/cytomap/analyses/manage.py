@@ -33,9 +33,17 @@ from cytomap.analyses.common import (
     chosen_regions,
     members,
     new_name,
+    undefined_note,
 )
 from cytomap.analyses.spatial import OptionalModel, add_cells
-from cytomap.core.editing import merge, set_channel, set_gate, subset
+from cytomap.core.editing import (
+    lasting_labels,
+    merge,
+    set_channel,
+    set_gate,
+    set_neighbourhoods,
+    subset,
+)
 from cytomap.core.equations import evaluate, names_in
 from cytomap.core.neighbourhoods import fill_missing
 from cytomap.core.progress import Progress
@@ -106,7 +114,8 @@ def equation(context: Context, options: EquationOptions) -> Result:
     median, std and sum. If a cell type and a channel are both called CD3, write [CD3 (cell type)]
     or [CD3 (channel)]. In neighbourhoods, a cell type is its number of cells, [CD3 (average)] is a
     channel's average over the cells that have a value, and [CD3] or [CD3 (total)] is its total.
-    Results that are not defined, such as from dividing by zero, are left blank.
+    Results that are not defined, such as from dividing by zero, are left blank, and so is anything
+    worked out from a blank value. Only min, max, mean, median, std and sum leave blanks out.
     """
     name = new_name(options.name, ())
     if name in (*AXES, CELL_COUNT):
@@ -140,49 +149,72 @@ def equation(context: Context, options: EquationOptions) -> Result:
     return Result(tables=[DataTable("New channel", columns_shown, rows)], notes=notes, changed=True)
 
 
-def _values_of(sample: Sample, table: Table, item: str, progress: Progress) -> np.ndarray:
-    """What a name in an equation stands for in every row."""
-    channels = {*sample.channels, *table.column_names()}
-    average = False
-    for mark in (AVERAGE_MARK, TOTAL_MARK):
-        plain = item.removesuffix(mark)
-        plain = plain if plain in channels else plain.removesuffix(CHANNEL_MARK)
-        if item.endswith(mark) and item not in channels and plain in channels:
-            if not isinstance(table, Neighbourhoods):
-                raise ValueError(f"Cells have only one value each, so write [{plain}]")
-            item, average = plain, mark == AVERAGE_MARK
-            found: str | GatePath = plain
-            break
-    else:
-        found = find_column(sample, table, item)
-    if isinstance(table, Neighbourhoods):
-        paths, names = ([found], []) if isinstance(found, tuple) else ([], [found])
-        fill_missing(sample, table, paths, names, progress)
-    if isinstance(found, tuple):
-        return table.gates[found].astype(np.float64)
-    if isinstance(table, Neighbourhoods):
-        return table.average(found) if average else table.total(found)
-    return table.column(found)
+type Meaning = tuple[Literal["type"], GatePath] | tuple[Literal["average", "total"], str]
 
 
-def find_column(sample: Sample, table: Table, name: str) -> str | GatePath:
-    """The channel or cell type meant by a name in an equation."""
+def meanings(sample: Sample, table: Table, item: str) -> list[Meaning]:
+    """Everything that a name in an equation could stand for."""
     channels = {*sample.channels, *table.column_names()}
     types = {"/".join(path): path for path in sample.gates}
-    if name in channels and name in types:
-        raise ValueError(
-            f"{sample.name} has both a channel and a cell type called {name}. "
-            f"Write [{name}{CHANNEL_MARK}] or [{name}{TYPE_MARK}]"
-        )
-    if name in channels:
-        return name
-    if name in types:
-        return types[name]
-    if (plain := name.removesuffix(TYPE_MARK)) != name and plain in types:
-        return types[plain]
-    if (plain := name.removesuffix(CHANNEL_MARK)) != name and plain in channels:
-        return plain
-    raise ValueError(f"{sample.name} has no channel or cell type called {name}")
+    found: list[Meaning] = []
+
+    def channel(name: str, how: Literal["average", "total"]) -> None:
+        if name in channels:
+            own = not isinstance(table, Neighbourhoods) or name in table.own or name in AXES
+            found.append(("total" if own else how, name))
+
+    channel(item, "total")
+    if item in types:
+        found.append(("type", types[item]))
+    if (plain := item.removesuffix(TYPE_MARK)) != item and plain in types:
+        found.append(("type", types[plain]))
+    if (plain := item.removesuffix(CHANNEL_MARK)) != item:
+        channel(plain, "total")
+    how: Literal["average", "total"]
+    for mark, how in ((AVERAGE_MARK, "average"), (TOTAL_MARK, "total")):
+        if isinstance(table, Neighbourhoods) and (plain := item.removesuffix(mark)) != item:
+            channel(plain, how)
+            if (inner := plain.removesuffix(CHANNEL_MARK)) != plain:
+                channel(inner, how)
+    return list(dict.fromkeys(found))
+
+
+def _how_to_write(sample: Sample, table: Table, meant: Meaning) -> str:
+    kind, name = meant
+    plain = "/".join(name) if isinstance(name, tuple) else name
+    marks = {
+        "type": ("", TYPE_MARK),
+        "total": ("", CHANNEL_MARK, TOTAL_MARK, CHANNEL_MARK + TOTAL_MARK),
+        "average": (AVERAGE_MARK, CHANNEL_MARK + AVERAGE_MARK),
+    }[kind]
+    what = {"type": "cell type", "total": "channel", "average": "average of the channel"}[kind]
+    for mark in marks:
+        if meanings(sample, table, plain + mark) == [meant]:
+            return f"write [{plain}{mark}] for the {what} {plain}"
+    return f"rename the {what} {plain} to use that"
+
+
+def _values_of(sample: Sample, table: Table, item: str, progress: Progress) -> np.ndarray:
+    """What a name in an equation stands for in every row."""
+    found = meanings(sample, table, item)
+    if len(found) > 1:
+        ways = " or ".join(_how_to_write(sample, table, meant) for meant in found)
+        raise ValueError(f"In {sample.name}, [{item}] could mean several things: {ways}")
+    if not found:
+        for mark in (AVERAGE_MARK, TOTAL_MARK):
+            plain = item.removesuffix(mark).removesuffix(CHANNEL_MARK)
+            if item.endswith(mark) and plain in sample.channels:
+                raise ValueError(f"Cells have only one value each, so write [{plain}]")
+        raise ValueError(f"{sample.name} has no channel or cell type called {item}")
+    [(kind, name)] = found
+    if isinstance(table, Neighbourhoods):
+        paths, names = ([name], []) if isinstance(name, tuple) else ([], [name])
+        fill_missing(sample, table, paths, names, progress)
+    if isinstance(name, tuple):
+        return table.gates[name].astype(np.float64)
+    if isinstance(table, Neighbourhoods):
+        return table.average(name) if kind == "average" else table.total(name)
+    return table.column(name)
 
 
 def lost_outlines(sample: Sample, gates: list[str]) -> list[str]:
@@ -226,16 +258,30 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     )
     given = pd.DataFrame({k: incoming[c].round(6) for k, c in zip(keys, shared, strict=True)})
     given = given.drop_duplicates()
-    pairs = known.assign(cell=known.index).merge(given.assign(row=given.index), on=keys)
+    known["cell"], given["row"] = known.index, given.index
+    pairs = known.merge(given, on=keys)[["cell", "row"]]
+    # A blank is unknown, and may have been filled when the sample was imported. So it does not make
+    # a cell different, as long as everything known about both agrees.
+    axes = [k for k, c in zip(keys, shared, strict=True) if c in AXES]
+    values = [k for k in keys if k not in axes]
+    unmatched = given[~given["row"].isin(pairs["row"])]
+    if len(unmatched) and values:
+        near = known.merge(unmatched, on=axes, suffixes=("", " given"))
+        agrees = np.ones(len(near), dtype=np.bool_)
+        for key in values:
+            a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
+            agrees &= (a == b) | np.isnan(a) | np.isnan(b)
+        pairs = pd.concat([pairs, near.loc[agrees, ["cell", "row"]]], ignore_index=True)
     place, rows = pairs["cell"].to_numpy(), pairs["row"].to_numpy()
-    fresh = np.setdiff1d(given.index.to_numpy(), rows)
+    fresh = np.setdiff1d(given["row"].to_numpy(), rows)
     alike = pairs.assign(z=sample.channels["Z"][place]).groupby("row")
     if "Z" not in shared and (alike["z"].nunique() > 1).any():
         raise ValueError(
             "The file has no Z positions, and some of its cells are above others in the sample, so "
             "CytoMAP cannot tell which are meant. Add a Z column to the file"
         )
-    if len(shared) < len(sample.channels) and (several := int((alike.size() > 1).sum())):
+    guessed = len(shared) < len(sample.channels) or (len(unmatched) and len(values))
+    if guessed and (several := int((alike.size() > 1).sum())):
         notes.append(
             f"{several:,} cells in the file could each be one of several cells in the same place, "
             "and all of those were marked"
@@ -283,10 +329,14 @@ def new_sample(context: Context, options: NewSampleOptions) -> Result:
     if not options.cell_types:
         raise ValueError("Choose at least one cell type")
     name = new_name(options.name, ())
-    parts = [
-        subset(s, members(s, options.cell_types), name) for s in context.choose(options.samples)
-    ]
+    samples = context.choose(options.samples)
+    parts = [subset(s, members(s, options.cell_types), name) for s in samples]
     made, notes = merge(parts, name) if len(parts) > 1 else (parts[0], [])
+    if lost := {n for s in samples for n in s.labels.keys() - lasting_labels(s).keys()}:
+        notes.append(
+            f"Left out regions of neighbourhoods: {', '.join(sorted(lost))}. Make "
+            "neighbourhoods in the new sample to find its regions"
+        )
     if not len(made):
         raise ValueError("There are no cells of these types")
     context.add_samples([made])
@@ -375,7 +425,8 @@ def move(context: Context, options: MoveOptions) -> Result:
         ]
         if gone:
             result.notes.append(f"The {' and '.join(gone)} of {sample.name} were cleared")
-        sample.neighbourhoods, sample.surfaces = {}, {}
+        result.notes += clear_neighbourhoods(sample)
+        sample.surfaces = {}
     return result
 
 
@@ -389,7 +440,7 @@ def remove_unclassified(context: Context, options: RemoveCellsOptions) -> Result
 
     Neighbourhoods are cleared, since they would no longer match.
     """
-    rows = []
+    rows, notes = [], []
     for sample in context.choose(options.samples):
         if not sample.gates:
             raise ValueError(f"{sample.name} has no cell types, so every cell would be deleted")
@@ -397,10 +448,25 @@ def remove_unclassified(context: Context, options: RemoveCellsOptions) -> Result
         if not kept.any():
             raise ValueError(f"Every cell in {sample.name} would be deleted")
         rows.append([sample.name, int((~kept).sum()), int(kept.sum())])
+        notes += clear_neighbourhoods(sample)
         smaller = subset(sample, kept, sample.name)
         sample.channels, sample.gates = smaller.channels, smaller.gates
-        sample.labels, sample.neighbourhoods = smaller.labels, {}
-    return Result(tables=[DataTable("Cells", ["Sample", "Deleted", "Kept"], rows)], changed=True)
+        sample.labels = smaller.labels
+    table = DataTable("Cells", ["Sample", "Deleted", "Kept"], rows)
+    return Result(tables=[table], notes=notes, changed=True)
+
+
+def clear_neighbourhoods(sample: Sample) -> list[str]:
+    """Returns a note if cells lost regions that they got from the neighbourhoods."""
+    lost = sample.labels.keys() - lasting_labels(sample).keys()
+    for scan in list(sample.neighbourhoods):
+        set_neighbourhoods(sample, scan, None)
+    if not lost:
+        return []
+    return [
+        f"{sample.name}: the regions {', '.join(sorted(lost))} went with the neighbourhoods that "
+        "they came from"
+    ]
 
 
 class ExportOptions(Options):
@@ -458,7 +524,12 @@ def export(context: Context, options: ExportOptions) -> Result:
         for name in names:
             if name not in table.column_names():
                 raise ValueError(f"{sample.name} has no channel called {name}")
-            if isinstance(table, Neighbourhoods) and name in sample.channels and name not in AXES:
+            if (
+                isinstance(table, Neighbourhoods)
+                and name in sample.channels
+                and name not in AXES
+                and name not in table.own
+            ):
                 if options.channel_values == "Average over the cells":
                     put(f"{name}{AVERAGE_MARK}", table.average(name))
                 else:
@@ -671,4 +742,5 @@ def enriched(context: Context, options: EnrichedOptions) -> Result:
         "Most numerous",
         "Average in each row",
     ]
-    return Result(tables=[DataTable("Composition", heading, rows)], notes=[FOLD_NOTE])
+    undefined = undefined_note("Fold change", averages.fold, ["/".join(p) for p in paths])
+    return Result(tables=[DataTable("Composition", heading, rows)], notes=[FOLD_NOTE, *undefined])

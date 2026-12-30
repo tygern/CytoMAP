@@ -69,8 +69,10 @@ Neighbourhoods and regions
 - A cell that measures 0 is clustered like any other. MATLAB left such cells out.
 - Cells outside every neighbourhood have no region, and depth is ignored for neighbourhoods that go
   through the whole thickness. MATLAB used the nearest centre in 3D, however far away.
-- Fold change from the mean and fraction of the maximum are refused where the mean or maximum is not
-  above 0.
+- Fold change from the mean and fraction of the maximum are refused, or left blank in reports, where the
+  mean or maximum is not above 0.
+- Densities of flat and thick samples cannot be compared, since one is for areas and the other volumes.
+- Regions of neighbourhoods are not kept in merged samples, or in samples made from some cell types.
 - Region interactions leave out neighbourhoods with no others nearby, and say how many.
 - Merging samples clears the region of overlapping cells that had a different one in each sample.
 - Region interactions leave out region 0 unless asked.
@@ -84,6 +86,7 @@ Statistics
   otherwise rare types look attracted to themselves.
 - Ripley's clustering is two-dimensional and is compared with cells chosen at random from the same
   area. It uses one window for all cell types unless changed. MATLAB had nothing to compare with.
+  There is no comparison for cell types of more than 30,000 cells, which would take too long.
 - Dispersion uses Clark-Evans, corrected for the tissue's edges, and a corrected Eberhardt index.
 - The volume of a thin section is its area times its thickness.
 - Cross-correlation is divided by the number of rows. Confidence regions are chi-square
@@ -117,11 +120,15 @@ Other
   land in different places. They use at most 20,000 rows unless changed; the other rows stay blank.
   PHATE and TSCAN were written for CytoMAP, because the PHATE package's licence (GPL) does not suit
   CytoMAP's (MIT).
-- FlowJo import uses the file that the workspace refers to, or stops and lists them if it is missing
-  and several different files have its name. MATLAB looked beside the workspace first. Samples in no group get their own.
+- FlowJo import uses the file that the workspace refers to, or stops and lists them if it is not in
+  exactly that place and several different files have its name. MATLAB looked beside the workspace first. Samples in no group get their own.
 - CSV rows with different values for the same marker stay separate cells. MATLAB could join them if some
   files did not have that marker.
-- Equation results that are undefined, such as from dividing by zero, are blank.
+- In equations, anything worked out from a blank is blank, including comparisons, and so is dividing by
+  zero. MATLAB gives false and infinity. If a name means two things, add (channel), (cell type),
+  (average) or (total).
+- Opening a workspace from an earlier version brings some results up to date and lists what changed. The
+  file stays as it was until it is saved.
 - Exported neighbourhoods say whether each channel is a total or an average.
 - Saving asks before replacing a file that another program, or another copy of CytoMAP, has changed.
 - Large images are averaged when they are made smaller, so small bright spots fade but do not vanish.

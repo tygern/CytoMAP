@@ -145,7 +145,11 @@ def _rename_axis(sample: Sample, old: str, new: str) -> None:
 def _detach(sample: Sample, channel: str) -> list[str]:
     # A surface keeps its shape, but must not be used with values that it was not drawn on.
     if channel not in AXES:
-        _rename_axis(sample, channel, f"{channel} (earlier)")
+        taken = {*sample.channels, *(axis for s in sample.surfaces.values() for axis in s.axes)}
+        earlier, number = f"{channel} (earlier)", 2
+        while earlier in taken:
+            earlier, number = f"{channel} (earlier {number})", number + 1
+        _rename_axis(sample, channel, earlier)
     gone = [path for path, shape in sample.shapes.items() if channel in shape.axes]
     for path in gone:
         del sample.shapes[path]
@@ -178,13 +182,19 @@ def remove_gate(sample: Sample, gone: GatePath) -> None:
     sample.shapes = {path: shape for path, shape in sample.shapes.items() if kept(path)}
 
 
+def lasting_labels(sample: Sample) -> dict[str, np.ndarray]:
+    """Regions found from the cells themselves, not from neighbourhoods that may be discarded."""
+    from_scans = {name for table in sample.neighbourhoods.values() for name in table.labels}
+    return {name: values for name, values in sample.labels.items() if name not in from_scans}
+
+
 def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
-    """A new sample with only some of the cells."""
+    """A new sample with only some of the cells, and without neighbourhoods or their regions."""
     return Sample(
         name=name,
         channels={k: v[rows] for k, v in sample.channels.items()},
         gates={k: v[rows] for k, v in sample.gates.items()},
-        labels={k: v[rows] for k, v in sample.labels.items()},
+        labels={k: v[rows] for k, v in lasting_labels(sample).items()},
         shapes=dict(sample.shapes),
         group=sample.group,
         annotation=sample.annotation,
@@ -196,12 +206,13 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
     """Put the cells of several samples together. Also returns notes about what was left out."""
 
     def shared(kind: str) -> tuple[list[str], list[str]]:
-        held = [list(getattr(s, kind)) for s in samples]
+        held = [list(lasting_labels(s) if kind == "labels" else getattr(s, kind)) for s in samples]
         kept = [c for c in held[0] if all(c in names for names in held)]
         return kept, sorted({c for names in held for c in names} - set(kept))
 
     if len({s.microns for s in samples}) > 1:
         raise ValueError("The positions in these samples are in different units, so convert them")
+    cleared = {n for s in samples for n in s.labels.keys() - lasting_labels(s).keys()}
     channels, lost_channels = shared("channels")
     labels, lost_labels = shared("labels")
     gates = list(dict.fromkeys(path for s in samples for path in s.gates))
@@ -210,6 +221,11 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         for kind, lost in (("channels", lost_channels), ("regions", lost_labels))
         if lost
     ]
+    if cleared:
+        notes.append(
+            f"Left out regions of neighbourhoods: {', '.join(sorted(cleared))}. Make "
+            "neighbourhoods in the new sample to find its regions"
+        )
     for path in gates:
         if without := [s.name for s in samples if path not in s.gates]:
             notes.append(
@@ -238,6 +254,25 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
     rows["sample"] = np.repeat(np.arange(len(samples)), [len(s) for s in samples])
     rows["turn"] = rows.groupby([*columns, "sample"], sort=False, dropna=False).cumcount()
     cell = rows.groupby([*columns, "turn"], sort=False, dropna=False).ngroup().to_numpy()
+    apart = np.zeros(len(merged), dtype=np.bool_)
+    for channel in lost_channels:
+        # Cells that disagree about anything measured in both samples are different cells.
+        blank = [np.full(len(s), np.nan) for s in samples]
+        found = np.concatenate(
+            [s.channels.get(channel, b) for s, b in zip(samples, blank, strict=True)]
+        )
+        known = np.isfinite(found)
+        low, high = np.full(cell.max() + 1, np.inf), np.full(cell.max() + 1, -np.inf)
+        np.minimum.at(low, cell[known], found[known])
+        np.maximum.at(high, cell[known], found[known])
+        apart |= (high > low)[cell]
+    if apart.any():
+        notes.append(
+            f"{int(apart.sum()):,} cells match others except for channels that were left out, so "
+            "they were kept as different cells"
+        )
+        cell = np.where(apart, cell.max() + 1 + np.arange(len(cell)), cell)
+        cell = np.unique(cell, return_inverse=True)[1]
     first = np.unique(cell, return_index=True)[1]
     if repeated := len(merged) - len(first):
         notes.append(f"{repeated:,} cells were in more than one sample, and were counted once")

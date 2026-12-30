@@ -5,7 +5,6 @@ from typing import Annotated, Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
-from scipy.spatial import cKDTree
 
 from cytomap.analyses import plots
 from cytomap.analyses.base import (
@@ -39,7 +38,14 @@ from cytomap.core.clustering import Algorithm, Criterion
 from cytomap.core.editing import set_neighbourhoods
 from cytomap.core.equations import evaluate, names_in
 from cytomap.core.model import Model
-from cytomap.core.neighbourhoods import Compatibility, cell_centred, raster_scan, thickness_of
+from cytomap.core.neighbourhoods import (
+    Compatibility,
+    cell_centred,
+    cells_beyond,
+    labels_for_cells,
+    raster_scan,
+    thickness_of,
+)
 from cytomap.core.prepare import (
     IntensityNormalisation,
     Normalisation,
@@ -374,33 +380,6 @@ def _store(
     result.tables.append(DataTable("Rows in each region", ["Sample", *model.names, "None"], rows))
 
 
-def labels_for_cells(sample: Sample, table: Neighbourhoods, labels: np.ndarray) -> np.ndarray:
-    """Give each cell the region of the nearest neighbourhood that it is inside.
-
-    Neighbourhoods that go through the whole thickness are at every depth.
-    """
-    known, distance, nearest = _nearest_neighbourhood(sample, table)
-    result = np.zeros(len(sample), dtype=np.int32)
-    result[known] = np.where(np.isfinite(distance), np.append(labels, 0)[nearest], 0)
-    return result
-
-
-def cells_beyond(sample: Sample, table: Neighbourhoods) -> int:
-    """How many cells are outside every neighbourhood."""
-    return int(np.isinf(_nearest_neighbourhood(sample, table)[1]).sum())
-
-
-def _nearest_neighbourhood(
-    sample: Sample, table: Neighbourhoods
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    positions = sample.positions()[:, : table.dimensions]
-    known = np.isfinite(positions).all(axis=1)
-    tree = cKDTree(table.positions()[:, : table.dimensions])
-    limit = table.radius if table.radius > 0 else np.inf
-    distance, nearest = tree.query(positions[known], distance_upper_bound=limit, workers=-1)
-    return known, distance, nearest
-
-
 def region_map(title: str, table: Table, labels: np.ndarray, model: Model) -> Figure:
     """A picture of the regions seen from above."""
     x, y = table.channels["X"], table.channels["Y"]
@@ -466,8 +445,9 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
     settings = {k: v for k, v in model.options.items() if k != "samples"}
     used = ClusterOptions.model_validate(settings | {"samples": options.samples})
     together = used.normalise_per == "Dataset"
-    counts = Normalisation.RAW if used.data == "cells" else used.counts
-    if together and model.scaling is None and needs_scaling(counts, used.intensities):
+    counts = used.counts if used.cell_types and used.data != "cells" else None
+    intensities = used.intensities if used.channels else None
+    if together and model.scaling is None and needs_scaling(counts, intensities):
         raise ValueError(
             f"{model.name} was made by an earlier version, which did not keep how it normalised "
             "the samples together. Find the regions again to use them on more samples"

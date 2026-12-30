@@ -118,9 +118,9 @@ def analysis_routes(
 
     @router.post("/models/import")
     def import_models(request: PathRequest) -> ProjectInfo:
-        added = jobs.exclusively(lambda: project.import_models(request.path))
+        added, notes = jobs.exclusively(lambda: project.import_models(request.path))
         return describe(
-            [f"Added {', '.join(added)}" if added else "That file has no saved regions"]
+            [f"Added {', '.join(added)}" if added else "That file has no saved regions", *notes]
         )
 
     return router

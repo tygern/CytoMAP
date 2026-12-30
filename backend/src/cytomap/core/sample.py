@@ -69,7 +69,8 @@ class Neighbourhoods(Table):
     """Channels worked out for the neighbourhoods themselves, such as from an equation. They are
     neither totals nor averages of a channel that the cells have."""
     averaged: bool = False
-    """Channels hold averages rather than sums, as MATLAB's slow scan did."""
+    """Channels hold averages rather than sums, as MATLAB's slow scan did. It counted cells without
+    a value as 0, so only ``column`` gives what it showed."""
     effective_size: NDArray[np.float64] | None = None
     """Size of the part inside the tissue. Slow to work out, so filled in when first needed."""
 
@@ -88,19 +89,15 @@ class Neighbourhoods(Table):
         """
         if name in AXES or name in self.own or name not in self.channels:
             return self.column(name)
-        cells = self.known(name)
-        if self.averaged:
-            return np.where(cells > 0, self.channels[name], np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(cells > 0, self.channels[name] / cells, np.nan)
+            return self.total(name) / self.known(name)
 
     def total(self, name: str) -> NDArray[np.float64]:
         """A channel added up over the cells. Blank where none has a value."""
         if name in AXES or name in self.own or name not in self.channels:
             return self.column(name)
-        cells = self.known(name)
-        values = self.channels[name] * cells if self.averaged else self.channels[name]
-        return np.where(cells > 0, values, np.nan)
+        values = self.channels[name] * self.counts if self.averaged else self.channels[name]
+        return np.where(self.known(name) > 0, values, np.nan)
 
     def known(self, name: str) -> NDArray[np.int64]:
         """How many cells in each neighbourhood have a value for a channel."""

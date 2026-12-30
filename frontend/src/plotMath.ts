@@ -34,6 +34,48 @@ export function fromPlot(scale: Scale, position: number): number {
   return settings.log ? 10 ** value : value
 }
 
+/** Draw a closed outline whose edges are straight in the units of the data. On a log axis they become curves, and
+ * whatever is at zero or less has no place, so there may be several separate pieces. */
+export function curvedPieces(corners: number[][], scales: Scale[]): number[][][] {
+  // Stop far enough outside the plot that nobody sees the ends.
+  const lowest = scales.map(({ low, high, settings }) => (settings.log ? 10 ** (2 * low - high) : -Infinity))
+  const pieces: number[][][] = []
+  let joined = false
+  corners.forEach((from, i) => {
+    const to = corners[(i + 1) % corners.length]
+    let [start, end] = [0, 1]
+    lowest.forEach((limit, axis) => {
+      const [a, b] = [from[axis], to[axis]]
+      if (a < limit && b < limit) end = -1
+      else if (a < limit) start = Math.max(start, (limit - a) / (b - a))
+      else if (b < limit) end = Math.min(end, (limit - a) / (b - a))
+    })
+    if (start >= end) {
+      joined = false
+      return
+    }
+    const place = (t: number) => scales.map((scale, axis) =>
+      toPlot(scale, Math.max(lowest[axis], from[axis] + (to[axis] - from[axis]) * t)))
+    const points = [place(start)]
+    /** Add points until the pieces between them look straight. */
+    const follow = (t0: number, p0: number[], t1: number, p1: number[], depth: number) => {
+      const middle = (t0 + t1) / 2
+      const at = place(middle)
+      const [dx, dy] = [p1[0] - p0[0], p1[1] - p0[1]]
+      const off = Math.abs(dx * (at[1] - p0[1]) - dy * (at[0] - p0[0])) / (Math.hypot(dx, dy) || 1)
+      if (depth < 3 || (off > 0.3 && depth < 14)) {
+        follow(t0, p0, middle, at, depth + 1)
+        follow(middle, at, t1, p1, depth + 1)
+      } else points.push(p1)
+    }
+    follow(start, points[0], end, place(end), 0)
+    if (joined && start === 0) pieces.at(-1)!.push(...points.slice(1))
+    else pieces.push(points)
+    joined = end === 1
+  })
+  return pieces
+}
+
 export function range(columns: Float32Array[], log = false): [number, number] {
   let [low, high] = [Infinity, -Infinity]
   for (const column of columns) {
@@ -54,7 +96,8 @@ export function makeScales(
   const ends = axes.map(({ columns, settings }) => {
     const [low, high] = range(columns, settings.log)
     // A log scale cannot start at zero, so leave out limits that it cannot use.
-    const usable = (limit: number | null) => (limit !== null && (!settings.log || limit > 0) ? limit : null)
+    // Values arrive with less precision than typed limits, so round those too, or 0.2 would be more than 0.2.
+    const usable = (limit: number | null) => (limit !== null && (!settings.log || limit > 0) ? Math.fround(limit) : null)
     const from = scaled(usable(settings.low) ?? low, settings.log)
     const to = scaled(usable(settings.high) ?? high, settings.log)
     return Number.isFinite(from) && Number.isFinite(to) && to > from ? [from, to] : [0, 1]

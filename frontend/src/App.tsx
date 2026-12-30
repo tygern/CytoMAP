@@ -3,7 +3,7 @@ import {
   addProject, ApiError, cancelJob, describeError, fetchJob, fetchProject, importFlowJo, inspectCsv, listAnalyses,
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
-import { AnalysisForm, forgetSamples, type Values } from './AnalysisForm'
+import { AnalysisForm, forgetSamples, type Submitted } from './AnalysisForm'
 import { Explorer } from './Explorer'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
@@ -30,7 +30,7 @@ const HELP = {
 const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '') || '/'
 const fileName = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.cytomap$/, '')
 
-interface Tab { id: number; kind: 'plot' | 'form' | 'job'; title: string; analysis?: Analysis; job?: Job; values?: Values }
+interface Tab { id: number; kind: 'plot' | 'form' | 'job'; title: string; analysis?: Analysis; job?: Job; submitted?: Submitted }
 let nextTab = 1
 const newPlot = (): Tab => ({ id: nextTab, kind: 'plot', title: `Plot ${nextTab++}` })
 
@@ -253,9 +253,9 @@ export default function App() {
                 {tab.kind === 'plot' && <Explorer project={project} onProject={update} onError={setError} showing={tab.id === active} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
-                    analysis={tab.analysis!} project={project} initial={tab.values}
-                    onStarted={(job, values) => {
-                      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, values } : t)))
+                    analysis={tab.analysis!} project={project} initial={tab.submitted}
+                    onStarted={(job, submitted) => {
+                      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, submitted } : t)))
                       setProject((now) => now && { ...now, job })
                       follow(job.id)
                     }}
@@ -268,7 +268,7 @@ export default function App() {
                         className="again"
                         onClick={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'form', analysis: analysisOf(tab) } : t)))}
                       >
-                        {tab.values ? 'Change settings' : 'Run again…'}
+                        {tab.submitted ? 'Change settings' : 'Run again…'}
                       </button>
                     )}
                     <Suspense fallback={<p className="loading">Loading…</p>}><JobView job={tab.job!} /></Suspense>

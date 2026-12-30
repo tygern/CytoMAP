@@ -6,12 +6,11 @@ import numpy as np
 import pytest
 
 from cytomap.analyses.base import REGISTRY, Context
-from cytomap.analyses.neighbourhoods import labels_for_cells
-from cytomap.analyses.spatial import add_cells
+from cytomap.analyses.spatial import add_cells, distinct
 from cytomap.core import distances, surfaces
-from cytomap.core.editing import merge, subset
+from cytomap.core.editing import merge, set_channel, subset
 from cytomap.core.model import Model
-from cytomap.core.neighbourhoods import cell_centred, effective_size, raster_scan
+from cytomap.core.neighbourhoods import cell_centred, effective_size, labels_for_cells, raster_scan
 from cytomap.core.prepare import IntensityNormalisation, Normalisation, prepare
 from cytomap.core.progress import silent
 from cytomap.core.sample import Drawing, GateShape, Neighbourhoods, Sample
@@ -269,9 +268,113 @@ def test_each_type_has_its_own_band_and_averages_are_compared_with_averages() ->
     assert np.asarray(bands[1]["y"])[0] <= highest
 
 
-def test_fewer_random_cells_are_disclosed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_band_is_drawn_from_fewer_cells(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("cytomap.analyses.spatial.MOST_RANDOM", 50)
-    assert any("only 50 cells were chosen" in note for note in ripley(tissue()).notes)
+    result = ripley(tissue())
+    assert any("no random band for T in S" in note for note in result.notes)
+    assert all(not np.isfinite(row[6]) for row in result.tables[0].rows)
+
+
+def test_selecting_every_cell_gives_the_same_curve() -> None:
+    sample = tissue()
+    sample.gates[("T",)][:] = True
+    for row in ripley(sample).tables[0].rows:
+        assert row[5] == row[6] == row[7]
+
+
+def test_empty_space_is_not_a_region() -> None:
+    x = np.array([0.0, 1, 19, 20])
+    sample = Sample(name="S", channels={"X": x, "Y": np.zeros(4), "Z": np.zeros(4)})
+    project = Project([sample])
+    run(project, "Make neighbourhoods", radius=2)
+    fixed = {"algorithm": "k-means", "number": "Choose myself", "n_clusters": 2}
+    channels = [{"name": "Cells per neighbourhood"}]
+    run(project, "Find regions or clusters", channels=channels, **fixed)
+    hoods = sample.neighbourhoods["raster"]
+    np.testing.assert_array_equal(hoods.labels["Regions"] > 0, hoods.counts > 0)
+
+
+def test_densities_of_areas_and_volumes_are_not_mixed() -> None:
+    project = Project([tissue(name="Flat"), tissue(depth=50, name="Deep")])
+    run(project, "Make neighbourhoods", radius=10)
+    with pytest.raises(ValueError, match="Flat has no depth"):
+        run(project, "Find regions or clusters", cell_types=TYPES, counts="Density")
+    run(project, "Find regions or clusters", cell_types=TYPES, counts="Composition")
+
+
+def test_older_regions_that_need_no_scale_can_still_be_used() -> None:
+    project = Project([tissue(seed=i, name=str(i)) for i in range(2)])
+    run(project, "Make neighbourhoods", radius=12)
+    options = {"cell_types": TYPES, "counts": "Composition", "normalise_per": "Dataset"}
+    run(project, "Find regions or clusters", samples=[0], **options)
+    project.models["Regions"].scaling = None
+    run(project, "Use earlier regions on other samples", model="Regions", samples=[1])
+    assert "Regions" in project.samples[1].labels
+
+
+def test_a_grid_of_cubes_is_one_piece() -> None:
+    grid = np.stack(np.meshgrid(*[np.arange(0.0, 8, 2)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    cube = surfaces.alpha_shape(grid, 8, 50, 50, axes=("X", "Y", "Z"))
+    assert (cube.size, cube.edge) == (pytest.approx(216), pytest.approx(216))
+
+
+def test_every_side_of_an_outline_counts_as_inside() -> None:
+    square = surfaces.alpha_shape(np.array([[0.0, 0], [10, 0], [10, 10], [0, 10]]), 100)
+    middles = np.array([[5.0, 0], [10, 5], [5, 10], [0, 5], [11, 5]])
+    assert surfaces.inside(square, middles).tolist() == [True] * 4 + [False]
+
+
+def test_a_very_thin_section_has_no_more_than_its_own_volume() -> None:
+    x, y, z = (a.ravel() for a in np.meshgrid(np.arange(21.0), np.arange(21.0), [0, 0.1]))
+    sample = Sample(name="S", channels={"X": x, "Y": y, "Z": z})
+    hoods = cell_centred(sample, [], 10, silent, spheres=True)
+    slab = np.pi * 100 * 0.1 / 1e9
+    assert effective_size(sample, hoods, silent).max() <= slab * 1.02
+
+
+def test_numbered_names_never_clash() -> None:
+    assert distinct(["Core", "Core", "Core (1)"]) == ["Core (2)", "Core (3)", "Core (1)"]
+
+
+def test_averages_of_matlab_scans_leave_out_blanks() -> None:
+    x = np.array([0.0, 1, 2, 50])
+    value = np.array([2.0, np.nan, 6, np.nan])
+    sample = Sample(name="S", channels={"X": x, "Y": np.zeros(4), "Z": np.zeros(4), "N": value})
+    hoods = cell_centred(sample, [], 5, silent, "MATLAB slow")
+    np.testing.assert_allclose(hoods.average("N"), [4, 4, 4, np.nan])
+    np.testing.assert_allclose(hoods.total("N"), [8, 8, 8, np.nan])
+    np.testing.assert_allclose(hoods.column("N"), [8 / 3, 8 / 3, 8 / 3, 0])
+
+
+def test_discarded_neighbourhoods_take_their_regions_with_them() -> None:
+    sample = tissue()
+    sample.neighbourhoods["raster"] = raster_scan(sample, 10, silent)
+    sample.neighbourhoods["raster"].labels["R"] = np.ones(1, np.int32)
+    ones = np.ones(len(sample), np.int32)
+    sample.labels |= {"R": ones, "Cells": ones}
+    assert list(subset(sample, sample.gates[("T",)], "Part").labels) == ["Cells"]
+
+
+def test_merging_keeps_cells_that_disagree_in_a_channel_that_one_lacks() -> None:
+    def at(name: str, x: float, **more: float) -> Sample:
+        channels = {"X": x, "Y": 0.0, "Z": 0.0} | more
+        return Sample(name=name, channels={k: np.array([v]) for k, v in channels.items()})
+
+    samples = [at("A", 0, M=1), at("B", 0, M=2), at("C", 10)]
+    merged, notes = merge(samples, "All")
+    assert len(merged) == 3 and any("different cells" in note for note in notes)
+    merged, _ = merge([at("A", 0, M=1), at("B", 0, M=1), at("C", 0)], "All")
+    assert len(merged) == 1
+
+
+def test_an_earlier_axis_never_takes_a_name_in_use() -> None:
+    sample = tissue()
+    sample.channels["CD3 (earlier)"] = sample.channels["Y"]
+    faces = np.array([[0, 1], [1, 2], [2, 0]], np.int32)
+    axes = ("CD3", "CD3 (earlier)")
+    sample.surfaces["W"] = surfaces.Surface(np.eye(3)[:, :2], faces, 1, 1, 1, axes=axes)
+    set_channel(sample, "CD3", sample.channels["CD3"] * 2)
+    assert sample.surfaces["W"].axes == ("CD3 (earlier 2)", "CD3 (earlier)")
 
 
 def test_infinite_values_are_not_measurements() -> None:

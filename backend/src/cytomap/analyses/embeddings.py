@@ -24,7 +24,7 @@ from cytomap.analyses.spatial import note_detached
 from cytomap.core import embedding
 from cytomap.core.editing import set_channel
 from cytomap.core.prepare import IntensityNormalisation, Normalisation
-from cytomap.core.sample import Neighbourhoods
+from cytomap.core.sample import SCAN_NAMES, DataType, Neighbourhoods, Sample
 
 Method = Literal[
     "UMAP",
@@ -111,6 +111,8 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
     if options.data == "cells" and not options.channels:
         raise ValueError("Choose at least one channel to compare individual cells")
     samples = context.choose(options.samples)
+    name = options.name.strip() or options.method
+    _check_free(samples, options.data, [f"{name} 1", f"{name} 2"])
     data = features(
         samples,
         options.data,
@@ -180,7 +182,6 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
             hessian = options.method.startswith("Hessian")
             placed = embedding.lle(chosen, options.neighbours, hessian, options.seed)
     context.progress(0.95, "Saving")
-    name = options.name.strip() or options.method
     full = np.full((len(values), 2), np.nan)
     full[rows] = placed
     for i, sample in enumerate(samples):
@@ -207,6 +208,31 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
     result.figures.insert(0, plots.figure(name, traces, f"{name} 1", f"{name} 2"))
     result.notes.append(f"Plot {name} 1 and {name} 2 in the main window to colour or gate them")
     return result
+
+
+def _check_free(samples: list[Sample], data: DataType, names: list[str]) -> None:
+    """Refuse names that already mean something else, before anything is worked out or saved.
+
+    A cell channel and a neighbourhood result with one name could not be told apart. Results of an
+    earlier run on the same rows are replaced.
+    """
+    for sample in samples:
+        table = sample.table(data)
+        for name in names:
+            used = None
+            if any(name in t.labels for t in (sample, *sample.neighbourhoods.values())):
+                used = "regions"
+            elif table is not sample and name in sample.channels:
+                used = "a channel of the cells"
+            else:
+                for scan, other in sample.neighbourhoods.items():
+                    if other is not table and name in other.own:
+                        used = f"a channel of its {SCAN_NAMES[scan]}"
+            if used:
+                raise ValueError(
+                    f"{sample.name} already uses the name {name} for {used}. Choose another name "
+                    "for the new channels"
+                )
 
 
 def _loadings(loadings: np.ndarray, names: list[str]) -> Figure:

@@ -69,28 +69,32 @@ export function CheckList({ options, chosen, onChange, extra, label }: {
 }
 
 /** A number box that people can clear or leave half typed, such as "-". With `settled`, it waits until
- * people press Enter or move on, for changes that are saved. */
-export function NumberInput({ value, onChange, label, placeholder, settled }: {
+ * people press Enter or move on, for changes that are saved. With `strict`, anything that is not a number is
+ * kept for correction and passed on as NaN, so that it cannot be mistaken for the last number. */
+export function NumberInput({ value, onChange, label, placeholder, settled, strict }: {
   value: number | null
   onChange: (value: number | null) => void
   label: string
   placeholder?: string
   settled?: boolean
+  strict?: boolean
 }) {
-  const [text, setText] = useState(value === null ? '' : String(value))
+  const written = (number: number | null) => (number === null || Number.isNaN(number) ? '' : String(number))
+  const [text, setText] = useState(written(value))
   const [shown, setShown] = useState(value)
-  if (value !== shown) {
+  if (!Object.is(value, shown)) {
     // Something else changed the value, so show it.
     setShown(value)
-    setText(value === null ? '' : String(value))
+    setText(written(value))
   }
   const read = (typed: string) => (typed.trim() === '' ? null : Number(typed))
-  const wrong = !['', '-', '.', '-.'].includes(text.trim()) && !Number.isFinite(read(text))
+  const wrong = strict ? Number.isNaN(value) : !['', '-', '.', '-.'].includes(text.trim()) && !Number.isFinite(read(text))
   const settle = () => {
     const next = read(text)
     if (settled && next !== shown && (next === null || Number.isFinite(next))) onChange(next)
+    if (Number.isNaN(shown)) return
     // Whoever is told may refuse the change, so go back to the current value until it really changes.
-    setText(shown === null ? '' : String(shown))
+    setText(written(shown))
   }
   return (
     <input
@@ -99,8 +103,11 @@ export function NumberInput({ value, onChange, label, placeholder, settled }: {
       onChange={(e) => {
         setText(e.target.value)
         if (settled) return
-        const next = read(e.target.value)
-        if (next !== null && !Number.isFinite(next)) return
+        let next = read(e.target.value)
+        if (next !== null && !Number.isFinite(next)) {
+          if (!strict) return
+          next = Number.NaN
+        }
         setShown(next)
         onChange(next)
       }}
@@ -130,18 +137,40 @@ const inAll = <T,>(lists: T[][]): T[] =>
 export function shared(samples: Sample[], data: string) {
   const scans = samples.map((s) => (data === 'cells' ? s : data === 'raster' ? s.raster : s.cell))
   const known = scans.every((s) => s !== null) ? scans : []
-  const channels = inAll(known.map((s) => s!.channels))
+  const everywhere = inAll(known.map((s) => s!.channels))
+  const ofCells = (name: string) => samples.filter((s) => s.channels.includes(name)).length
+  // A channel made for neighbourhoods is used as it is, but those of cells are averaged. The same name for one
+  // of each would put different things on one axis.
+  const mixed = everywhere.filter((c) => ofCells(c) > 0 && ofCells(c) < samples.length)
+  const channels = everywhere.filter((c) => !mixed.includes(c))
   const paths = new Map(samples[0]?.gates.map((g) => [key(g.path), g.path]))
   return {
     gates: inAll(samples.map((s) => s.gates.map((g) => key(g.path)))).map((k) => paths.get(k)!),
     channels,
+    mixed,
     /** Channels of the cells, which are averaged in each neighbourhood. Neighbourhoods also have their own. */
     averages: data === 'cells' ? []
-      : channels.filter((c) => !['X', 'Y', 'Z'].includes(c) && samples.some((s) => s.channels.includes(c))),
+      : channels.filter((c) => !['X', 'Y', 'Z'].includes(c) && ofCells(c) > 0),
     labels: inAll(known.map((s) => s!.labels)),
     surfaces: inAll(samples.map((s) => s.surfaces.map((x) => x.name))),
     ready: known.length > 0,
   }
+}
+
+export const mixedNote = (mixed: string[]) =>
+  `${mixed.join(', ')} cannot be used for these samples together, because in some it was made for neighbourhoods and in others it is an average of the cells.`
+
+/** Put each cell type straight after the one it is inside, wherever they were first seen. */
+export function asTree(paths: string[][]): string[][] {
+  const known = new Set(paths.map(key))
+  const children = new Map<string, string[][]>()
+  for (const path of paths) {
+    let above = path.slice(0, -1)
+    while (above.length && !known.has(key(above))) above = above.slice(0, -1)
+    children.set(key(above), [...(children.get(key(above)) ?? []), path])
+  }
+  const below = (id: string): string[][] => (children.get(id) ?? []).flatMap((path) => [path, ...below(key(path))])
+  return below('')
 }
 
 export const chosenSamples = (project: Project, ids: number[]) =>

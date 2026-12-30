@@ -226,6 +226,7 @@ def test_averages_from_older_files_count_only_cells_with_a_value(tmp_path: Path)
     save(app, tmp_path, "new")
 
     def older(manifest: dict[str, Any]) -> None:
+        del manifest["rules"]
         for hoods in manifest["samples"][0]["neighbourhoods"].values():
             del hoods["measured"], hoods["own"]
 
@@ -568,15 +569,11 @@ def test_flowjo_uses_the_file_that_the_workspace_refers_to(tmp_path: Path) -> No
     np.testing.assert_array_equal(sample.channels["X"], expected.channels["X"])
     assert "which is different" in " ".join(notes)
 
-    # The files have moved together, so the same folder beside the workspace is meant.
-    original.rename(tmp_path / "study" / "original")
-    [sample], notes = flowjo.load_workspace(tmp_path / "study" / WSP.name)
-    np.testing.assert_array_equal(sample.channels["X"], expected.channels["X"])
-
-    # Nothing says which of these is meant.
-    (tmp_path / "study" / "original").rename(tmp_path / "study" / "elsewhere")
-    with pytest.raises(ValueError, match=r"which are different: .*elsewhere"):
-        flowjo.load_workspace(tmp_path / "study" / WSP.name)
+    # Only the exact file settles it. A folder of the same name could belong to another study.
+    for place in ("original", "elsewhere"):
+        original = original.rename(tmp_path / "study" / place)
+        with pytest.raises(ValueError, match=f"which are different: .*{place}"):
+            flowjo.load_workspace(tmp_path / "study" / WSP.name)
     shutil.copy(right, tmp_path / "study")
     [sample], _ = flowjo.load_workspace(tmp_path / "study" / WSP.name)
     np.testing.assert_array_equal(sample.channels["X"], expected.channels["X"])
@@ -706,3 +703,317 @@ def test_combined_project_keeps_ids_and_names(tmp_path: Path) -> None:
     project.save(tmp_path / "a.cytomap")
     project.open(tmp_path / "a.cytomap")
     assert list(project.samples) == [2, 3] and not project.unsaved
+
+
+# Second check of these fixes
+
+
+def two_places(**channels: Any) -> Sample:
+    """Four cells close together, and four more far away."""
+    return cells(X=[0, 1, 2, 3, 500, 501, 502, 503], **channels)
+
+
+def region(app: App, name: str, data: str = "raster", **axes: Any) -> None:
+    """Everything to the left."""
+    gate = {
+        "samples": [0], "data": data, "name": name, "x": {"name": "X"}, "y": {"name": "Y"},
+        "vertices": [[-900, -900], [250, -900], [250, 900], [-900, 900]],
+    } | axes  # fmt: skip
+    response = app.client.post("/api/gates", json=gate)
+    assert response.status_code == 200, response.text
+
+
+def test_blanks_stay_blank_in_equations() -> None:
+    columns = {"M": np.array([4.0, 4, 4]), "D": np.array([2.0, 0, np.nan])}
+    blank = np.nan
+    for equation, expected in {
+        "[M]/[D] > 1": [1, blank, blank],
+        "~([M]/[D])": [0, blank, blank],
+        "[M]/[D] & 0": [0, blank, blank],
+        "1 | [M]/[D]": [1, blank, blank],
+        "1 ^ ([M]/[D])": [1, blank, blank],
+        "([M]/[D]) ^ 0": [1, blank, blank],
+        "1 / ([M]/[D])": [0.5, blank, blank],
+        "mean([M]/[D])": [2, 2, 2],
+        "max([M]/[D])": [2, 2, 2],
+        "sum(1/(0*[M]))": [blank, blank, blank],
+    }.items():
+        np.testing.assert_array_equal(evaluate(equation, columns, 3), expected, equation)
+    infinite = {"M": np.array([1.0, np.inf])}
+    np.testing.assert_array_equal(evaluate("[M] > 0", infinite, 2), [1, np.nan])
+
+
+def test_names_that_could_mean_two_things_are_refused() -> None:
+    sample = two_places(M=[2] * 8, **{"M (cell type)": [7] * 8, "M (average)": [30] * 8})
+    sample.gates[("M",)] = np.arange(8) % 2 == 0
+    app = App(sample)
+    refused = app.run("manage.equation", name="A", equation="[M (cell type)]")
+    assert "[M (cell type) (channel)]" in refused["message"]
+    app.ok("manage.equation", name="A", equation="[M (cell type) (channel)]")
+    assert sample.channels["A"].tolist() == [7] * 8
+    app.ok("manage.equation", name="B", equation="[M (average)]")
+    assert sample.channels["B"].tolist() == [30] * 8
+
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    table = sample.neighbourhoods["raster"]
+    used = table.counts > 0
+    refused = app.run("manage.equation", data="raster", name="C", equation="[M (average)]")
+    assert "[M (channel) (average)]" in refused["message"]
+    app.ok("manage.equation", data="raster", name="C", equation="[M (channel) (average)]")
+    made = app.project.samples[0].neighbourhoods["raster"].channels["C"]
+    assert set(made[used]) == {2}
+
+
+def test_own_channels_are_not_labelled_as_totals(tmp_path: Path) -> None:
+    app = App(two_places(M=range(8)))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    table = app.project.samples[0].neighbourhoods["raster"]
+    table.set_own("M", np.arange(len(table), dtype=np.float64))
+    app.ok(
+        "manage.export", data="raster", folder=str(tmp_path),
+        channels=[{"name": "M"}], cell_types=[], include_types=False,
+    )  # fmt: skip
+    [file] = tmp_path.glob("*.csv")
+    frame = pd.read_csv(file)
+    assert "M" in frame and not [c for c in frame if c.startswith("M (")]
+    np.testing.assert_array_equal(frame["M"], table.channels["M"][table.counts > 0])
+
+
+@pytest.mark.parametrize(
+    ("analysis", "options"),
+    [("remove_unclassified", {}), ("move", {"x": 5})],
+)
+def test_regions_go_with_their_neighbourhoods(analysis: str, options: dict[str, Any]) -> None:
+    app = App(two_places(gates={"T": [1, 1, 1, 0, 1, 1, 1, 1]}))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    region(app, "R")
+    sample = app.project.samples[0]
+    assert "R" in sample.labels
+    notes = app.ok(f"manage.{analysis}", **options)["notes"]
+    assert "R" not in sample.labels and not sample.neighbourhoods
+    assert "regions R went with the neighbourhoods" in " ".join(notes)
+
+
+def test_a_new_sample_says_which_regions_it_left_out() -> None:
+    app = App(two_places(gates={"T": [1] * 8}))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    region(app, "R")
+    notes = app.ok("manage.new_sample", name="New", cell_types=[T])["notes"]
+    assert "Left out regions of neighbourhoods: R" in " ".join(notes)
+
+
+def test_blanks_filled_during_import_still_match(tmp_path: Path) -> None:
+    file = tmp_path / "t.csv"
+    file.write_text("X,Y,Z,M,N\n0,0,0,,4\n1,1,0,5,4\n9,9,0,5,\n")
+    # The blank M was filled with 0. The cell at 9 has another M, so it is a different one.
+    app = App(cells(X=[0, 1, 9], Y=[0, 1, 9], M=[0, 5, 6], N=[4, 4, 4]))
+    app.ok("manage.add_type", file=str(file), name="New")
+    sample = app.project.samples[0]
+    assert sample.gates[("New",)].tolist() == [True, True, False, True]
+
+
+# Files from earlier versions
+
+
+def old_file(app: App, folder: Path, change: Callable[[dict[str, Any]], object]) -> Path:
+    assert save(app, folder, "new").status_code == 200
+
+    def older(manifest: dict[str, Any]) -> None:
+        manifest.pop("rules", None)
+        for hoods in manifest["samples"][0]["neighbourhoods"].values():
+            hoods.pop("own", None)
+        change(manifest)
+
+    repack(folder / "new.cytomap", folder / "old.cytomap", older)
+    return folder / "old.cytomap"
+
+
+def nothing(manifest: dict[str, Any]) -> None:
+    pass
+
+
+def test_old_neighbourhood_results_are_kept_under_a_free_name(tmp_path: Path) -> None:
+    app = App(two_places(P=range(8), M=range(8)))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    sample = app.project.samples[0]
+    table = sample.neighbourhoods["raster"]
+    table.total("M")
+    scores = np.arange(len(table)) * 1.5 - 3
+    table.set_own("P", scores)
+    app.project.models["R"] = Model("R", "k-means", "raster", {"channels": [{"name": "P"}]}, 2)
+    path = old_file(app, tmp_path, nothing)
+    before = path.read_bytes()
+
+    opened = open_file(app, path, discard=True)
+    notes = " ".join(opened.json()["warnings"])
+    assert "It is now called P (neighbourhoods)" in notes and "M (neighbourhoods)" not in notes
+    [sample] = app.project.samples.values()
+    table = sample.neighbourhoods["raster"]
+    np.testing.assert_array_equal(table.channels["P (neighbourhoods)"], scores)
+    assert table.own == {"P (neighbourhoods)"}
+    assert app.project.models["R"].options["channels"] == [{"name": "P (neighbourhoods)"}]
+    assert path.read_bytes() == before
+    save(app, tmp_path, "again")
+    assert open_file(app, tmp_path / "again.cytomap", discard=True).json()["warnings"] == []
+
+
+def test_old_infinite_values_become_blank(tmp_path: Path) -> None:
+    app = App(two_places(Q=[2, 2, np.inf, 2, 4, 4, 4, 4]))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    notes = open_file(app, old_file(app, tmp_path, nothing), discard=True).json()["warnings"]
+    [number] = app.project.samples
+    assert "infinite values of Q" in " ".join(notes)
+    assert np.isnan(app.project.samples[number].channels["Q"][2])
+    [average] = points(app, "Q", data="raster", sample=number)
+    assert {round(v, 9) for v in average if not np.isnan(v)} == {2, 4}
+
+
+def test_old_regions_follow_their_neighbourhoods(tmp_path: Path) -> None:
+    app = App(two_places(M=range(8)))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    region(app, "Kept")
+    region(app, "Gone")
+    region(app, "Totals", y={"name": "M"})
+    sample = app.project.samples[0]
+    right = sample.labels["Kept"].copy()
+    sample.labels["Kept"] = np.full(8, 1, dtype=np.int32)
+    del sample.neighbourhoods["raster"].labels["Gone"]
+    opened = open_file(app, old_file(app, tmp_path, nothing), discard=True).json()
+    notes = " ".join(opened["warnings"])
+    [sample] = app.project.samples.values()
+    np.testing.assert_array_equal(sample.labels["Kept"], right)
+    assert "Gone" not in sample.labels
+    assert "4 cells changed their region of Kept" in notes
+    assert "no longer have regions of Gone" in notes
+    assert "Totals may have been drawn on the total" in notes
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [{"log": []}, {"log": [False]}, {"axes": ["X"]}, {"points": [[1.0]]}],
+    ids=["no log", "one log", "one axis", "flat point"],
+)
+def test_a_damaged_outline_leaves_the_project_alone(tmp_path: Path, damage: dict[str, Any]) -> None:
+    good = App(cells(X=[1, 2]))
+    region(good, "G", data="cells")
+    save(good, tmp_path, "good")
+
+    def change(manifest: dict[str, Any]) -> None:
+        manifest["samples"][0]["shapes"][0].update(damage)
+
+    repack(tmp_path / "good.cytomap", tmp_path / "bad.cytomap", change)
+    app = App(cells("Mine", X=[7, 8]))
+    before = app.client.get("/api/project").json()
+    refused = open_file(app, tmp_path / "bad.cytomap", discard=True)
+    assert refused.status_code == 422 and "damaged" in refused.json()["detail"]
+    assert app.client.get("/api/project").json() == before
+
+
+def test_what_cannot_be_opened_never_replaces_a_good_file(tmp_path: Path) -> None:
+    app = App(cells(X=[1, 2]))
+    assert save(app, tmp_path, "a").status_code == 200
+    good = (tmp_path / "a.cytomap").read_bytes()
+    app.project.samples[0].group = "one"  # type: ignore[assignment]
+    app.project.unsaved = True
+    refused = save(app, tmp_path, "a", overwrite=True)
+    assert refused.status_code == 422 and "could not be opened again" in refused.json()["detail"]
+    assert (tmp_path / "a.cytomap").read_bytes() == good
+
+
+@pytest.mark.parametrize("bad", ["words", "no gates"])
+def test_additions_that_could_not_be_saved_are_refused(
+    register: Callable[[Callable[[Context], Result]], str], bad: str
+) -> None:
+    app = App(cells(X=[1, 2, 3]))
+
+    def work(context: Context) -> Result:
+        set_channel(context.samples[0], "X2", np.zeros(3))
+        new = cells("New", X=[1, 2])
+        if bad == "words":
+            new.channels["M"] = np.array(["a", "b"])
+        else:
+            new.gates = None  # type: ignore[assignment]
+        context.add_samples([new])
+        return Result(changed=True)
+
+    revision = app.project.revision
+    assert app.run(register(work))["status"] == "failed"
+    assert app.project.revision == revision and len(app.project.samples) == 1
+    assert "X2" not in app.project.samples[0].channels
+    assert app.client.get("/api/project").status_code == 200
+
+
+def test_a_region_within_a_renamed_region_keeps_its_parent(tmp_path: Path) -> None:
+    other = App(two_places(M=range(8)))
+    other.project.models["R"] = Model("R", "k-means", "cells", {}, 2)
+    inside = {"within_model": "R", "within_regions": "1"}
+    other.project.models["Sub"] = Model("Sub", "k-means", "cells", inside, 2)
+    save(other, tmp_path, "other")
+    app = App(two_places(M=range(8)))
+    app.project.models["R"] = Model("R", "k-means", "cells", {}, 3)
+    path = str(tmp_path / "other.cytomap")
+    assert app.client.post("/api/models/import", json={"path": path}).status_code == 200
+    assert app.project.models["Sub"].options["within_model"] == "R (2)"
+
+
+def test_renaming_a_channel_says_which_regions_keep_the_old_name() -> None:
+    app = App(two_places(M=range(8)))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    table = app.project.samples[0].neighbourhoods["raster"]
+    table.set_own("M", np.zeros(len(table)))
+    options = {"channels": [{"name": "M", "weight": 1.0}]}
+    app.project.models["R"] = Model("R", "k-means", "raster", options, 2)
+    body = {"samples": [0], "name": "M", "new_name": "CD4"}
+    changed = app.client.post("/api/channels", json=body)
+    assert changed.status_code == 200, changed.text
+    assert app.project.models["R"].options["channels"][0]["name"] == "M"
+    assert "R still uses the channel called M" in " ".join(changed.json()["warnings"])
+
+
+def test_an_edit_of_something_that_changed_is_refused() -> None:
+    app = App(cells(X=[1, 2], M=[1, 2], gates={"T": [1, 0]}))
+    seen = app.project.revision
+    assert app.client.patch("/api/samples/0", json={"group": 2, "revision": seen}).is_success
+    edits: list[tuple[str, str, dict[str, Any]]] = [
+        ("PATCH", "/api/samples/0", {"group": 3}),
+        ("POST", "/api/gates/rename", {"samples": [0], "path": ["T"], "name": "U"}),
+        ("POST", "/api/gates/remove", {"samples": [0], "path": ["T"]}),
+        ("POST", "/api/channels", {"samples": [0], "name": "M", "new_name": "W"}),
+        ("POST", "/api/gates", {
+            "samples": [0], "data": "cells", "name": "G", "x": {"name": "X"}, "y": {"name": "Y"},
+            "vertices": [[0, -1], [5, -1], [5, 5]],
+        }),
+    ]  # fmt: skip
+    for method, url, body in edits:
+        refused = app.client.request(method, url, json=body | {"revision": seen})
+        assert refused.status_code == 409, (url, refused.text)
+        assert "have changed" in refused.json()["detail"]
+    assert app.project.samples[0].group == 2 and list(app.project.samples[0].gates) == [("T",)]
+
+
+def test_new_units_name_the_regions_found_from_densities() -> None:
+    app = App(two_places(gates={"T": [1, 1, 1, 1, 0, 0, 0, 0], "B": [0, 0, 0, 0, 1, 1, 1, 1]}))
+    app.ok("neighbourhoods.neighbourhoods", radius=20)
+    choice = {"cell_types": [T, {"path": ["B"]}], "number": "Choose myself", "n_clusters": 2}
+    app.ok("neighbourhoods.cluster", name="Dense", counts="Density", **choice)
+    app.ok("neighbourhoods.cluster", name="Shares", counts="Composition", **choice)
+    changed = app.client.patch("/api/samples/0", json={"microns": 2}).json()
+    [note] = changed["warnings"]
+    assert "Dense" in note and "Shares" not in note
+    assert "Dense" in app.project.samples[0].labels
+
+
+def test_a_region_is_not_used_without_the_one_that_it_is_within() -> None:
+    app = App(two_places(M=range(8)))
+    choice = {"data": "cells", "channels": [{"name": "M"}], "number": "Choose myself"}
+    app.ok("neighbourhoods.cluster", name="R", n_clusters=2, **choice)
+    within = {"within_model": "R", "within_regions": "1"}
+    app.ok("neighbourhoods.cluster", name="Sub", n_clusters=2, **choice, **within)
+    sample = app.project.samples[0]
+    del sample.labels["R"], sample.labels["Sub"]
+    refused = app.run("neighbourhoods.apply_model", model="Sub")
+    assert refused["status"] == "failed"
+    assert refused["message"] == "S has not been divided using R"
+    app.ok("neighbourhoods.apply_model", model="R")
+    app.ok("neighbourhoods.apply_model", model="Sub")
+    np.testing.assert_array_equal(sample.labels["Sub"] > 0, sample.labels["R"] == 1)

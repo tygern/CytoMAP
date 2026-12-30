@@ -29,6 +29,7 @@ from cytomap.analyses.common import (
     Regions,
     Scale,
     average_regions,
+    blank_empty_channels,
     can_log,
     coverage,
     coverage_note,
@@ -36,6 +37,7 @@ from cytomap.analyses.common import (
     find_regions,
     log,
     order_numbers,
+    undefined_note,
 )
 from cytomap.core.prepare import IntensityNormalisation, Normalisation
 from cytomap.core.sample import Neighbourhoods
@@ -79,6 +81,14 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
     )
     labels = np.concatenate(found.labels)
     result = Result(notes=found.notes)
+    blank_empty_channels(
+        data,
+        options.channels,
+        options.intensities,
+        options.normalise_per,
+        found.samples,
+        result.notes,
+    )
     # Only the settings that something was chosen for describe what is drawn.
     kinds = [str(options.counts)] * bool(options.cell_types)
     kinds += [str(options.intensities)] * bool(options.channels)
@@ -357,8 +367,9 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
     overall = averages.overall[:, None]
     if options.fold_change:
         result.notes.append(FOLD_NOTE)
-    highest = np.where(np.isfinite(means), means, -np.inf).max(axis=(0, 2))[:, None]
-    highest = np.where(np.isfinite(highest), highest, np.nan)
+        result.notes += undefined_note("Fold change", fold, data.names)
+    if options.fraction_of_maximum:
+        result.notes += undefined_note("Fraction of maximum", averages.fraction, data.names)
 
     row_name = "cell" if model.data == "cells" else "neighbourhood"
     along = list(range(len(data.names)))
@@ -385,7 +396,7 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
         (
             options.fraction_of_maximum,
             "Fraction of maximum",
-            region_mean / np.where(highest == 0, np.nan, highest),
+            averages.fraction,
             None,
         ),
     ):

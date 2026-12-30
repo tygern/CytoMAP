@@ -127,11 +127,16 @@ def distances(context: Context, options: DistanceOptions) -> Result:
 
 
 def distinct(names: Sequence[str]) -> list[str]:
-    """Add the region's number to any names that are used more than once."""
-    return [
-        f"{name} ({number})" if list(names).count(name) > 1 else name
-        for number, name in enumerate(names, 1)
-    ]
+    """Add a number to any names that are used more than once, making sure that it is unused."""
+    names, taken, result = list(names), set(names), []
+    for number, name in enumerate(names, 1):
+        made = name
+        if names.count(name) > 1:
+            while made in taken:
+                made, number = f"{name} ({number})", number + 1  # noqa: PLW2901
+            taken.add(made)
+        result.append(made)
+    return result
 
 
 def note_detached(result: Result, sample: Sample, channel: str, gates: list[str]) -> None:
@@ -752,21 +757,23 @@ def ripley(context: Context, options: RipleyOptions) -> Result:
                 curves[s, t] = np.sqrt(area * pairs / (np.pi * n * (n - 1)))
                 if options.repeats:
                     random = np.random.default_rng([s, t])
-                    size = min(n, MOST_RANDOM)
-                    if size < n:
+                    if n == len(pool):  # Any selection would be the same cells.
+                        tries[s, t] = curves[s, t]
+                    elif n > MOST_RANDOM:
                         capped.append(f"{names[t]} in {sample.name}")
-                    for i in range(options.repeats):
-                        some = pool[random.choice(len(pool), size, replace=False)]
-                        found = _pairs_within(some, reach, context, done)
-                        tries[s, t, i] = np.sqrt(area * found / (np.pi * size * (size - 1)))
+                    else:
+                        for i in range(options.repeats):
+                            some = pool[random.choice(len(pool), n, replace=False)]
+                            found = _pairs_within(some, reach, context, done)
+                            tries[s, t, i] = np.sqrt(area * found / (np.pi * n * (n - 1)))
                     low, high = tries[s, t].min(axis=0), tries[s, t].max(axis=0)
                 for i, distance in enumerate(reach):
                     own = [distance, int(pairs[i]), curves[s, t, i], low[i], high[i]]
                     rows.append([sample.name, sample.group, names[t], *own])
     if capped:
         notes.append(
-            f"To save time, only {MOST_RANDOM:,} cells were chosen at random to compare with "
-            f"{', '.join(capped)}. With as many cells as there are, the band would be narrower"
+            f"There is no random band for {', '.join(capped)}, because choosing more than "
+            f"{MOST_RANDOM:,} cells many times would take too long"
         )
     heading = ["Sample", "Group", "Cell type", "Distance", "Pairs", "L"]
     heading += ["Lowest at random", "Highest at random"]
@@ -845,7 +852,7 @@ def _mean(values: np.ndarray) -> np.ndarray:
     return np.where(known, np.nansum(values, axis=0) / np.maximum(known, 1), np.nan)
 
 
-MOST_RANDOM = 5_000
+MOST_RANDOM = 30_000
 
 
 class DispersionOptions(Options):

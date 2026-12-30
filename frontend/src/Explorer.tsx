@@ -1,19 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  describeError, editSurface, fetchPoints, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
-  saveGate, type Column, type DataType, type Gate, type Point, type Project,
+  ApiError, describeError, editSurface, fetchPoints, fetchProject, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
+  saveGate, type Column, type DataType, type Gate, type Point, type Project, type Sample,
 } from './api'
 import { ColumnPicker, GateMenu, SaveDialog, SpotsDialog } from './ExplorerParts'
 import { ImagePanel, type ImageLayer } from './ImagePanel'
 import { useLook } from './look'
 import { MARKERS, PlotCanvas, type Marker, type Outline, type Series, type Shape } from './PlotCanvas'
 import {
-  averageAlong, colourByRegion, colourByValue, COLOUR_MAPS, countAlong, fromPlot, gradient, insideOutline,
+  averageAlong, colourByRegion, colourByValue, COLOUR_MAPS, countAlong, curvedPieces, fromPlot, gradient, insideOutline,
   makeScales, plainAxis, range, rgba, seriesColour, toPlot, unseenRows, type AxisSettings, type Scale,
 } from './plotMath'
 import { PICTURES, savePicture, saveText, type Key, type PictureKind } from './saving'
 import { sharedDeck } from './SharedDrawing'
-import { CheckList, chosenSamples, ColourInput, columnOf, key, NumberInput, shared, titleOf, Toggle } from './widgets'
+import { CheckList, chosenSamples, ColourInput, columnOf, key, mixedNote, NumberInput, shared, titleOf, Toggle } from './widgets'
 
 type SurfaceShape = Awaited<ReturnType<typeof fetchSurface>>
 const DENSITY = 'density:'
@@ -47,7 +47,19 @@ interface Item {
   background: boolean
 }
 /** What a gate or drawing in progress was started on. Its corners mean nothing anywhere else. */
-interface Edit { samples: number[]; data: DataType; x: string; y: string; revision: number; what: string }
+interface Edit {
+  samples: number[]
+  data: DataType
+  x: string
+  y: string
+  what: string
+  /** The newest version of the workspace that it is known to suit. */
+  revision: number
+  /** The points it was last shown over. */
+  over: Item[] | null
+  /** The saved gate or drawing being adjusted, as it was. */
+  saved: string
+}
 /** Points, and what they were loaded for. The choices may have changed since. */
 interface Loaded {
   request: string
@@ -291,7 +303,9 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       let kept: Uint32Array | null = null
       if (slider && loaded?.filterBy) {
         const [low, high] = [slider.middle - slider.width / 2, slider.middle + slider.width / 2]
-        kept = Uint32Array.from(found[filterAt].keys()).filter((i) => found[filterAt][i] >= low && found[filterAt][i] <= high)
+        // The points have less precision than the limits, so round those to match.
+        const [from, to] = [Math.fround(low), Math.fround(high)]
+        kept = Uint32Array.from(found[filterAt].keys()).filter((i) => found[filterAt][i] >= from && found[filterAt][i] <= to)
       }
       const length = kept?.length ?? found[0].length
       const positions = new Float32Array(length * across)
@@ -335,12 +349,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     if (!curves) return { scales: pointScales, lines: [] }
     const [along, up] = pointScales
     const made = series.filter((s) => front.some((item) => item.id === s.id)).map((s) => {
-      const places = s.positions.filter((_, i) => i % 2 === 0)
       const item = front.find((l) => l.id === s.id)!
-      const kept = keptOf[s.id]
+      const total = s.positions.length / 2
+      // Exactly the points that are counted and saved as being on the plot.
+      const used = Uint32Array.from({ length: total }, (_, i) => keptOf[s.id]?.[i] ?? i).filter((at) => hasPlace(item, at))
+      const places = Float32Array.from(used, (at) => toPlot(along, item.columns[0][at]))
       const values = draw === 'histogram' ? countAlong(places, along.size, bars)
-        : averageAlong(places, kept ? Float32Array.from(kept, (row) => item.columns[1][row]) : item.columns[1], along.size, smoothness)
-      return { id: s.id, colour: colourOf(item), values: draw === 'histogram' && percent ? values.map((v) => (100 * v) / (places.length || 1)) : values }
+        : averageAlong(places, Float32Array.from(used, (at) => item.columns[1][at]), along.size, smoothness)
+      return { id: s.id, colour: colourOf(item), values: draw === 'histogram' && percent ? values.map((v) => (100 * v) / (total || 1)) : values }
     })
     const settings = draw === 'histogram' ? { ...plainAxis, low: 0 } : up.settings
     const [height] = makeScales([{ columns: made.map((m) => m.values), settings }], false, [up.size / 1000])
@@ -409,19 +425,19 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const onTissue = shownAxes[0] === X && shownAxes[1] === Y && (!in3d || shownAxes[2] === Z) && !curves
   // Drawings are straight on the tissue, and so curved when an axis is logarithmic.
   const bent = scales.slice(0, 2).some((s) => s.settings.log)
-  const alongEdges = (part: number[][]) => part.flatMap((from, i) => {
-    const to = part[(i + 1) % part.length]
-    return Array.from({ length: 40 }, (_, step) => from.map((v, axis) => v + ((to[axis] - v) * step) / 40))
-  })
   const outlines: Outline[] = [
     ...lines,
     ...(onTissue ? drawings.filter((d) => project.drawings[d] && d !== redrawing) : []).flatMap((name) =>
-      project.drawings[name]!.parts.map((part, i): Outline => ({
-        id: `drawing-${name}-${i}`, colour: project.drawings[name]!.colour || OUTLINE_COLOUR,
-        kind: project.drawings[name]!.kind === 'spots' ? 'dots' : undefined,
-        points: show(bent && project.drawings[name]!.kind !== 'spots' ? alongEdges(part) : part)
-          .filter((point) => point.every(Number.isFinite)),
-      }))),
+      project.drawings[name]!.parts.flatMap((part, i): Outline[] => {
+        const id = `drawing-${name}-${i}`
+        const colour = project.drawings[name]!.colour || OUTLINE_COLOUR
+        if (project.drawings[name]!.kind === 'spots')
+          return [{ id, colour, kind: 'dots', points: show(part).filter((point) => point.every(Number.isFinite)) }]
+        if (!bent) return [{ id, colour, points: show(part) }]
+        return curvedPieces(part, scales.slice(0, 2)).map((points, j) => ({
+          id: `${id}-${j}`, colour, kind: 'line', points: points.map((p) => (in3d ? [...p, 0] : p)),
+        }))
+      })),
     ...parts.map((part, i) => ({ id: `part-${i}`, points: show(part), colour: OUTLINE_COLOUR })),
   ]
 
@@ -430,7 +446,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   }
   const ids = samples.map((s) => s.id)
   const bind = (what: string, [x, y] = [names.x, names.y], change: Partial<Edit> = {}) =>
-    setEdit({ samples: ids, data, x, y, revision: project.revision, what, ...change })
+    setEdit({ samples: ids, data, x, y, revision: project.revision, what, over: null, saved: '', ...change })
   /** Distances are measured in straight lines, so a drawing for them needs plain axes to look right. */
   const drawOnTissue = () => {
     set({ x: X, y: Y, in3d: false })
@@ -452,18 +468,19 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const moved = !edit ? null
     : edit.samples.join() !== ids.join() || edit.data !== data ? 'the samples on the plot changed'
       : edit.x !== names.x || edit.y !== names.y || settings.in3d || draw !== 'points' ? 'the axes changed'
-        : edit.revision !== project.revision ? 'the workspace changed' : null
+        : editing && savedGate(samples, editing) !== edit.saved ? `${editing.at(-1)} changed`
+          : redrawing && savedDrawing(project, redrawing) !== edit.saved ? `${redrawing} changed`
+            // Other changes do not matter, as long as the same cells arrive in the same places.
+            : ready && edit.revision !== project.revision && edit.over && !samePlaces(edit.over, front) ? 'the cells on the plot changed' : null
   // Before anything is shown, so that nothing can be saved in between.
   useLayoutEffect(() => {
-    if (!moved) return
-    onError(`CytoMAP stopped ${edit!.what}, because ${moved}. Nothing was saved.`)
-    stop()
-  }, [moved]) // eslint-disable-line react-hooks/exhaustive-deps
-  /** Changing only a colour leaves an outline in progress as good as it was. */
-  const recoloured = (next: Project) => {
-    setEdit((old) => old && (next.revision === old.revision + 1 ? { ...old, revision: next.revision } : old))
-    onProject(next)
-  }
+    if (moved) {
+      onError(`CytoMAP stopped ${edit!.what}, because ${moved}. Nothing was saved.`)
+      stop()
+    } else if (edit && ready && (edit.over !== front || edit.revision !== project.revision)) {
+      setEdit({ ...edit, over: front, revision: project.revision })
+    }
+  }, [moved, edit, ready, front, project.revision]) // eslint-disable-line react-hooks/exhaustive-deps
   const corners = tool === 'rectangle' && vertices.length === 2
     ? rectangle(vertices[0], vertices[1]) : vertices
   const closed = !tool && vertices.length > 2
@@ -534,9 +551,27 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     } else setVertices((all) => [...all, point])
   }
 
-  const tryTo = (action: Promise<Project>) => {
+  /** Make a change to what was on screen at `revision`. If something has changed since, without this page having
+   * heard, the server refuses. Then show the change, which keeps an outline over the same cells or stops it. */
+  const upToDate = async (revision: number, action: (revision: number) => Promise<Project>): Promise<Project | null> => {
+    try {
+      return await action(revision)
+    } catch (reason) {
+      if (!(reason instanceof ApiError && reason.status === 409)) throw reason
+      const now = await fetchProject()
+      if (now.revision === revision) throw reason
+      onProject(now)
+      // The dialog for typing spots stays open, and shows this itself.
+      if (spots) throw reason
+      setSaving(false)
+      onError(reason.message)
+      return null
+    }
+  }
+
+  const tryTo = (action: (revision: number) => Promise<Project>) => {
     onError(null)
-    action.then(onProject, (reason) => onError(describeError(reason)))
+    upToDate(project.revision, action).then((next) => next && onProject(next), (reason) => onError(describeError(reason)))
   }
 
   const editShape = (chosen: Gate) => {
@@ -557,7 +592,9 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     setAxisSettings((all) => all.map((a, i) => (i < 2 ? { ...a, low: null, high: null, log: chosen.log[i] } : a)))
     setVertices(chosen.points as Point[])
     setEditing(chosen.path)
-    bind(`adjusting ${name}`, [`channel:${chosen.axes![0]}`, `channel:${chosen.axes![1]}`], { samples: same.map((s) => s.id), data: 'cells' })
+    bind(`adjusting ${name}`, [`channel:${chosen.axes![0]}`, `channel:${chosen.axes![1]}`], {
+      samples: same.map((s) => s.id), data: 'cells', saved: savedGate(same, chosen.path),
+    })
   }
 
   const editDrawing = (name: string) => {
@@ -566,7 +603,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     if (drawing.kind === 'spots') setSpots({ name, spots: drawing.parts.flat() })
     else {
       drawOnTissue()
-      bind(`adjusting ${name}`, [X, Y])
+      bind(`adjusting ${name}`, [X, Y], { saved: savedDrawing(project, name) })
       const [first, ...rest] = drawing.parts.map((part) => part.map(([x, y]): Point => [x, y]))
       setVertices(first)
       setParts(rest)
@@ -576,7 +613,9 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
 
   const keepDrawing = async (name: string, kind: 'spots' | 'outlines', drawn: number[][][], known: string | null) => {
     if (project.drawings[name] && name !== known && !window.confirm(`Replace ${name}?`)) return false
-    const next = await saveDrawing(name, { kind, parts: drawn, colour: project.drawings[known ?? name]?.colour ?? '' })
+    const colour = project.drawings[known ?? name]?.colour ?? ''
+    const next = await upToDate(edit?.revision ?? project.revision, (revision) => saveDrawing(name, { kind, parts: drawn, colour, revision }))
+    if (!next) return false
     stop()
     onProject(next)
     setDrawings((all) => [...new Set([...all, name])])
@@ -588,7 +627,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     try {
       for (const sample of samples) {
         const own = sample.surfaces.find((x) => x.name === name)
-        if (own) recoloured(await editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...change }))
+        if (own) onProject(await editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...change }))
       }
     } catch (reason) { onError(describeError(reason)) }
   }
@@ -630,16 +669,21 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const activeAxes = settings.in3d ? [0, 1, 2] : [0, 1]
   const waiting = !ready || (missed !== '' && missed !== lost) || (imageWaiting && onTissue)
   const radii = data !== 'cells' ? [...new Set(samples.map((s) => s[data]!.radius))] : []
+  // Only channels can be recorded as the sides of a cell type. Regions can use anything.
+  const gateable = data !== 'cells' || [names.x, names.y].every((id) => id.startsWith('channel:'))
   const single = types.length === 1 ? types[0] : null
 
   const drawnRows = visible.reduce((n, l) => n + (keptOf[l.id]?.length ?? l.rows.length), 0)
   /** Save what is on the plot with each cell once, or everything behind each series. */
   const exportCsv = (which: 'plotted' | 'rows') => {
     const once = which === 'plotted'
-    const head = ['Series', 'Row in sample', ...loaded!.titles, ...(once ? [] : ['On the plot'])]
-    const lines = [head.map(quote).join(',')]
-    const write = (series: string, item: Item, at: number) => lines.push([
-      quote(series), item.rows[at] + 1, ...item.columns.map((c) => (Number.isFinite(c[at]) ? c[at] : '')),
+    const lines = ['']
+    /** Each series has its own ranking, so a cell in several has no single density. */
+    const ranked = loaded!.colour === DENSITY ? colourAt : -1
+    let blank = false
+    const write = (series: string, item: Item, at: number, several = false) => lines.push([
+      quote(series), item.rows[at] + 1,
+      ...item.columns.map((c, i) => (Number.isFinite(c[at]) && !(several && i === ranked) ? c[at] : '')),
       ...(once ? [] : [hasPlace(item, at) ? 'Yes' : 'No']),
     ].join(','))
     for (const sample of new Set(visible.map((l) => l.sample))) {
@@ -657,8 +701,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           else found.set(item.rows[at], { names: [...(found.get(item.rows[at])?.names ?? []), item.name], item, at })
         }
       }
-      for (const { names: series, item, at } of found.values()) write(series.join('; '), item, at)
+      for (const { names: series, item, at } of found.values()) {
+        write(series.join('; '), item, at, series.length > 1)
+        blank ||= series.length > 1 && ranked >= 0
+      }
     }
+    const named = loaded!.titles.map((title, i) =>
+      (blank && i === ranked ? `${title} (blank for cells in several series, which have one in each)` : title))
+    lines[0] = ['Series', 'Row in sample', ...named, ...(once ? [] : ['On the plot'])].map(quote).join(',')
     saveText(once ? `CytoMAP plotted ${what}.csv` : 'CytoMAP rows of each series.csv', lines.join('\n'))
   }
 
@@ -684,6 +734,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               {KINDS.filter(({ id }) => shared(samples, id).ready).map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
             </select>
           )}
+          {available.mixed.length > 0 && <p className="hint">{mixedNote(available.mixed)}</p>}
           {radii.length > 1 && <p className="hint">These samples have different radii: {radii.join(', ')}.</p>}
           <h3>Cell types</h3>
           <ul className="gates" aria-label="Cell types">
@@ -709,7 +760,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                     onEdit={() => editShape(drawn!)}
                     onRename={() => {
                       const name = window.prompt(`New name for ${path.at(-1)} in ${samples.length === 1 ? samples[0].name : `${samples.length} samples`}`, path.at(-1))
-                      if (name) tryTo(renameGate(samples.map((s) => s.id), path, name))
+                      if (name) tryTo((revision) => renameGate(samples.map((s) => s.id), path, name, revision))
                     }}
                     onRemove={() => {
                       // Some may be in only one of the samples, and so not in the list here.
@@ -721,7 +772,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                       if (inner.length > 10) all.push(`${inner.length - 10} more`)
                       const more = inner.length ? `, and everything inside it: ${all.join(', ')}` : ''
                       if (window.confirm(`Remove ${path.at(-1)} from ${samples.length === 1 ? samples[0].name : `${samples.length} samples`}${more}? The cells are kept.`))
-                        tryTo(removeGate(samples.map((s) => s.id), path))
+                        tryTo((revision) => removeGate(samples.map((s) => s.id), path, revision))
                     }}
                   />
                 </li>
@@ -956,13 +1007,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 <span className="tools">
                   <ColourInput
                     label={`Colour of ${name}`} value={own.colour || OUTLINE_COLOUR}
-                    onChange={(colour) => {
-                      onError(null)
-                      saveDrawing(name, { ...own, colour }).then(recoloured, (reason) => onError(describeError(reason)))
-                    }}
+                    onChange={(colour) => tryTo((revision) => saveDrawing(name, { ...own, colour, revision }))}
                   />
                   <button aria-label={`Edit ${name}`} title="Edit" onClick={() => editDrawing(name)}>✎</button>
-                  <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo(removeDrawing(name))}>✕</button>
+                  <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo(() => removeDrawing(name))}>✕</button>
                 </span>
               )
             }}
@@ -1019,8 +1067,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             </>
           ) : (
             <>
-              <button onClick={() => begin('polygon')} disabled={!ready}>Draw outline</button>
-              <button onClick={() => begin('rectangle')} disabled={!ready}>Draw rectangle</button>
+              <button onClick={() => begin('polygon')} disabled={!ready || !gateable}>Draw outline</button>
+              <button onClick={() => begin('rectangle')} disabled={!ready || !gateable}>Draw rectangle</button>
               <select className="button" aria-label="Save picture" value="" disabled={waiting} onChange={(e) => save(e.target.value as PictureKind)}>
                 <option value="" hidden>Save picture…</option>
                 {Object.keys(PICTURES).map((kind) => <option key={kind} value={kind}>As {kind}</option>)}
@@ -1036,6 +1084,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               </select>
             </>
           )}
+          {!busy && !gateable && <small>To draw a cell type, choose a channel for each axis.</small>}
           <p role="status">{status()}{unshown && <b> {unshown}</b>}</p>
         </div>
         <div className="plot" ref={holder} data-ready={ready || undefined}>
@@ -1136,8 +1185,16 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               const exists = data === 'cells'
                 ? (parents.length ? parents : [[]]).some((p) => samples.some((s) => s.gates.some((g) => key(g.path) === path(p))))
                 : project.models.some((m) => m.name === name)
-              if (exists && name !== editing?.at(-1) && !window.confirm(`Replace ${name}?`)) return
-              const next = await saveGate({ ...gate, samples: edit?.samples ?? ids, name, replace: exists })
+              // Regions with the same name are one set, so making it again takes it away from every other sample.
+              const others = data === 'cells' ? [] : project.samples.filter((s) =>
+                !ids.includes(s.id) && [s, s.raster, s.cell].some((table) => table?.labels.includes(name)))
+              const also = others.length ? ` It will also be removed from ${others.map((s) => s.name).join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not on this plot. `
+                + 'To keep it there, cancel and choose another name.' : ''
+              if (exists && name !== editing?.at(-1) && !window.confirm(`Replace ${name}?${also}`)) return
+              const { samples: chosen } = edit!
+              const next = await upToDate(edit!.revision, (revision) =>
+                saveGate({ ...gate, samples: chosen, name, replace: exists, revision }))
+              if (!next) return
               // Finish before hearing about the change, which would stop it.
               stop()
               onProject(next)
@@ -1150,6 +1207,19 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   )
 }
 
+/** How a gate is saved in each of some samples, to notice when that changes. */
+const savedGate = (samples: Sample[], path: string[]) => JSON.stringify(samples.map((s) => {
+  const gate = s.gates.find((g) => key(g.path) === key(path))
+  return gate && [gate.axes, gate.points, gate.log]
+}))
+const savedDrawing = (project: Project, name: string) => JSON.stringify(project.drawings[name]?.parts)
+/** Whether these are the same cells in the same places, whatever else is known about them. */
+const samePlaces = (before: Item[], after: Item[]) =>
+  before.length === after.length && before.every((item) => {
+    const other = after.find((l) => l.id === item.id)
+    const same = (a: Uint32Array | Float32Array, b: typeof a) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]))
+    return other !== undefined && same(item.rows, other.rows) && [0, 1].every((axis) => same(item.columns[axis], other.columns[axis]))
+  })
 const NO_POINTS: Series[] = []
 const rectangle = (a: Point, b: Point): Point[] => [a, [b[0], a[1]], b, [a[0], b[1]]]
 const quote = (text: string) => (/[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text)

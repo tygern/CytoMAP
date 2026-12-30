@@ -6,11 +6,10 @@ from dataclasses import replace
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
-from cytomap.analyses.neighbourhoods import labels_for_cells
 from cytomap.api.models import (
     ChannelRequest,
     ColumnRef,
-    DrawingInfo,
+    DrawingChange,
     GateRequest,
     NewGate,
     ProjectInfo,
@@ -31,9 +30,19 @@ from cytomap.core.editing import (
 )
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
-from cytomap.core.sample import AXES, Drawing, GatePath, GateShape, Neighbourhoods, Sample
+from cytomap.core.neighbourhoods import labels_for_cells
+from cytomap.core.prepare import Normalisation
+from cytomap.core.sample import (
+    AXES,
+    CELL_COUNT,
+    Drawing,
+    GatePath,
+    GateShape,
+    Neighbourhoods,
+    Sample,
+)
 from cytomap.jobs import Jobs
-from cytomap.project import Project
+from cytomap.project import Conflict, Project
 
 
 def editing_routes(
@@ -44,10 +53,18 @@ def editing_routes(
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
 
-    def change(action: Callable[[], object]) -> ProjectInfo:
+    def change(action: Callable[[], object], seen: int | None = None) -> ProjectInfo:
+        """``seen`` is the revision that the person was looking at. ``action`` must find its samples
+        itself, since others may be open by the time that it runs."""
+
         def work() -> object:
             # Held throughout, so that nobody sees half of the change.
             with project.lock:
+                if seen is not None and seen != project.revision:
+                    raise Conflict(
+                        "The samples have changed since this was shown, so nothing was saved. "
+                        "Look at it again, then save it"
+                    )
                 with project.all_or_nothing():
                     notes = action()
                 project.changed()
@@ -63,10 +80,16 @@ def editing_routes(
 
     @router.post("/gates")
     def add_gate(gate: NewGate) -> ProjectInfo:
-        samples, name = find_all(gate.samples), checked_name(gate.name)
-        if gate.data == "cells":
-            return change(lambda: draw_gate(samples, gate, name))
-        return change(lambda: draw_region(project, samples, gate, name))
+        name = checked_name(gate.name)
+
+        def work() -> None:
+            samples = find_all(gate.samples)
+            if gate.data == "cells":
+                draw_gate(samples, gate, name)
+            else:
+                draw_region(project, samples, gate, name)
+
+        return change(work, gate.revision)
 
     @router.post("/gates/rename")
     def rename(request: RenameGate) -> ProjectInfo:
@@ -99,7 +122,7 @@ def editing_routes(
                 "every sample has the new name"
             ]
 
-        return change(work)
+        return change(work, request.revision)
 
     @router.post("/gates/remove")
     def remove(request: GateRequest) -> ProjectInfo:
@@ -107,13 +130,15 @@ def editing_routes(
             for sample in find_all(request.samples):
                 remove_gate(sample, tuple(request.path))
 
-        return change(work)
+        return change(work, request.revision)
 
     @router.post("/channels")
     def edit_channel(request: ChannelRequest) -> ProjectInfo:
         if request.name in AXES:
             raise ValueError("X, Y and Z hold the cell positions, so they cannot be changed")
         new = checked_name(request.new_name) if request.new_name is not None else None
+        if new == CELL_COUNT:
+            raise ValueError(f"{new} is used for something else. Choose another name")
 
         def work() -> list[str]:
             samples = find_all(request.samples)
@@ -153,20 +178,34 @@ def editing_routes(
                         )
             # Saved regions remember channels by name, so that they can be used on other samples.
             left = any(request.name in s.channels for s in project.samples.values())
-            if new and not left and not elsewhere:
-                for model in project.models.values():
-                    for chosen in model.options.get("channels", []):
-                        if chosen["name"] == request.name:
-                            chosen["name"] = new
+            kept = []
+            for model in project.models.values() if new else ():
+                # Neighbourhoods may have a channel of their own with either name.
+                another = any(
+                    {request.name, new} & s.neighbourhoods[model.data].own
+                    for s in project.samples.values()
+                    if model.data != "cells" and model.data in s.neighbourhoods
+                )
+                for chosen in model.options.get("channels", []):
+                    if chosen["name"] != request.name:
+                        continue
+                    if left or elsewhere or another:
+                        kept.append(model.name)
+                    else:
+                        chosen["name"] = new
+            if kept:
+                notes.append(
+                    f"{', '.join(kept)} still uses the channel called {request.name}, because the "
+                    "new name does not mean the same everywhere"
+                )
             return notes
 
-        return change(work)
+        return change(work, request.revision)
 
     @router.patch("/samples/{sample_id}")
     def edit_sample(sample_id: int, request: SampleChange) -> ProjectInfo:
-        sample = find(sample_id)
-
-        def work() -> None:
+        def work() -> list[str]:
+            sample = find(sample_id)
             if request.name is not None:
                 name = checked_name(request.name)
                 if any(s.name == name for s in project.samples.values() if s is not sample):
@@ -176,10 +215,17 @@ def editing_routes(
                 sample.group = request.group
             if "annotation" in request.model_fields_set:
                 sample.annotation = request.annotation
-            if request.microns is not None:
-                set_microns(sample, request.microns)
+            if request.microns is None or request.microns == sample.microns:
+                return []
+            set_microns(sample, request.microns)
+            if not (stale := _from_densities(project, sample)):
+                return []
+            return [
+                f"{sample.name}: {', '.join(stale)} came from densities in the old units, and was "
+                "kept as it is. Find the regions again, or use them on this sample again"
+            ]
 
-        return change(work)
+        return change(work, request.revision)
 
     @router.post("/samples/order")
     def reorder(ids: list[int]) -> ProjectInfo:
@@ -204,10 +250,10 @@ def editing_routes(
                 sample.surfaces[name], colour=request.colour, opacity=request.opacity
             )
 
-        return change(work)
+        return change(work, request.revision)
 
     @router.put("/drawings/{name}")
-    def save_drawing(name: str, drawing: DrawingInfo) -> ProjectInfo:
+    def save_drawing(name: str, drawing: DrawingChange) -> ProjectInfo:
         name = checked_name(name)
         if not drawing.parts or not all(drawing.parts):
             raise ValueError("Draw something first")
@@ -219,7 +265,7 @@ def editing_routes(
             for part in drawing.parts:
                 cells_in_polygon(nothing, nothing, np.array(part)[:, :2])
         made = Drawing(drawing.kind, drawing.parts, drawing.colour)
-        return change(lambda: project.drawings.update({name: made}))
+        return change(lambda: project.drawings.update({name: made}), drawing.revision)
 
     @router.delete("/drawings/{name}")
     def remove_drawing(name: str) -> ProjectInfo:
@@ -228,6 +274,22 @@ def editing_routes(
         return change(lambda: project.drawings.pop(name))
 
     return router
+
+
+def _from_densities(project: Project, sample: Sample) -> list[str]:
+    """Regions of this sample that depend on the size of its neighbourhoods."""
+    densities = {Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY}
+    return [
+        name
+        for name, model in project.models.items()
+        if model.data != "cells"
+        and model.data in sample.neighbourhoods
+        and name in sample.neighbourhoods[model.data].labels
+        and (
+            (model.options.get("cell_types") and model.options.get("counts") in densities)
+            or (model.options.get("channels") and model.options.get("intensities") in densities)
+        )
+    ]
 
 
 def checked_name(name: str) -> str:

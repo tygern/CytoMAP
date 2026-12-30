@@ -116,8 +116,9 @@ def test_averages_and_totals_use_only_cells_with_a_value() -> None:
     np.testing.assert_array_equal(hoods.average("CD3"), [4, np.nan])
     np.testing.assert_array_equal(hoods.total("CD3"), [12, np.nan])
     hoods = hoods_of(plain(), averaged=True)
-    np.testing.assert_array_equal(hoods.average("CD3"), [12, np.nan])
-    np.testing.assert_array_equal(hoods.total("CD3"), [36, np.nan])
+    # An average of 12 that counted one blank as 0 is a total of 48 over the other three.
+    np.testing.assert_array_equal(hoods.average("CD3"), [16, np.nan])
+    np.testing.assert_array_equal(hoods.total("CD3"), [48, np.nan])
 
 
 def test_a_cell_channel_cannot_erase_a_neighbourhood_result() -> None:

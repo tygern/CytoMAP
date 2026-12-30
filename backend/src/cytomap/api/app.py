@@ -33,7 +33,7 @@ from cytomap.core.sample import GatePath, Neighbourhoods, Sample
 from cytomap.io import csv_import, flowjo
 from cytomap.io.problems import RESERVED, explain
 from cytomap.io.workspace import SUFFIX
-from cytomap.jobs import Busy, Jobs
+from cytomap.jobs import Busy, Job, Jobs
 from cytomap.project import Conflict, Project
 
 COOKIE = "cytomap_session"
@@ -99,19 +99,7 @@ def create_app(
 
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
-            return ProjectInfo(
-                path=str(project.path) if project.path else None,
-                unsaved=project.unsaved,
-                samples=[_describe(i, sample) for i, sample in list(project.samples.items())],
-                warnings=warnings or [],
-                models=[describe_model(model) for model in list(project.models.values())],
-                drawings={
-                    name: DrawingInfo(kind=drawing.kind, parts=drawing.parts, colour=drawing.colour)
-                    for name, drawing in list(project.drawings.items())
-                },
-                revision=project.revision,
-                job=describe_job(job, with_result=False) if (job := jobs.running()) else None,
-            )
+            return describe_project(project, warnings, jobs.running())
 
     @app.get("/launch", include_in_schema=False)
     def launch(key: str, request: Request) -> Response:
@@ -131,18 +119,17 @@ def create_app(
 
     @app.post("/api/project/open")
     def open_project(request: OpenRequest) -> ProjectInfo:
-        def work() -> None:
+        def work() -> list[str]:
             if project.unsaved and not request.discard:
                 raise HTTPException(409, "There are unsaved changes. Save them first")
-            project.open(Path(request.path))
+            return project.open(Path(request.path), describe_project)
 
-        jobs.exclusively(work)
-        return describe()
+        return describe(jobs.exclusively(work))
 
     @app.post("/api/project/add")
     def add_workspace(request: PathRequest) -> ProjectInfo:
         """Add another workspace's samples, regions and drawings to the ones that are open."""
-        notes = jobs.exclusively(lambda: project.combine(Path(request.path)))
+        notes = jobs.exclusively(lambda: project.combine(Path(request.path), describe_project))
         return describe(notes)
 
     @app.post("/api/project/save")
@@ -239,6 +226,24 @@ def as_tree(paths: list[GatePath], parent: GatePath = ()) -> list[GatePath]:
         if above == parent:
             ordered += [path, *as_tree(paths, path)]
     return ordered
+
+
+def describe_project(
+    project: Project, warnings: list[str] | None = None, job: Job | None = None
+) -> ProjectInfo:
+    return ProjectInfo(
+        path=str(project.path) if project.path else None,
+        unsaved=project.unsaved,
+        samples=[_describe(i, sample) for i, sample in list(project.samples.items())],
+        warnings=warnings or [],
+        models=[describe_model(model) for model in list(project.models.values())],
+        drawings={
+            name: DrawingInfo(kind=drawing.kind, parts=drawing.parts, colour=drawing.colour)
+            for name, drawing in list(project.drawings.items())
+        },
+        revision=project.revision,
+        job=describe_job(job, with_result=False) if job else None,
+    )
 
 
 def _describe(sample_id: int, sample: Sample) -> SampleInfo:

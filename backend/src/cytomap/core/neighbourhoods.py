@@ -130,7 +130,7 @@ def _sizes_in_tissue(sample: Sample, hoods: Neighbourhoods, progress: Progress) 
     gap = levels[above] - levels[below]
     share = np.where(gap > 0, (levels[above] - depths) / np.where(gap > 0, gap, 1), 0)
     share = np.clip(share, 0, 1)
-    sizes = np.zeros(len(centres))
+    sizes, most = np.zeros(len(centres)), np.zeros(len(centres))
     for i, depth in enumerate(levels):
         progress(i / len(levels), f"Measuring neighbourhoods inside {sample.name}")
         if hoods.dimensions == 2:
@@ -149,8 +149,10 @@ def _sizes_in_tissue(sample: Sample, hoods: Neighbourhoods, progress: Progress) 
         weight = np.where(above == i, 1 - share, 0) + np.where(below == i, share, 0)
         rows = weight > 0
         sizes[rows] += weight[rows] * covered[column[rows, 0], column[rows, 1]]
+        # Even without an edge nearby, no more than this is between the faces of the section.
+        most[rows] += weight[rows] * min(height.sum() / full, 1)
     # A stray cell just outside the outline still has some tissue around it.
-    return np.clip(sizes, 0.05, 1) * hoods.size
+    return np.clip(sizes, 0.05 * most, most) * hoods.size
 
 
 def _depth_levels(depths: Floats, bottom: float, top: float, radius: float) -> Floats:
@@ -201,7 +203,7 @@ def fill_missing(
         return
     # Blank values add nothing, but averages must know how many cells had one.
     has_value = {name: np.isfinite(sample.channels[name]) for name in new_channels}
-    gaps = [] if hoods.averaged else [c for c in new_channels if not has_value[c].all()]
+    gaps = [c for c in new_channels if not has_value[c].all()]
     columns = [np.where(has_value[name], sample.channels[name], 0) for name in new_channels]
     columns += [sample.gates[path].astype(np.float64) for path in new_gates]
     columns += [has_value[name].astype(np.float64) for name in gaps]
@@ -209,7 +211,7 @@ def fill_missing(
     per_channel, per_gate, known = np.hsplit(
         sums, [len(new_channels), len(new_channels) + len(new_gates)]
     )
-    if hoods.averaged:
+    if hoods.averaged:  # MATLAB divided by every cell, even those without a value.
         per_channel = per_channel / np.maximum(hoods.counts, 1)[:, None]
     for name, values in zip(new_channels, per_channel.T, strict=True):
         hoods.channels[name] = values.copy()
@@ -217,6 +219,33 @@ def fill_missing(
         hoods.gates[path] = values.astype(np.int64)
     for name, values in zip(gaps, known.T, strict=True):
         hoods.measured[name] = values.astype(np.int64)
+
+
+def labels_for_cells(sample: Sample, table: Neighbourhoods, labels: np.ndarray) -> np.ndarray:
+    """Give each cell the region of the nearest neighbourhood that it is inside.
+
+    Neighbourhoods that go through the whole thickness are at every depth.
+    """
+    known, distance, nearest = _nearest_neighbourhood(sample, table)
+    result = np.zeros(len(sample), dtype=np.int32)
+    result[known] = np.where(np.isfinite(distance), np.append(labels, 0)[nearest], 0)
+    return result
+
+
+def cells_beyond(sample: Sample, table: Neighbourhoods) -> int:
+    """How many cells are outside every neighbourhood."""
+    return int(np.isinf(_nearest_neighbourhood(sample, table)[1]).sum())
+
+
+def _nearest_neighbourhood(
+    sample: Sample, table: Neighbourhoods
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    positions = sample.positions()[:, : table.dimensions]
+    known = np.isfinite(positions).all(axis=1)
+    tree = cKDTree(table.positions()[:, : table.dimensions])
+    limit = table.radius if table.radius > 0 else np.inf
+    distance, nearest = tree.query(positions[known], distance_upper_bound=limit, workers=-1)
+    return known, distance, nearest
 
 
 def _scan(

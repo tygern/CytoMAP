@@ -72,7 +72,7 @@ def test_a_cell_type_and_channel_with_one_name(tmp_path: Path) -> None:
     def options(text: str) -> Any:
         return lambda samples: manage.EquationOptions(samples=samples, name="New", equation=text)
 
-    with pytest.raises(ValueError, match=r"Write \[CD3 \(channel\)\] or \[CD3 \(cell type\)\]"):
+    with pytest.raises(ValueError, match=r"\[CD3 \(channel\)\] .* \[CD3 \(cell type\)\]"):
         run(manage.equation, options("[CD3]"), sample)
     run(manage.equation, options("[CD3 (channel)] * 10 + [CD3 (cell type)]"), sample)
     assert sample.channels["New"].tolist() == [11, 101, 100, 10]

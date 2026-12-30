@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { describeError, editSample, importModels, orderSamples, removeDrawing, removeModel, removeSample, removeSurface, editChannel, type Project } from './api'
 import { FileBrowser } from './FileBrowser'
 import { Modal } from './Modal'
-import { key, NumberInput } from './widgets'
+import { asTree, key, NumberInput } from './widgets'
 
 /** Everything in the workspace, for renaming, ordering, counting and removing. */
 export function SampleTable({ project, onProject, onClose }: {
@@ -21,7 +21,8 @@ export function SampleTable({ project, onProject, onClose }: {
   }
   const { samples } = project
   const ids = samples.map((s) => s.id)
-  const types = [...new Map(samples.flatMap((s) => s.gates.map((g) => [key(g.path), g.path])))]
+  const types = asTree([...new Map(samples.flatMap((s) => s.gates.map((g) => [key(g.path), g.path]))).values()])
+    .map((path) => [key(path), path] as const)
   const countIn = (s: Project['samples'][number], id: string) => s.gates.find((g) => key(g.path) === id)?.count
   const sum = (numbers: number[]) => numbers.reduce((all, n) => all + n, 0)
   const made = [...new Set(samples.flatMap((s) => s.channels))].filter((c) => !['X', 'Y', 'Z'].includes(c))

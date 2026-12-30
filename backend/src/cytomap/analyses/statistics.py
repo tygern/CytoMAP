@@ -43,6 +43,7 @@ from cytomap.analyses.common import (
     SampleHandling,
     Scale,
     average_label,
+    blank_empty_channels,
     can_log,
     cell_type_groups,
     chosen_regions,
@@ -275,9 +276,9 @@ def compare(context: Context, options: CompareOptions) -> Result:
         raise ValueError("Choose at least one cell type and one channel")
     columns = [c.name for c in options.channels]
     rows, masks = _members(context, samples, options.data, groups)
-    data = _channel_values(context, samples, rows, options)
-    owner = data.sample_of_row
     result = Result(notes=missing_types(samples, options.cell_types))
+    data = _channel_values(context, samples, rows, options, result.notes)
+    owner = data.sample_of_row
     names = [name for name, _ in groups]
     axis = {**plots.ticks(names), "tickangle": 45}
     summary = []
@@ -349,9 +350,10 @@ def _channel_values(
     samples: list[Sample],
     rows: list[np.ndarray],
     options: "CompareOptions | BinnedOptions",
+    notes: list[str],
 ) -> Prepared:
     """Normalised over every chosen row together, so that cell types can be compared."""
-    return features(
+    data = features(
         samples,
         options.data,
         [],
@@ -362,6 +364,10 @@ def _channel_values(
         options.normalise_per,
         rows=rows,
     )
+    blank_empty_channels(
+        data, options.channels, options.values, options.normalise_per, samples, notes
+    )
+    return data
 
 
 def _mean(values: np.ndarray) -> float:
@@ -406,9 +412,16 @@ def cell_heatmap(context: Context, options: CellHeatmapOptions) -> Result:
         drop_empty=bool(options.cell_types),
         allow_missing=True,
     )
+    blank_empty_channels(
+        data, options.channels, options.values, options.normalise_per, samples, result.notes
+    )
     values = data.values[:, len(options.cell_types) :]
     logged = options.scale == "Log" and can_log([str(options.values)], result.notes)
     if logged:
+        if lost := int((values <= 0).sum()):
+            result.notes.append(
+                f"Averages of logarithms leave out {lost:,} values that are not above 0"
+            )
         values = log(values)
     if options.model:
         labels = np.concatenate(
@@ -501,8 +514,9 @@ def binned(context: Context, options: BinnedOptions) -> Result:
     series = 0
     groups = cell_type_groups(options.cell_types) or [("All cells", [])]
     chosen, masks = _members(context, samples, options.data, groups)
+    result = Result(notes=missing_types(samples, options.cell_types))
     if options.channels:
-        values = _channel_values(context, samples, chosen, options).values
+        values = _channel_values(context, samples, chosen, options, result.notes).values
     # A position is for one cell, so neighbourhoods use the average of theirs.
     along = features(
         samples,
@@ -575,7 +589,6 @@ def binned(context: Context, options: BinnedOptions) -> Result:
                         )
             for b in range(options.bins):
                 rows.append([group, sample.name, middle[b], int(count[b]), *[m[b] for m in means]])
-    result = Result(notes=missing_types(samples, options.cell_types))
     x_label = average_label(options.x, options.data)
     for channel_name, traces in figures.items():
         label = value_label(channel_name, options.values, options.data)

@@ -130,8 +130,27 @@ def suggest_reach(values: np.ndarray, min_points: int, seed: int = 0) -> float:
 
 def dbscan(values: np.ndarray, reach: float, min_points: int, progress: Progress = silent) -> Fit:
     """``reach`` of 0 chooses one with ``suggest_reach``. Works in parts, so that rows with many
-    neighbours do not fill the memory."""
+    neighbours do not fill the memory.
+
+    Identical rows are compared once and counted as many. Markers that most cells lack give far too
+    many pairs of zeros otherwise, however small the distance.
+    """
     reach = reach if reach > 0 else suggest_reach(values, min_points)
+    # Adding 0 makes -0 and 0 the same. Keep the order of the rows, which numbers the clusters.
+    _, first, place, copies = np.unique(
+        values + 0.0, axis=0, return_index=True, return_inverse=True, return_counts=True
+    )
+    order = np.argsort(first)
+    found = _dbscan(values[first[order]], copies[order], reach, min_points, progress)
+    number = np.empty(len(order), dtype=np.intp)
+    number[order] = np.arange(len(order))
+    return Fit(found.labels[number[place.ravel()]], found.n_clusters)
+
+
+def _dbscan(
+    values: np.ndarray, copies: np.ndarray, reach: float, min_points: int, progress: Progress
+) -> Fit:
+    """``values`` are all different, and ``copies`` says how many rows each stands for."""
     n = len(values)
     random = np.random.default_rng(0)
     few = values if n <= 500 else values[random.choice(n, 500, replace=False)]
@@ -139,7 +158,7 @@ def dbscan(values: np.ndarray, reach: float, min_points: int, progress: Progress
     near = float(np.mean([len(found) for found in search.radius_neighbors(few)[1]]))
     if near * n > MOST_PAIRS:
         raise ValueError(
-            f"Each row has about {near:,.0f} others within {reach:.3g}, which is too many to "
+            f"Each value has about {near:,.0f} others within {reach:.3g}, which is too many to "
             "compare. Choose a smaller distance, or fewer rows"
         )
     size = int(max(1, min(n, PAIRS_AT_ONCE / max(near, 1))))
@@ -149,7 +168,10 @@ def dbscan(values: np.ndarray, reach: float, min_points: int, progress: Progress
     for start in starts:
         progress(0.5 * start / n, "Finding crowded rows")
         found = search.radius_neighbors(values[start : start + size], return_distance=False)
-        core[start : start + size] = [len(rows) >= min_points for rows in found]
+        # Each value is within reach of itself, so there is always something to add up.
+        starting = np.cumsum([0, *(len(rows) for rows in found[:-1])])
+        near_by = np.add.reduceat(copies[np.concatenate(found)], starting)
+        core[start : start + size] = near_by >= min_points
     crowded = np.flatnonzero(core)
     if not len(crowded):
         raise ValueError("DBSCAN found no clusters. Try a larger distance or fewer points")
@@ -173,7 +195,7 @@ def dbscan(values: np.ndarray, reach: float, min_points: int, progress: Progress
     for start in range(0, len(others), size):
         rows = others[start : start + size]
         found = inner.radius_neighbors(values[rows], return_distance=False)
-        labels[rows] = [labels[crowded[near_by]].min(initial=n) for near_by in found]
+        labels[rows] = [labels[crowded[others_near]].min(initial=n) for others_near in found]
     labels[labels == n] = -1
     return Fit(labels, int(labels.max()) + 1)
 
