@@ -5,3 +5,7 @@ out_*.txt
 *.log
 ~*.docx
 *.db
+
+# Local research data: do not commit
+/sample-data/
+.DS_Store
