@@ -145,7 +145,7 @@ try {
     await page.getByRole('checkbox', { name: '3D' }).uncheck()
     assert.ok(await canvas.evaluate((c) => c.isConnected), 'changing to 3D should keep the same canvas')
 
-    // Every plot shares one WebGL drawing, since some computers allow no more
+    // Every plot shares one WebGL drawing, since browsers allow only a few
     await page.getByRole('button', { name: '+ New plot' }).click()
     await expectPoints()
     await page.getByRole('tab', { name: 'Plot 1' }).click()

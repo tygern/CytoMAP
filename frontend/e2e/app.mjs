@@ -39,29 +39,33 @@ async function start(args) {
   }
 }
 
-export async function withApp(args, test) {
+// GitHub's Windows computers have no graphics card, so ask Chrome to draw in software there.
+const software = slow || (process.env.CI && process.platform === 'win32')
+
+/** Without `graphics`, act like a browser that cannot draw plots. */
+export async function withApp(args, test, { graphics = true } = {}) {
   const { app, url } = await start(args)
   let browser, page
   const problems = []
   const started = Date.now()
   try {
     browser = await chromium.launch({
-      channel: 'chrome', args: slow ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--use-angle=default'],
+      channel: 'chrome', args: software ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--use-angle=default'],
     })
     page = await browser.newPage({ viewport: { width: 1400, height: 850 } })
     page.setDefaultTimeout(8_000)
-    // Act like a computer without a graphics card, which may allow a single WebGL drawing.
-    await page.addInitScript(() => {
+    // Allow a single WebGL drawing, since browsers discard the oldest once there are too many.
+    await page.addInitScript((allowed) => {
       let first = null
       for (const Canvas of [HTMLCanvasElement, OffscreenCanvas]) {
         const original = Canvas.prototype.getContext
         Canvas.prototype.getContext = function (kind, ...rest) {
           if (!/webgl/.test(kind)) return original.call(this, kind, ...rest)
           first ??= this
-          return first === this ? original.call(this, kind, ...rest) : null
+          return allowed && first === this ? original.call(this, kind, ...rest) : null
         }
       }
-    })
+    }, graphics)
     page.on('pageerror', (error) => problems.push(error.message))
     page.on('console', (entry) => entry.type() === 'error' && problems.push(entry.text()))
     if (slow) {
@@ -70,7 +74,7 @@ export async function withApp(args, test) {
     }
     await page.goto(url)
     await test(page)
-    assert.deepEqual(problems, [])
+    assert.deepEqual(graphics ? problems : problems.filter((p) => !p.includes('WebGL')), [])
   } catch (error) {
     console.log(`Failed after ${Date.now() - started} ms. Problems on the page:`, problems)
     const folder = process.env.CYTOMAP_FAILURES

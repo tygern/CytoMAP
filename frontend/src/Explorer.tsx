@@ -601,7 +601,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             <PlotCanvas
               series={series} scales={scales} labels={axisNames.slice(0, scales.length)} shapes={drawnShapes}
               outlines={outlines} vertices={show(corners)} closed={closed} drawing={tool !== null && !in3d} dark={dark}
-              size={box} showing={showing} axes={axes} onClick={click} onFailure={onError}
+              size={box} showing={showing} axes={axes} onClick={click}
               picture={image && names.x === 'X' && names.y === 'Y' && !axisSettings[0].log && !axisSettings[1].log ? {
                 url: image.url, opacity: image.opacity,
                 bounds: [

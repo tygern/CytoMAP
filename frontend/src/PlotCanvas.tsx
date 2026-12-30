@@ -36,7 +36,6 @@ interface Props {
   showing: boolean
   axes: RefObject<SVGSVGElement | null>
   onClick: (point: Point) => void
-  onFailure: (message: string) => void
   onPick: (series: string, index: number) => void
   onMovedVertex: () => void
   onMoveVertex: (index: number, point: Point) => void
@@ -179,12 +178,6 @@ export function PlotCanvas(props: Props) {
         views: in3d ? orbit : flat,
         viewState: view,
         onViewStateChange: ({ viewState }) => setView(viewState as unknown as ViewState),
-        onError: (error) => {
-          console.error(error)
-          props.onFailure(
-            'The plot could not be drawn. Close other browser tabs, then reload this page. '
-            + `Nothing in your workspace is lost. (${error.message.slice(0, 120)})`)
-        },
         controller: { doubleClickZoom: false, dragPan: !dragging },
         pickingRadius: 4,
         getCursor: ({ isDragging }) => (drawing ? 'crosshair' : isDragging ? 'grabbing' : 'grab'),

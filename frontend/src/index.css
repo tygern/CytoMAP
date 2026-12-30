@@ -178,3 +178,5 @@ td:nth-child(3), td:nth-child(4) { width: 100px; }
 .replace { display: flex; gap: 6px; margin-bottom: 8px; }
 .choices { max-height: 240px; overflow-y: auto; }
 .choices div { display: flex; gap: 6px; margin-bottom: 3px; }
+.no-graphics { position: absolute; inset: 0; z-index: 1; display: grid; place-content: center; padding: 30px; background: #fff; text-align: center; }
+.no-graphics p { max-width: 460px; margin: 8px 0 0; color: #1c2530; }
