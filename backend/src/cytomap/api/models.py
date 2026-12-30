@@ -16,6 +16,11 @@ class ColumnRef(BaseModel):
     """For cell types."""
 
 
+class Edit(BaseModel):
+    revision: int | None = None
+    """The project's revision on screen. This is refused if anything has changed since."""
+
+
 class GateInfo(BaseModel):
     path: list[str]
     count: int
@@ -75,6 +80,11 @@ class SampleInfo(BaseModel):
     raster: ScanInfo | None
     cell: ScanInfo | None
     surfaces: list[SurfaceInfo]
+    warnings: list[str]
+    """What to know before relying on its values."""
+    contents: int
+    """Goes up when its cells, cell types, regions or surfaces change, which may not show in the
+    rest, such as when cells move."""
 
 
 class ProjectInfo(BaseModel):
@@ -106,7 +116,11 @@ class PathRequest(BaseModel):
     path: str
 
 
-class OpenRequest(PathRequest):
+class AddRequest(PathRequest, Edit):
+    pass
+
+
+class OpenRequest(PathRequest, Edit):
     discard: bool = False
     """Open it even though there are unsaved changes."""
 
@@ -149,7 +163,7 @@ class CsvSampleChoice(BaseModel):
     """Micrometres in one unit of the positions."""
 
 
-class CsvImportRequest(BaseModel):
+class CsvImportRequest(Edit):
     """Names map original to imported; anything left out is not imported."""
 
     path: str
@@ -165,7 +179,7 @@ class RegionFilter(BaseModel):
     regions: list[int]
 
 
-class PolygonGate(BaseModel):
+class PolygonGate(Edit):
     x: ColumnRef
     y: ColumnRef
     log: tuple[bool, bool] = (False, False)
@@ -182,12 +196,7 @@ class GateCount(BaseModel):
     total: int
 
 
-class Edit(BaseModel):
-    revision: int | None = None
-    """The project's revision on screen. The change is refused if anything has changed since."""
-
-
-class NewGate(PolygonGate, Edit):
+class NewGate(PolygonGate):
     samples: list[int]
     name: str
     replace: bool = False
@@ -227,7 +236,7 @@ class DrawingChange(DrawingInfo, Edit):
     pass
 
 
-class PointsRequest(BaseModel):
+class PointsRequest(Edit):
     data: DataType = "cells"
     columns: list[ColumnRef]
     gate: list[str] | None = None
@@ -249,7 +258,7 @@ class AnalysisInfo(BaseModel):
     """JSON schema that the form is built from."""
 
 
-class RunRequest(BaseModel):
+class RunRequest(Edit):
     options: dict[str, Any]
 
 

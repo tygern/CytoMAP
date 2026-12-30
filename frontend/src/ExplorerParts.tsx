@@ -89,11 +89,16 @@ export function readSpots(text: string): number[][] {
   return spots
 }
 
-export function SpotsDialog({ name: initial, spots, onClose, onSave }: {
+export function SpotsDialog({ name: initial, spots, saved, onClose, onSave }: {
+  /** The saved spots being edited, as they are now. Somebody may have changed them since the dialog opened. */
+  saved?: number[][]
   name: string; spots: number[][]; onClose: () => void; onSave: (name: string, spots: number[][]) => Promise<void>
 }) {
   const [name, setName] = useState(initial)
-  const [text, setText] = useState(spots.map((spot) => spot.map((v) => Number(v.toPrecision(9))).join(', ')).join('\n'))
+  const written = (list: number[][]) => list.map((spot) => spot.map((v) => Number(v.toPrecision(9))).join(', ')).join('\n')
+  const [text, setText] = useState(written(spots))
+  const [known, setKnown] = useState<number[][] | undefined>(spots)
+  const changed = initial !== '' && JSON.stringify(saved) !== JSON.stringify(known)
   const [error, setError] = useState<string | null>(null)
   const save = async () => {
     setError(null)
@@ -103,11 +108,21 @@ export function SpotsDialog({ name: initial, spots, onClose, onSave }: {
     <Modal title="Positions of spots" onClose={onClose}>
       <p>Type one spot on each line, as X, Y or X, Y, Z. You can also paste from a spreadsheet.</p>
       <textarea aria-label="Positions" rows={12} value={text} onChange={(e) => setText(e.target.value)} />
+      {changed && (
+        <div role="note" className="notes">
+          <p>{saved ? `Somebody changed ${initial} while you were editing it. It is now:` : `Somebody removed ${initial} while you were editing it.`}</p>
+          {saved && <pre>{written(saved.slice(0, 10))}{saved.length > 10 && `\nand ${saved.length - 10} more`}</pre>}
+          <div className="buttons">
+            {saved && <button type="button" onClick={() => { setKnown(saved); setText(written(saved)); setError(null) }}>Use these instead</button>}
+            <button type="button" onClick={() => { setKnown(saved); setError(null) }}>Keep what I typed</button>
+          </div>
+        </div>
+      )}
       {error && <p role="alert">{error}</p>}
       <footer>
         <form onSubmit={(e) => { e.preventDefault(); void save() }}>
           <input aria-label="Name" placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <button className="primary" disabled={!name.trim()}>Save</button>
+          <button className="primary" disabled={!name.trim() || changed}>Save</button>
         </form>
       </footer>
     </Modal>

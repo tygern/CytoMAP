@@ -1,6 +1,7 @@
 """Make neighbourhoods, and divide cells or neighbourhoods into regions."""
 
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Annotated, Literal
 
 import numpy as np
@@ -42,7 +43,6 @@ from cytomap.core.neighbourhoods import (
     Compatibility,
     cell_centred,
     cells_beyond,
-    labels_for_cells,
     raster_scan,
     thickness_of,
 )
@@ -53,6 +53,7 @@ from cytomap.core.prepare import (
     Scaling,
     needs_scaling,
 )
+from cytomap.core.provenance import mark_outdated, remember, set_labels, set_regions
 from cytomap.core.sample import Neighbourhoods, Sample, Table
 
 SECTION = "Neighbourhoods and regions"
@@ -140,6 +141,7 @@ def neighbourhoods(context: Context, options: NeighbourhoodOptions) -> Result:
     result.tables.append(DataTable("Neighbourhoods", columns, rows))
     if replaced:
         result.notes.append("Earlier neighbourhoods of this kind, and their regions, were replaced")
+    result.notes += mark_outdated(context.samples.values(), context.models)
     return result
 
 
@@ -312,6 +314,7 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
         if options.data != "cells" and _uses_density(options)
         else None,
     )
+    remember(model, samples, context.models)
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = found.labels + 1
     forget_regions(context, name)
@@ -383,19 +386,18 @@ def _store(
     for i, sample in enumerate(samples):
         table = sample.table(model.data)
         own = data.scatter(i, labels, len(table)).astype(np.int32)
-        table.labels[model.name] = own
-        if isinstance(table, Neighbourhoods):
-            cells = labels_for_cells(sample, table, own)
-            sample.labels[model.name] = cells
-            if model.data == "cell" and (beyond := cells_beyond(sample, table)):
-                result.notes.append(
-                    f"{sample.name}: {beyond:,} cells are not in any neighbourhood, so they have "
-                    "no region"
-                )
+        set_regions(sample, model, own)
+        beyond = cells_beyond(sample, sample.neighbourhoods["cell"]) if model.data == "cell" else 0
+        if beyond:
+            result.notes.append(
+                f"{sample.name}: {beyond:,} cells are not in any neighbourhood, so they have no "
+                "region"
+            )
         counts = np.bincount(own, minlength=model.n_clusters + 1)
         rows.append([sample.name, *counts[1:].tolist(), int(counts[0])])
         result.figures.append(region_map(sample.name, table, own, model))
     context.models[model.name] = model
+    result.notes += mark_outdated(context.samples.values(), context.models)
     result.tables.append(DataTable("Rows in each region", ["Sample", *model.names, "None"], rows))
 
 
@@ -540,25 +542,37 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
         names=[g.name.strip() or f"Region {i}" for i, g in enumerate(options.groups, 1)],
         flat=old.flat,
         outdated=old.outdated,
+        trained_on=old.trained_on,
+        came_from=old.came_from | {old.name: old.signature},
     )
     check_name(name, context.samples.values())
     unchanged = np.array_equal(becomes, np.arange(old.n_clusters + 1))
     if unchanged:
         new.centres, new.mixture, new.scaling = old.centres, old.mixture, old.scaling
-        new.options = old.options
+        new.options, new.came_from = old.options, old.came_from
+    new.came_from = {parent: seen for parent, seen in new.came_from.items() if parent != name}
     result = Result(changed=True)
-    tables = [t for s in context.samples.values() for t in (s, *s.neighbourhoods.values())]
+    tables = [(s, t) for s in context.samples.values() for t in (s, *s.neighbourhoods.values())]
     renamed = [
-        (t, becomes[t.labels[old.name]].astype(np.int32)) for t in tables if old.name in t.labels
+        (sample, table, becomes[table.labels[old.name]].astype(np.int32))
+        for sample, table in tables
+        if old.name in table.labels
     ]
-    forget_regions(context, name)
-    for table, labels in renamed:
-        table.labels[name] = labels
+    # Calibrating a sample since they were found still matters.
+    microns = {id(t): t.origins[old.name].microns for _, t in tables if old.name in t.origins}
+    if name != old.name:
+        forget_regions(context, name)
+    for sample, table, labels in renamed:
+        set_labels(sample, table, new, labels)
+        table.origins[name] = replace(
+            table.origins[name], microns=microns.get(id(table), sample.microns)
+        )
     for sample in context.samples.values():
         source = sample if new.data == "cells" else sample.neighbourhoods.get(new.data)
         if source is not None and name in source.labels:
             result.figures.append(region_map(sample.name, source, source.labels[name], new))
     context.models[name] = new
+    result.notes += mark_outdated(context.samples.values(), context.models)
     return result
 
 
@@ -603,16 +617,15 @@ def combine(context: Context, options: CombineOptions) -> Result:
         ]
     names = distinct(names)
     new = Model(name, "Combined", data, {"made_from": options.models}, len(kinds), names=names)
-    new.outdated = next((m.outdated for m in models if m.outdated), "")
+    remember(new, [], context.models)
     result = Result(changed=True)
     for (sample, table), code in zip(tables, codes, strict=True):
         match = (code[:, None] == kinds[None]).all(axis=2)
         labels = np.where(match.any(axis=1), match.argmax(axis=1) + 1, 0).astype(np.int32)
-        table.labels[name] = labels
-        if isinstance(table, Neighbourhoods):
-            sample.labels[name] = labels_for_cells(sample, table, labels)
+        set_regions(sample, new, labels)
         result.figures.append(region_map(sample.name, table, labels, new))
     context.models[name] = new
+    result.notes += mark_outdated(context.samples.values(), context.models)
     return result
 
 

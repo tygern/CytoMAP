@@ -144,6 +144,10 @@ def prepare(
             elif not table.averaged or as_counts in _NEED_TOTALS:
                 read = table.total  # Otherwise repeat MATLAB, whose slow scan had averages.
         columns = {name: read(name) for name in table.column_names() if name in channels}
+        if isinstance(table, Neighbourhoods):
+            for name, known in table.measured.items():
+                if name in columns:  # MATLAB's averages are 0 where nothing was measured.
+                    columns[name] = np.where(known > 0, columns[name], np.nan)
         channel_values = _columns(sample, columns, list(channels), "channel", len(table))
         keep = np.ones(len(table), dtype=np.bool_)
         if rows is not None:

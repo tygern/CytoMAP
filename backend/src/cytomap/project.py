@@ -7,13 +7,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
 from cytomap.core.model import Model
+from cytomap.core.provenance import PARENTS, WITHIN, mark_outdated, parents, settle
 from cytomap.core.sample import AXES, Drawing, Neighbourhoods, Sample, Table
 from cytomap.io import workspace
-from cytomap.io.upgrade import PARENTS, parents
 
 ABSENT = " (not in the file)"
 
@@ -37,11 +38,6 @@ class Draft:
     models: dict[str, Model]
     drawings: dict[str, Drawing]
     added: list[Sample] = field(default_factory=list)
-    originals: dict[str, Model] = field(init=False)
-    """The models before any were replaced."""
-
-    def __post_init__(self) -> None:
-        self.originals = dict(self.models)
 
 
 class Project:
@@ -122,12 +118,9 @@ class Project:
         """Make a checked draft current. Samples stay the same objects, with new contents."""
         with self.lock:
             changed = changed or altered(self.samples, draft.samples)
-            for name, before in draft.originals.items():
-                model = draft.models.get(name)
-                if model is None:
-                    outdate_within(draft.models, name, "removed")
-                elif model is not before and not _same_labels(self.samples, draft.samples, name):
-                    outdate_within(draft.originals, name, "found again")
+            settle(self.samples, draft.samples)
+            settle({}, dict(enumerate(draft.added)))
+            mark_outdated([*draft.samples.values(), *draft.added], draft.models)
             samples = {}
             for key, sample in draft.samples.items():
                 samples[key] = self.samples.get(key, sample)
@@ -197,7 +190,7 @@ class Project:
             self._opened_at = self.revision
             self.unsaved = False
         stale = [m.warning for m in contents.models.values() if m.outdated and contents.older]
-        return _update_notes(path, [*contents.notes, *stale])
+        return _update_notes(path, [*contents.notes, *stale]) + _sample_warnings(contents)
 
     def combine(
         self, path: Path, check: Callable[["Project"], object] = lambda new: None
@@ -207,6 +200,7 @@ class Project:
         _checked(contents, check, path)
         updated = _update_notes(path, contents.notes)
         with self.lock:
+            self._own_ids(contents)
             models, notes = self._renamed(contents)
             drawings = dict(self.drawings)
             for name, drawing in contents.drawings.items():
@@ -214,7 +208,7 @@ class Project:
             self.models, self.drawings = self.models | models, drawings
             self.changed()
             self.add(contents.samples)
-        return [*updated, *notes]
+        return [*updated, *_sample_warnings(contents), *notes]
 
     def import_models(self, path: str) -> tuple[list[str], list[str]]:
         """Add the regions saved in another workspace, ready to use on these samples.
@@ -225,9 +219,19 @@ class Project:
         with self.lock:
             models, notes = self._renamed(contents)
             self.models = self.models | models
+            notes += mark_outdated(self.samples.values(), self.models)
             if models:
                 self.changed()
         return list(models), notes
+
+    def _own_ids(self, contents: workspace.Contents) -> None:
+        """A workspace can be added twice, and each copy of a sample can then change."""
+        taken = {sample.id for sample in self.samples.values()}
+        fresh = {s.id: uuid4().hex for s in contents.samples if s.id in taken}
+        for sample in contents.samples:
+            sample.id = fresh.get(sample.id, sample.id)
+        for model in contents.models.values():
+            model.trained_on = {fresh.get(k, k): v for k, v in model.trained_on.items()}
 
     def _renamed(self, contents: workspace.Contents) -> tuple[dict[str, Model], list[str]]:
         """Give incoming regions names that nothing else has, wherever those names are used."""
@@ -248,43 +252,42 @@ class Project:
                     plain = name.removesuffix(ABSENT)
                     absent[name] = _free_name(f"{plain}{ABSENT}", taken)
         # Every name changes at once, or one might be renamed again because of another.
+        renamed = names | absent
         for sample in contents.samples:
             for table in (sample, *sample.neighbourhoods.values()):
                 table.labels = {names.get(name, name): v for name, v in table.labels.items()}
+                table.origins = {
+                    names.get(name, name): replace(origin, parents=_moved(origin.parents, renamed))
+                    for name, origin in table.origins.items()
+                }
         for model in incoming.values():
             model.name = names[model.name]
+            model.came_from = _moved(model.came_from, renamed)
             for key in PARENTS:
                 used = model.options.get(key)
                 if isinstance(used, str):
-                    model.options[key] = (names | absent).get(used, used)
+                    model.options[key] = renamed.get(used, used)
                 elif isinstance(used, list):
-                    model.options[key] = [(names | absent).get(name, name) for name in used]
+                    model.options[key] = [renamed.get(name, name) for name in used]
         notes = [f"{old} was added as {new}" for old, new in names.items() if old != new]
         notes += [model.warning for model in incoming.values() if model.outdated]
         return {model.name: model for model in incoming.values()}, notes
 
 
 def outdate_within(models: dict[str, Model], name: str, happened: str) -> None:
-    """Regions within others cannot be found the same way once those are different or gone."""
+    """Regions within others cannot be found the same way once those are gone."""
     for model in models.values():
-        if model.name != name and name in parents(model, ("within", "within_model")):
+        if name in parents(model, WITHIN):
             model.outdated = model.outdated or f"{name}, which it is within, was {happened}"
+    mark_outdated([], models)
 
 
-def _same_labels(before: dict[int, Sample], after: dict[int, Sample], name: str) -> bool:
-    """Whether every row is still in the same region."""
+def _moved(versions: dict[str, str], names: dict[str, str]) -> dict[str, str]:
+    return {names.get(name, name): version for name, version in versions.items()}
 
-    def labels(sample: Sample | None) -> dict[str, np.ndarray]:
-        if sample is None:
-            return {}
-        tables: list[tuple[str, Table]] = [("cells", sample), *sample.neighbourhoods.items()]
-        return {data: t.labels[name] for data, t in tables if name in t.labels}
 
-    for key in before.keys() | after.keys():
-        old, new = labels(before.get(key)), labels(after.get(key))
-        if old.keys() != new.keys() or any(not np.array_equal(old[k], new[k]) for k in old):
-            return False
-    return True
+def _sample_warnings(contents: workspace.Contents) -> list[str]:
+    return [warning for sample in contents.samples for warning in sample.warnings]
 
 
 def _checked(
@@ -375,6 +378,8 @@ def copy_columns(sample: Sample) -> Sample:
             channels=dict(table.channels),
             gates=dict(table.gates),
             labels=dict(table.labels),
+            origins=dict(table.origins),
+            unchecked=set(table.unchecked),
             **extra,
         )
 

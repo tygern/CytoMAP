@@ -84,6 +84,26 @@ function surfaces(app, names, out)
     end
     writematrix([tries sizes], fullfile(out, 'surfaces.csv'));
     writematrix(within, fullfile(out, 'surfaces-inside.csv'));
+
+    % Holes just below, at and above the limit, and filling holes before leaving out small pieces.
+    sizes = [];
+    [x, y] = ndgrid(0:8, 0:8);
+    grid = [x(:) y(:)];
+    two = 5 * grid(~(ismember(grid(:, 1), [3 5]) & grid(:, 2) == 4), :);
+    for limit = [99 100 101], sizes(end + 1) = area(wrap(two, 4.5, 0, limit)); end %#ok
+    hollow = grid(any(abs(grid - 4) > 2, 2), :);
+    sizes(end + 1) = area(wrap([hollow; grid + 14], 0.9, 50, 50));
+    [x, y, z] = ndgrid(0:8, 0:8, 0:8);
+    grid = [x(:) y(:) z(:)];
+    three = 3 * grid(~(ismember(grid(:, 1), [3 5]) & all(grid(:, 2:3) == 4, 2)), :);
+    for limit = [71 72 73], sizes(end + 1) = volume(wrap(three, 2.7, 0, limit)); end %#ok
+    writematrix(sizes', fullfile(out, 'surface-limits.csv'));
+end
+
+function shape = wrap(points, radius, smallest, largest)
+    shape = alphaShape(points, radius);
+    shape.RegionThreshold = smallest;
+    shape.HoleThreshold = largest;
 end
 
 function ripley(app, names, types, main, out)

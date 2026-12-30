@@ -4,6 +4,7 @@ Always change cell types and channels here, so that everything worked out from t
 """
 
 from dataclasses import replace
+from hashlib import sha256
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from cytomap.core.sample import (
     GatePath,
     GateShape,
     Neighbourhoods,
+    Origin,
     Sample,
     Scan,
     Table,
@@ -78,6 +80,7 @@ def set_channel(sample: Sample, name: str, values: np.ndarray) -> list[str]:
             "Choose another"
         )
     replaced = name in sample.channels
+    sample.unchecked.discard(name)
     values = np.asarray(values, dtype=np.float64)
     sample.channels[name] = np.where(np.isfinite(values), values, np.nan)
     for table in sample.neighbourhoods.values():
@@ -115,6 +118,7 @@ def rename_channel(sample: Sample, old: str, new: str) -> None:
         if new in table.channels:
             raise ValueError(f"{sample.name} already has a channel called {new}")
     sample.channels = {new if k == old else k: v for k, v in sample.channels.items()}
+    sample.unchecked = {new if k == old else k for k in sample.unchecked}
     for table in sample.neighbourhoods.values():
         if old in table.own:
             continue
@@ -130,6 +134,7 @@ def rename_channel(sample: Sample, old: str, new: str) -> None:
 def remove_channel(sample: Sample, name: str) -> list[str]:
     """Returns gates that were drawn on it. They keep their cells but lose their outline."""
     sample.channels.pop(name, None)
+    sample.unchecked.discard(name)
     for table in sample.neighbourhoods.values():
         table.forget(channel=name)
     return _detach(sample, name)
@@ -183,9 +188,18 @@ def remove_gate(sample: Sample, gone: GatePath) -> None:
 
 
 def lasting_labels(sample: Sample) -> dict[str, np.ndarray]:
-    """Regions found from the cells themselves, not from neighbourhoods that may be discarded."""
-    from_scans = {name for table in sample.neighbourhoods.values() for name in table.labels}
-    return {name: values for name, values in sample.labels.items() if name not in from_scans}
+    """Regions found from the cells themselves, not from neighbourhoods that may be discarded.
+
+    Regions within or made from those of neighbourhoods would mean nothing without them.
+    """
+    lost = {name for table in sample.neighbourhoods.values() for name in table.labels}
+    while more := {
+        name
+        for name, origin in sample.origins.items()
+        if name in sample.labels and name not in lost and lost & origin.parents.keys()
+    }:
+        lost |= more
+    return {name: values for name, values in sample.labels.items() if name not in lost}
 
 
 def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
@@ -195,11 +209,34 @@ def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
         channels={k: v[rows] for k, v in sample.channels.items()},
         gates={k: v[rows] for k, v in sample.gates.items()},
         labels={k: v[rows] for k, v in lasting_labels(sample).items()},
+        origins=dict(sample.origins),
+        unchecked=set(sample.unchecked),
         shapes=dict(sample.shapes),
         group=sample.group,
         annotation=sample.annotation,
         microns=sample.microns,
     )
+
+
+def _joined(samples: list[Sample], names: list[str]) -> dict[str, Origin]:
+    """Together, regions still match what they came from if they did in every sample."""
+
+    def join(versions: list[str]) -> str:
+        return (
+            versions[0] if len(versions) == 1 else sha256(" ".join(versions).encode()).hexdigest()
+        )
+
+    joined = {}
+    for name in names:
+        if all(name in s.origins for s in samples):
+            origins = [s.origins[name] for s in samples]
+            shared = [p for p in origins[0].parents if all(p in o.parents for o in origins)]
+            joined[name] = Origin(
+                join([o.version for o in origins]),
+                {p: join([o.parents[p] for o in origins]) for p in shared},
+                origins[0].microns,
+            )
+    return joined
 
 
 def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
@@ -243,6 +280,8 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         channels={c: np.concatenate([s.channels[c] for s in samples]) for c in channels},
         gates={p: np.concatenate([flags(s, p) for s in samples]) for p in gates},
         labels={m: np.concatenate([s.labels[m] for s in samples]) for m in labels},
+        origins=_joined(samples, labels),
+        unchecked={c for s in samples for c in s.unchecked if c in channels},
         group=samples[0].group,
         annotation=samples[0].annotation,
         microns=samples[0].microns,
@@ -278,8 +317,14 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         notes.append(f"{repeated:,} cells were in more than one sample, and were counted once")
         for path, member in merged.gates.items():
             merged.gates[path] = np.bincount(cell, member)[cell] > 0
+        unclear = {
+            model: np.bincount(cell, given != given[first][cell])[cell] > 0
+            for model, given in merged.labels.items()
+        }
         for model, given in merged.labels.items():
-            differs = np.bincount(cell, given != given[first][cell])[cell] > 0
+            differs = unclear[model]
+            for parent in merged.origins[model].parents if model in merged.origins else ():
+                differs = differs | unclear.get(parent, differs)
             if differs.any():
                 merged.labels[model] = np.where(differs, 0, given).astype(np.int32)
                 notes.append(

@@ -30,7 +30,7 @@ from cytomap.core.editing import (
 )
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
-from cytomap.core.neighbourhoods import labels_for_cells
+from cytomap.core.provenance import mark_outdated, remember, set_regions
 from cytomap.core.sample import (
     AXES,
     CELL_COUNT,
@@ -40,9 +40,8 @@ from cytomap.core.sample import (
     Neighbourhoods,
     Sample,
 )
-from cytomap.io.upgrade import densities_of
 from cytomap.jobs import Jobs
-from cytomap.project import Project, outdate_within
+from cytomap.project import Project
 
 
 def editing_routes(
@@ -57,17 +56,17 @@ def editing_routes(
         """``seen`` is the revision that the person was looking at. ``action`` must find its samples
         itself, since others may be open by the time that it runs."""
 
-        def work() -> object:
+        def work() -> list[str]:
             # Held throughout, so that nobody sees half of the change.
             with project.lock:
                 project.must_be_at(seen)
                 with project.all_or_nothing():
                     notes = action()
+                    outdated = mark_outdated(project.samples.values(), project.models)
                 project.changed()
-            return notes
+            return [*(notes if isinstance(notes, list) else []), *outdated]
 
-        notes = jobs.exclusively(work)
-        return describe(notes if isinstance(notes, list) else None)
+        return describe(jobs.exclusively(work))
 
     def find_all(ids: list[int]) -> list[Sample]:
         if not ids:
@@ -154,6 +153,10 @@ def editing_routes(
                         raise ValueError(f"There is already a channel called {new}")
                     if isinstance(table, Neighbourhoods):
                         table.own = (table.own - {request.name}) | ({new} if new else set())
+                        if request.name in table.unchecked:
+                            table.unchecked = (table.unchecked - {request.name}) | (
+                                {new} if new else set()
+                            )
                     table.channels = {
                         (new or k) if k == request.name else k: v
                         for k, v in table.channels.items()
@@ -200,9 +203,8 @@ def editing_routes(
 
     @router.patch("/samples/{sample_id}")
     def edit_sample(sample_id: int, request: SampleChange) -> ProjectInfo:
-        def work() -> list[str]:
+        def work() -> None:
             sample = find(sample_id)
-            stale = _from_densities(project, sample)
             if request.name is not None:
                 name = checked_name(request.name)
                 if any(s.name == name for s in project.samples.values() if s is not sample):
@@ -212,14 +214,8 @@ def editing_routes(
                 sample.group = request.group
             if "annotation" in request.model_fields_set:
                 sample.annotation = request.annotation
-            if request.microns is None or request.microns == sample.microns:
-                return []
-            set_microns(sample, request.microns)
-            for model in stale:
-                model.outdated = model.outdated or (
-                    f"it uses densities, and {sample.name} was calibrated after it was found"
-                )
-            return [model.warning for model in stale]
+            if request.microns is not None:
+                set_microns(sample, request.microns)
 
         return change(work, request.revision)
 
@@ -272,17 +268,6 @@ def editing_routes(
         return change(work, revision)
 
     return router
-
-
-def _from_densities(project: Project, sample: Sample) -> list[Model]:
-    """Regions that depend on the size of this sample's neighbourhoods."""
-
-    def used(model: Model) -> bool:
-        table = sample.neighbourhoods.get(model.data) if model.data != "cells" else None
-        trained = sample.name in model.options.get("samples", [])
-        return trained or (table is not None and model.name in table.labels)
-
-    return [m for m in project.models.values() if densities_of(m) and used(m)]
 
 
 def checked_name(name: str) -> str:
@@ -338,17 +323,15 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
             inside &= np.isin(table.labels[gate.region.model], gate.region.regions)
         if parents:
             inside &= np.any([v > 0 for v in columns(sample, table, parents)], axis=0)
-        found.append((sample, table, inside.astype(np.int32)))
+        found.append((sample, inside.astype(np.int32)))
     for sample in project.samples.values():
         for table in (sample, *sample.neighbourhoods.values()):
             table.labels.pop(name, None)
-    for sample, table, labels in found:
-        table.labels[name] = labels
-        if isinstance(table, Neighbourhoods):
-            sample.labels[name] = labels_for_cells(sample, table, labels)
-    if name in project.models:
-        outdate_within(project.models, name, "drawn again")
-    project.models[name] = Model(name, "Drawn", gate.data, options, 1, names=[name])
+    model = Model(name, "Drawn", gate.data, options, 1, names=[name])
+    remember(model, samples, project.models)
+    for sample, labels in found:
+        set_regions(sample, model, labels)
+    project.models[name] = model
 
 
 def _title(column: ColumnRef) -> str:

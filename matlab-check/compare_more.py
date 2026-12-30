@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from compare import order, report, result
+from compare import report, result
 from scipy.spatial import procrustes
 from sklearn.neighbors import NearestNeighbors
 
@@ -82,6 +82,16 @@ def main(data: Path, out: Path, image: Path) -> None:
         report(f"{what}: size and edge", [size, edge], [shape.size, shape.edge])
         report(f"{what}: points inside", inside[:, i], surfaces.inside(shape, points[:, :n]))
 
+    grid = np.stack(np.meshgrid(range(9), range(9), indexing="ij"), -1).reshape(-1, 2)
+    gone = np.isin(grid[:, 0], [3, 5]) & (grid[:, 1] == 4)
+    hollow = grid[(abs(grid - 4) > 2).any(axis=1)]
+    mine = [surfaces.alpha_shape(5 * grid[~gone], 4.5, 0, limit).size for limit in (99, 100, 101)]
+    mine += [surfaces.alpha_shape(np.vstack([hollow, grid + 14]), 0.9, 50, 50).size]
+    grid = np.stack(np.meshgrid(*[range(9)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    gone = np.isin(grid[:, 0], [3, 5]) & (grid[:, 1:] == 4).all(axis=1)
+    mine += [surfaces.alpha_shape(3 * grid[~gone], 2.7, 0, limit).size for limit in (71, 72, 73)]
+    report("holes at the limit, then small pieces", read("surface-limits")[:, 0], mine)
+
     print("Ripley's clustering, with the cells flattened")
     for sample in samples:
         sample.channels["Z"] = np.zeros(len(sample))
@@ -91,19 +101,18 @@ def main(data: Path, out: Path, image: Path) -> None:
                    window=window, surface="Tissue" if area == "Tissue" else "")  # fmt: skip
         table = pd.DataFrame(done.tables[0].rows, columns=done.tables[0].columns)
         lines = pd.read_csv(out / f"ripley-{area}.csv", header=None)
-        theirs = np.concatenate([np.array(v.split(), float) for v in lines[2]])
-        reach = np.concatenate([np.array(v.split(), float) for v in lines[1]])
         # It writes the type from Type1CD3.csv as All/1CD3.
         offered = {name.split("/")[-1] for name in lines[0]}
         kept = table["Cell type"].str.removeprefix("Type").isin(offered)
         if not kept.all():
             print(f"  The original cannot choose {', '.join(table['Cell type'][~kept].unique())}")
         table = table[kept]
-        # The original does not say which sample and type each is, so match the sorted values.
-        a, b = order(theirs, reach), order(table["L"], table["Distance"])
-        report(
-            f"L for every type and sample, {window.lower()}", theirs[a], table["L"].to_numpy()[b]
-        )
+        # Each line has the samples one after another, in their order.
+        for name, distances, values in lines.to_numpy():
+            own = table[table["Cell type"].str.removeprefix("Type") == name.split("/")[-1]]
+            theirs = [np.array(v.split(), float) for v in (distances, values)]
+            report(f"{name}, {window.lower()}: distances", theirs[0], own["Distance"])
+            report(f"{name}, {window.lower()}: L", theirs[1], own["L"])
 
     print("Image")
     picture = read("image")

@@ -92,6 +92,8 @@ def cell_centred(
 
 def effective_size(sample: Sample, hoods: Neighbourhoods, progress: Progress) -> Floats:
     """Area or volume of the part of each neighbourhood that is inside the tissue."""
+    if hoods.effective_size is None and hoods.mode == "MATLAB fast":
+        hoods.effective_size = np.full(len(hoods), hoods.size)
     if hoods.effective_size is None:
         work = _hull_sizes if hoods.averaged else _sizes_in_tissue
         hoods.effective_size = work(sample, hoods, progress)
@@ -274,6 +276,7 @@ def _scan(
         flat=bool(thickness == 0),
         radius=radius,
         dimensions=dimensions,
+        mode=mode,
         averaged=mode == "MATLAB slow",
         effective_size=np.full(len(centres), size) if mode == "MATLAB fast" else None,
     )

@@ -82,6 +82,9 @@ def features(
     rows: Sequence[np.ndarray] | None = None,
     scaling: Scaling | None = None,
 ) -> Prepared:
+    for channel in channels:
+        if channel.name in context.models:
+            context.model(channel.name)
     return prepare(
         samples,
         data,

@@ -15,10 +15,10 @@ from pydantic import BaseModel, ValidationError
 from cytomap.analyses.base import REGISTRY, Context, DataTable, Result
 from cytomap.analyses.extensions import PREFIX
 from cytomap.api.models import (
+    AddRequest,
     AnalysisInfo,
     JobInfo,
     ModelInfo,
-    PathRequest,
     ProjectInfo,
     ResultInfo,
     RunRequest,
@@ -73,7 +73,8 @@ def analysis_routes(
             project.commit(draft, result.changed)
             return result
 
-        started = describe_job(jobs.start(chosen.title, work), with_result=False)
+        job = jobs.start(chosen.title, work, lambda: project.must_be_at(request.revision))
+        started = describe_job(job, with_result=False)
         # It may have finished already. Say it is running, so that the result is asked for.
         return started.model_copy(update={"status": "running"})
 
@@ -119,8 +120,12 @@ def analysis_routes(
         return describe()
 
     @router.post("/models/import")
-    def import_models(request: PathRequest) -> ProjectInfo:
-        added, notes = jobs.exclusively(lambda: project.import_models(request.path))
+    def import_models(request: AddRequest) -> ProjectInfo:
+        def work() -> tuple[list[str], list[str]]:
+            project.must_be_at(request.revision)
+            return project.import_models(request.path)
+
+        added, notes = jobs.exclusively(work)
         return describe(
             [f"Added {', '.join(added)}" if added else "That file has no saved regions", *notes]
         )

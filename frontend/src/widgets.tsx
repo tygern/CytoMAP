@@ -73,7 +73,8 @@ export function CheckList({ options, chosen, onChange, extra, label }: {
  * kept for correction and passed on as NaN, so that it cannot be mistaken for the last number. */
 export function NumberInput({ value, onChange, label, placeholder, settled, strict, drafts }: {
   value: number | null
-  onChange: (value: number | null) => void
+  /** With `settled`, it may answer whether the change was made. If not, the text stays to be corrected. */
+  onChange: (value: number | null) => unknown
   label: string
   placeholder?: string
   settled?: boolean
@@ -85,16 +86,33 @@ export function NumberInput({ value, onChange, label, placeholder, settled, stri
     (Number.isNaN(number) ? drafts?.get(label) ?? '' : number === null ? '' : String(number))
   const [text, setText] = useState(written(value))
   const [shown, setShown] = useState(value)
+  const [refused, setRefused] = useState(false)
+  /** What was last sent to be saved. Its arrival should not disturb whatever people have typed since. */
+  const [sent, setSent] = useState<number | null>()
   if (!Object.is(value, shown)) {
     // Something else changed the value, so show it.
     setShown(value)
-    setText(written(value))
+    if (!Object.is(value, sent)) setText(written(value))
+    setSent(undefined)
   }
   const read = (typed: string) => (typed.trim() === '' ? null : Number(typed))
-  const wrong = strict ? Number.isNaN(value) : !['', '-', '.', '-.'].includes(text.trim()) && !Number.isFinite(read(text))
+  const wrong = refused || (strict && !settled) ? refused || Number.isNaN(value) : !['', '-', '.', '-.'].includes(text.trim()) && !Number.isFinite(read(text))
   const settle = () => {
     const next = read(text)
-    if (settled && next !== shown && (next === null || Number.isFinite(next))) onChange(next)
+    const usable = next === null || Number.isFinite(next)
+    if (settled && (next !== shown || refused) && (usable || strict)) {
+      const answer = onChange(usable ? next : Number.NaN)
+      if (answer instanceof Promise) {
+        setSent(next)
+        void answer.then((made) => {
+          setRefused(!made)
+          if (made) return
+          setSent(undefined)
+          setText(text)
+        })
+        return
+      }
+    }
     if (Number.isNaN(shown)) return
     // Whoever is told may refuse the change, so go back to the current value until it really changes.
     setText(written(shown))
@@ -163,6 +181,17 @@ export function shared(samples: Sample[], data: string) {
 
 export const mixedNote = (mixed: string[]) =>
   `${mixed.join(', ')} cannot be used for these samples together, because in some it was made for neighbourhoods and in others it is an average of the cells.`
+
+/** Where chosen regions are now, by name, or null if the names do not say. */
+export function followRegions(chosen: number[], before: string[], now: string[]): number[] | null {
+  if (before.join('\n') === now.join('\n')) return chosen
+  const once = (names: string[], name: string) => names.filter((n) => n === name).length === 1
+  const found = chosen.map((number) => {
+    const name = before[number - 1]
+    return once(before, name) && once(now, name) ? now.indexOf(name) + 1 : 0
+  })
+  return found.includes(0) ? null : found
+}
 
 export const outdatedNote = (model: Model) =>
   `${model.name} is out of date: ${model.outdated}. Find or draw it again before relying on it.`

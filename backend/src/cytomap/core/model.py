@@ -1,11 +1,19 @@
 """A trained clustering."""
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from cytomap.core.sample import DataType
+
+_ONLY_NAMES = {
+    "samples", "axes", "cell_types", "channels", "within", "within_model", "made_from",
+    "order_by", "order_name", "order_equation",
+}  # fmt: skip
+"""Settings that can change just because something else was renamed."""
 
 
 @dataclass
@@ -25,6 +33,10 @@ class Model:
     """How values were normalised across the samples it was trained on, to do the same again."""
     flat: bool | None = None
     """Whether it was found from densities of areas, not volumes. None if it did not use either."""
+    trained_on: dict[str, float] = field(default_factory=dict)
+    """The id of each sample that it was found from, and its micrometres per unit at the time."""
+    came_from: dict[str, str] = field(default_factory=dict)
+    """The signature that each model it is within or made from had at the time."""
     outdated: str = ""
     """Why it should be found or drawn again before it is reused, such as "it was made before the
     samples were calibrated". Its labels are kept, but it cannot be applied to more samples."""
@@ -35,6 +47,16 @@ class Model:
     def __post_init__(self) -> None:
         self.colours = self.colours or region_colours(self.n_clusters)
         self.names = self.names or [f"Region {i + 1}" for i in range(self.n_clusters)]
+
+    @property
+    def signature(self) -> str:
+        """Differs if other regions would be found. Names and colours do not matter."""
+        settings = {k: v for k, v in self.options.items() if k not in _ONLY_NAMES}
+        numbers = {"centres": self.centres} | (self.mixture or {})
+        parts = [self.algorithm, self.data, self.n_clusters, self.scaling, settings]
+        parts += [[k, v.dtype.str, v.tolist()] for k, v in numbers.items() if v is not None]
+        text = json.dumps(parts, sort_keys=True, default=str)
+        return hashlib.blake2b(text.encode(), digest_size=16).hexdigest()
 
     @property
     def warning(self) -> str:

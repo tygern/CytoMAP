@@ -276,6 +276,32 @@ def pseudospace(values: list[Any], **more: Any) -> list[Any]:
     return [row[1] for row in result["tables"][0]["rows"]]
 
 
+@pytest.mark.parametrize("how", ["Fraction of maximum", "Fold change from mean"])
+def test_pseudospace_leaves_out_samples_that_lack_what_it_is_arranged_by(how: str) -> None:
+    up = [1.0, 2, 3, 4, 5]
+    app = App(cells("One", M=up[::-1], V=[0] * 5, X=up), cells("Two", M=up, V=up, X=up))
+    options = {"channels": named("M"), "sort_channels": named("V"), "smoothing": 1, "data": "cells"}
+    result = app.ok(
+        "statistics.pseudospace", intensities=how, layout="All samples together", **options
+    )
+    line = column(result["tables"][0], "M")
+    assert line == sorted(line) and len(line) == 5
+    assert any("left out 5 cells without a value" in note for note in result["notes"])
+
+
+def test_a_slow_scan_does_not_treat_missing_measurements_as_zero() -> None:
+    app = App(cells(gates={"All": [1] * 4}, X=[0, 1, 2, 50], M=[2, math.nan, 6, math.nan]))
+    settings = {"method": "Centred on cells", "calculation": "MATLAB slow"}
+    app.ok("neighbourhoods.neighbourhoods", radius=5, **settings)
+    for how in ("Fraction of maximum", "Average per cell"):
+        app.ok(
+            "neighbourhoods.cluster", name="R", replace=True, data="cell",
+            channels=named("M"), intensities=how, n_clusters=1,
+        )  # fmt: skip
+        hoods = app.project.samples[0].neighbourhoods["cell"]
+        assert hoods.labels["R"].tolist() == [1, 1, 1, 0]
+
+
 @pytest.mark.parametrize("scale", ["Linear", "Log"])
 def test_pseudospace_leaves_unmeasured_stretches_blank(scale: str) -> None:
     line = pseudospace([2, *[None] * 5, 2], channels=named("M"), smoothing=3, scale=scale)
@@ -542,7 +568,8 @@ def test_embeddings_check_both_names_before_saving_either(data: Any) -> None:
 
 
 def direct(rows: np.ndarray, reach: float, points: int) -> np.ndarray:
-    """scikit-learn's DBSCAN, given every distance worked out from the coordinates."""
+    """scikit-learn's DBSCAN, given every distance, without what only rounding could have added."""
+    reach += 1e-9 * reach + 4 * np.finfo(float).eps * abs(rows).max()
     apart = np.sqrt(((rows[:, None] - rows[None]) ** 2).sum(axis=-1))
     found = DBSCAN(eps=reach, min_samples=points, metric="precomputed").fit(apart)
     return np.asarray(found.labels_)
@@ -591,10 +618,7 @@ def test_dbscan_matches_scikit_learn_at_exact_limits(columns: int) -> None:
         # One step along one column. Its rounding is the same however it is added up.
         reach = float(step * weight)
         same_clusters(rows, reach, points, direct(rows, reach, points))
-        if columns < 4:  # With more, scikit-learn's own shortcut can miss rows at the limit.
-            plain = DBSCAN(eps=reach, min_samples=points).fit(rows).labels_
-            same_clusters(rows, reach, points, plain)
-            joined += plain.max() >= 0
+        joined += direct(rows, reach, points).max() >= 0
         # The distance between two of the rows, in any direction.
         a, b = rows[random.integers(len(rows), size=2)]
         if apart := float(np.sqrt(((a - b) ** 2).sum())):

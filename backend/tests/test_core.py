@@ -177,3 +177,68 @@ def test_lle(hessian: bool) -> None:
     fitted = np.linalg.lstsq(np.column_stack([placed, np.ones(400)]), sheet, rcond=None)[0]
     left_over = sheet - np.column_stack([placed, np.ones(400)]) @ fitted
     assert left_over.std() < 0.15
+
+
+@pytest.mark.parametrize(("dimensions", "spacing", "hole"), [(2, 5, 100), (3, 3, 72)])
+def test_holes_exactly_at_the_limit_are_filled(dimensions: int, spacing: int, hole: int) -> None:
+    grid = np.stack(np.meshgrid(*[np.arange(9)] * dimensions), -1).reshape(-1, dimensions)
+    gone = np.isin(grid[:, 0], [3, 5]) & (grid[:, 1:] == 4).all(axis=1)
+    points = spacing * grid[~gone].astype(float)
+    whole = (8 * spacing) ** dimensions
+    for largest, size in ((hole * 0.999, whole - hole), (hole, whole)):
+        found = surfaces.alpha_shape(points, 0.9 * spacing, largest_hole=largest)
+        assert found.size == pytest.approx(size)
+
+
+def test_pieces_exactly_at_the_limit_are_kept() -> None:
+    block = np.stack(np.meshgrid(range(6), range(6), range(3)), -1).reshape(-1, 3).astype(float)
+    assert surfaces.alpha_shape(block, 5, smallest_region=50).size == pytest.approx(50)
+    with pytest.raises(ValueError, match="No surface"):
+        surfaces.alpha_shape(block, 5, smallest_region=50.01)
+
+
+def test_holes_are_filled_before_small_pieces_are_left_out() -> None:
+    """MATLAB gives 128 here."""
+    grid = np.stack(np.meshgrid(np.arange(9), np.arange(9)), -1).reshape(-1, 2)
+    hollow = grid[(abs(grid - 4) > 2).any(axis=1)]  # An area of 30 around a hole of 34.
+    found = surfaces.alpha_shape(np.vstack([hollow, grid + 14]), 0.9, 50, 50)
+    assert found.size == pytest.approx(128)
+
+
+def test_inside_a_flat_stack_takes_little_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wide triangles over a gap used to be compared with every point."""
+    monkeypatch.setattr(surfaces, "PAIRS_AT_ONCE", 1000)
+    steps = np.arange(0, 101, 5.0)
+    points = np.stack(np.meshgrid(steps, steps, [0, 10]), -1).reshape(-1, 3)
+    points = points[np.linalg.norm(points[:, :2] - 50, axis=1) >= 30]
+    surface = surfaces.alpha_shape(points, 60, 50, 50)
+    top = np.stack(np.meshgrid(np.arange(1, 100, 7.0), np.arange(1, 100, 7.0), [10]), -1)
+    top = top.reshape(-1, 3)
+    pairs = []
+    original = surfaces._triangle_distance
+
+    def counted(corners: np.ndarray, points: np.ndarray) -> np.ndarray:
+        pairs.append(len(points))
+        return original(corners, points)
+
+    monkeypatch.setattr(surfaces, "_triangle_distance", counted)
+    assert surfaces.inside(surface, top).all()
+    assert sum(pairs) < 20 * len(top)
+    pairs.clear()
+    above = surfaces.signed_distance(surface, top + [0, 0, 5])
+    np.testing.assert_allclose(above, -5)
+    assert max(pairs) < 1000 + len(surface.faces)
+
+
+def test_dbscan_treats_rounding_at_the_limit_as_equal() -> None:
+    for steps in (np.arange(11) / 10, np.arange(11) / 10 + 1000, np.arange(11) / 30):
+        rows = np.repeat(steps, 20)[:, None]
+        reach = 1 / 30 if steps[-1] < 1 else 0.1
+        assert clustering.dbscan(rows, reach, 10).n_clusters == 1
+        assert clustering.dbscan(rows, reach * 0.9999, 10).n_clusters == 11
+
+
+@pytest.mark.parametrize("weight", [1, 2, 5])
+def test_dbscan_keeps_groups_of_identical_rows_apart(weight: float) -> None:
+    rows = weight * np.repeat([0.0, 1.0], 10)[:, None]
+    assert clustering.dbscan(rows, 0, 10).n_clusters == 2

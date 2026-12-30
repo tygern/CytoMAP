@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { describeError, importCsv, type CsvInspection, type Project } from './api'
+import { describeError, type CsvImport, type CsvInspection } from './api'
 import { Modal } from './Modal'
 
 const AXES = ['X', 'Y', 'Z'] as const
@@ -63,10 +63,10 @@ function RenameList({ title, items, onChange }: {
   )
 }
 
-export function ImportDialog({ found, onClose, onImported }: {
+export function ImportDialog({ found, onClose, onImport }: {
   found: CsvInspection
   onClose: () => void
-  onImported: (project: Project) => void
+  onImport: (choices: CsvImport) => Promise<void>
 }) {
   const [samples, setSamples] = useState(() =>
     found.samples.map((s) => ({ ...s, include: true, group: '1', annotation: '' })))
@@ -86,7 +86,7 @@ export function ImportDialog({ found, onClose, onImported }: {
     setBusy(true)
     setError(null)
     try {
-      onImported(await importCsv({
+      await onImport({
         path: found.path,
         samples: included.map(({ path, name, group, annotation }) => ({
           path, name, group: Number(group), annotation: annotation.trim() ? Number(annotation) : null,
@@ -95,7 +95,7 @@ export function ImportDialog({ found, onClose, onImported }: {
         channels: chosen(channels.filter((c) => !used.includes(c.original))),
         positions,
         missing_value: fill.trim() ? Number(fill) : null,
-      }))
+      })
     } catch (reason) {
       setError(describeError(reason))
       setBusy(false)

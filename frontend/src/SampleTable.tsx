@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { describeError, editSample, importModels, orderSamples, removeDrawing, removeModel, removeSample, removeSurface, editChannel, type Project } from './api'
 import { edit, Outdated } from './edits'
 import { FileBrowser } from './FileBrowser'
@@ -13,14 +13,39 @@ export function SampleTable({ project, onProject, onClose }: {
 }) {
   const [error, setError] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
-  const act = async (action: (revision: number) => Promise<Project>) => {
-    setError(null)
-    try {
-      onProject(await edit(project.revision, action))
-    } catch (reason) {
-      if (reason instanceof Outdated) onProject(reason.project)
-      setError(describeError(reason))
+  /** What people typed that is not saved. It stays in its box. */
+  const unsaved = useRef(new Set<string>())
+  const waiting = useRef(new Set<Promise<boolean>>())
+  const refuse = (typed: string, reason: string) => {
+    unsaved.current.add(typed)
+    setError(`${typed} was not changed. ${reason}`)
+    return Promise.resolve(false)
+  }
+  /** Make a change, perhaps to something `typed`. Answers whether it was made. */
+  const act = (action: (revision: number) => Promise<Project>, typed?: string) => {
+    const work = async () => {
+      setError(null)
+      try {
+        onProject(await edit(project.revision, action))
+        if (typed) unsaved.current.delete(typed)
+        return true
+      } catch (reason) {
+        if (reason instanceof Outdated) onProject(reason.project)
+        if (typed) return refuse(typed, describeError(reason))
+        setError(describeError(reason))
+        return false
+      }
     }
+    const done = work()
+    waiting.current.add(done)
+    void done.finally(() => waiting.current.delete(done))
+    return done
+  }
+  const close = async () => {
+    // Leaving a box saves it, so find out whether that worked before hiding the answer.
+    if ((await Promise.all(waiting.current)).includes(false)) return
+    if (unsaved.current.size && !window.confirm(`${[...unsaved.current].join(', ')} was not changed. Close anyway?`)) return
+    onClose()
   }
   const remove = (what: string, action: (revision: number) => Promise<Project>) => {
     if (window.confirm(`Remove ${what}?`)) void act(action)
@@ -33,7 +58,7 @@ export function SampleTable({ project, onProject, onClose }: {
   const sum = (numbers: number[]) => numbers.reduce((all, n) => all + n, 0)
   const made = [...new Set(samples.flatMap((s) => s.channels))].filter((c) => !['X', 'Y', 'Z'].includes(c))
   return (
-    <Modal title="Samples and contents" onClose={onClose}>
+    <Modal title="Samples and contents" onClose={() => void close()}>
       <div className="import">
         {error && <p role="alert">{error}</p>}
         <fieldset>
@@ -47,15 +72,20 @@ export function SampleTable({ project, onProject, onClose }: {
                     <input
                       aria-label={`Name of ${s.name}`} defaultValue={s.name} key={s.name}
                       onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-                      onBlur={({ target: { value: name } }) => name !== s.name && void act((revision) => editSample(s.id, { name, revision }))}
+                      onBlur={({ target: { value: name } }) => {
+                        const typed = `The name of ${s.name}`
+                        if (name !== s.name || unsaved.current.has(typed)) void act((revision) => editSample(s.id, { name, revision }), typed)
+                      }}
                     />
                   </td>
-                  <td><NumberInput label={`Group of ${s.name}`} settled value={s.group} onChange={(group) => (group !== null && Number.isInteger(group) ? void act((revision) => editSample(s.id, { group, revision })) : setError('Groups are whole numbers'))} /></td>
-                  <td><NumberInput label={`Value of ${s.name}`} settled placeholder="Not entered" value={s.annotation} onChange={(annotation) => void act((revision) => editSample(s.id, { annotation, revision }))} /></td>
+                  <td><NumberInput label={`Group of ${s.name}`} settled strict value={s.group} onChange={(group) => (group !== null && Number.isInteger(group) ? act((revision) => editSample(s.id, { group, revision }), `The group of ${s.name}`) : refuse(`The group of ${s.name}`, 'Groups are whole numbers'))} /></td>
+                  <td><NumberInput label={`Value of ${s.name}`} settled strict placeholder="Not entered" value={s.annotation} onChange={(annotation) => (Number.isNaN(annotation) ? refuse(`The value of ${s.name}`, 'Write numbers like 12.5') : act((revision) => editSample(s.id, { annotation, revision }), `The value of ${s.name}`))} /></td>
                   <td>
                     <NumberInput
-                      label={`Micrometres in one unit of ${s.name}`} settled value={s.microns}
-                      onChange={(microns) => (microns !== null && microns > 0 ? void act((revision) => editSample(s.id, { microns, revision })) : setError('Micrometres in one unit should be more than zero'))}
+                      label={`Micrometres in one unit of ${s.name}`} settled strict value={s.microns}
+                      onChange={(microns) => (microns !== null && microns > 0
+                        ? act((revision) => editSample(s.id, { microns, revision }), `µm per unit of ${s.name}`)
+                        : refuse(`µm per unit of ${s.name}`, 'It should be a number more than zero, such as 0.5'))}
                     />
                   </td>
                   <td>{s.n_cells.toLocaleString()}</td>
@@ -126,6 +156,7 @@ export function SampleTable({ project, onProject, onClose }: {
         </fieldset>
         <fieldset>
           <legend>Surfaces, drawings and channels</legend>
+          {samples.flatMap((s) => s.warnings).map((warning) => <p key={warning} className="hint">{warning}</p>)}
           <div className="tags">
             {samples.flatMap((s) => s.surfaces.map((x) => (
               <button key={`${s.id}/${x.name}`} onClick={() => remove(`the surface ${x.name} from ${s.name}`, (revision) => removeSurface(s.id, x.name, revision))}>{s.name}: {x.name} ✕</button>
@@ -154,7 +185,7 @@ export function SampleTable({ project, onProject, onClose }: {
       {importing && (
         <FileBrowser
           mode="workspace" onClose={() => setImporting(false)}
-          onOpen={async (entry) => { onProject(await importModels(entry.path)); setImporting(false) }}
+          onOpen={async (entry) => { if (await act((revision) => importModels(entry.path, revision))) setImporting(false); else throw new Error('Nothing was added. Look at the samples again, then try again') }}
         />
       )}
     </Modal>

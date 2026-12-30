@@ -1363,6 +1363,17 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
     )
     kinds = [str(counts)] * bool(options.cell_types)
     kinds += [str(options.intensities)] * bool(options.channels)
+    blank_undefined(
+        order,
+        options.sort_types,
+        options.sort_channels,
+        counts,
+        options.intensities,
+        options.normalise_per,
+        samples,
+        result.notes,
+    )
+    result.notes[:] = dict.fromkeys(result.notes)  # The same one can be plotted and arranged by.
     logged = options.scale == "Log" and can_log(kinds, result.notes)
     how = "All samples together" if options.layout == "All samples together" else "Each sample"
     for title, indices in sample_groups(samples, how):

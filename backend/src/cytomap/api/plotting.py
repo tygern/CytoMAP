@@ -30,7 +30,8 @@ from cytomap.jobs import Jobs
 ARROW = "application/vnd.apache.arrow.stream"
 
 
-def plotting_routes(jobs: Jobs, find: Callable[[int], Sample]) -> APIRouter:
+def plotting_routes(jobs: Jobs, find: Callable[[int, int | None], Sample]) -> APIRouter:
+    """``find`` takes a sample and the revision on screen, and refuses if that is not current."""
     router = APIRouter(prefix="/api")
 
     def prepared(sample: Sample, table: Table, wanted: list[ColumnRef]) -> None:
@@ -40,7 +41,7 @@ def plotting_routes(jobs: Jobs, find: Callable[[int], Sample]) -> APIRouter:
 
     @router.post("/samples/{sample_id}/points", response_class=Response)
     def points(sample_id: int, request: PointsRequest) -> Response:
-        sample = find(sample_id)
+        sample = find(sample_id, request.revision)
         table = sample.table(request.data)
         wanted = [column for column in request.columns if column.kind != "density"]
         gate = [ColumnRef(kind="gate", path=request.gate)] if request.gate is not None else []
@@ -58,7 +59,7 @@ def plotting_routes(jobs: Jobs, find: Callable[[int], Sample]) -> APIRouter:
 
     @router.post("/samples/{sample_id}/gate-preview")
     def gate_preview(sample_id: int, gate: PolygonGate) -> GateCount:
-        sample = find(sample_id)
+        sample = find(sample_id, gate.revision)
         table = sample.table(gate.data)
         parents = [ColumnRef(kind="gate", path=path) for path in gate.parents]
         prepared(sample, table, [gate.x, gate.y, *parents])
@@ -71,8 +72,8 @@ def plotting_routes(jobs: Jobs, find: Callable[[int], Sample]) -> APIRouter:
         return GateCount(inside=int((inside & rows).sum()), total=int(rows.sum()))
 
     @router.get("/samples/{sample_id}/surfaces/{name}")
-    def surface(sample_id: int, name: str) -> SurfaceShape:
-        shape = find(sample_id).surfaces.get(name)
+    def surface(sample_id: int, name: str, revision: int | None = None) -> SurfaceShape:
+        shape = find(sample_id, revision).surfaces.get(name)
         if shape is None:
             raise HTTPException(404, "That surface no longer exists")
         return SurfaceShape(

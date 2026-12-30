@@ -458,6 +458,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AddRequest */
+        AddRequest: {
+            /** Revision */
+            revision?: number | null;
+            /** Path */
+            path: string;
+        };
         /** AnalysisInfo */
         AnalysisInfo: {
             /** Id */
@@ -517,6 +524,8 @@ export interface components {
          * @description Names map original to imported; anything left out is not imported.
          */
         CsvImportRequest: {
+            /** Revision */
+            revision?: number | null;
             /** Path */
             path: string;
             /** Samples */
@@ -790,6 +799,8 @@ export interface components {
         };
         /** OpenRequest */
         OpenRequest: {
+            /** Revision */
+            revision?: number | null;
             /** Path */
             path: string;
             /**
@@ -805,6 +816,8 @@ export interface components {
         };
         /** PointsRequest */
         PointsRequest: {
+            /** Revision */
+            revision?: number | null;
             /**
              * Data
              * @default cells
@@ -819,6 +832,8 @@ export interface components {
         };
         /** PolygonGate */
         PolygonGate: {
+            /** Revision */
+            revision?: number | null;
             x: components["schemas"]["ColumnRef"];
             y: components["schemas"]["ColumnRef"];
             /**
@@ -912,6 +927,8 @@ export interface components {
         };
         /** RunRequest */
         RunRequest: {
+            /** Revision */
+            revision?: number | null;
             /** Options */
             options: {
                 [key: string]: unknown;
@@ -954,6 +971,10 @@ export interface components {
             cell: components["schemas"]["ScanInfo"] | null;
             /** Surfaces */
             surfaces: components["schemas"]["SurfaceInfo"][];
+            /** Warnings */
+            warnings: string[];
+            /** Contents */
+            contents: number;
         };
         /** SaveRequest */
         SaveRequest: {
@@ -1148,7 +1169,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PathRequest"];
+                "application/json": components["schemas"]["AddRequest"];
             };
         };
         responses: {
@@ -1280,7 +1301,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PathRequest"];
+                "application/json": components["schemas"]["AddRequest"];
             };
         };
         responses: {
@@ -1561,7 +1582,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PathRequest"];
+                "application/json": components["schemas"]["AddRequest"];
             };
         };
         responses: {
@@ -1754,7 +1775,9 @@ export interface operations {
     };
     surface_api_samples__sample_id__surfaces__name__get: {
         parameters: {
-            query?: never;
+            query?: {
+                revision?: number | null;
+            };
             header?: never;
             path: {
                 sample_id: number;

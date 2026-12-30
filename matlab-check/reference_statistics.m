@@ -104,6 +104,21 @@ function reference_statistics(data, out, radius)
     Statistics.reg_stats_backend(app, names, types, 'kmeans', picks, channels);
     save_plots(main, out, 'regions');
 
+    % What the correlations below are worked out from, and which sample each row is in.
+    [values, ~, places] = Helper.func_loaddata(app, names, types, channels, [], [], ...
+        'Raster Scanned Neighborhoods', composition, 'Sample', 1, ways{4, 2});
+    owner = zeros(size(values, 1), 1);
+    for i = 1:numel(names), owner(places{i}{1}(1):places{i}{1}(2)) = i; end
+    values = round(values, 9);  % So that rounding cannot split ties, which changes ranks.
+    writematrix([owner values], fullfile(out, 'correlation-values.csv'));
+    for kind = {'Pearson', 'Spearman', 'Kendall'}
+        for i = 0:numel(names)
+            rows = owner == i | i == 0;
+            [r, p] = corr(values(rows, :), 'Type', kind{1});
+            writematrix([r; p], fullfile(out, sprintf('corr-%s-%d.csv', kind{1}, i)));
+        end
+    end
+
     kinds = {'Pearson', 'Pearson Correlation Coefficient'; 'Spearman', 'Spearman Correlation Coefficient'
         'Kendall', 'Kendall Correlation Coefficient'; 'Covariance', 'Covariance'
         'Average in each region', 'Conditional Phenotype/Channel value given region'
@@ -129,6 +144,13 @@ function reference_statistics(data, out, radius)
             ones(1, 4), zeros(1, 4), logical(parts{i, 2}));
         save_plots(main, out, ['cellularity-' parts{i, 1}]);
     end
+    % The volume that it divided by.
+    sizes = zeros(numel(names), 1);
+    for i = 1:numel(names)
+        cells = app.data.(names{i}).AllCells;
+        [~, sizes(i)] = boundary([cells.X cells.Y cells.Z], 0.5);
+    end
+    writematrix(sizes, fullfile(out, 'outline-sizes.csv'));
     disp('done');
 end
 

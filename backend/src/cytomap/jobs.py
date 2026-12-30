@@ -75,9 +75,18 @@ class Jobs:
         finally:
             self._working.release()
 
-    def start(self, title: str, work: Callable[[Job], Result]) -> Job:
+    def start(
+        self, title: str, work: Callable[[Job], Result], check: Callable[[], object] = lambda: None
+    ) -> Job:
+        """``check`` may refuse to start. Nothing else can change the samples between it and
+        ``work``."""
         if not self._working.acquire(timeout=self.patience):
             raise Busy("Another analysis is still running")
+        try:
+            check()
+        except BaseException:
+            self._working.release()
+            raise
         job = Job(next(self._ids), title)
         self.jobs[job.id] = job
         for old in list(self.jobs)[:-KEPT]:

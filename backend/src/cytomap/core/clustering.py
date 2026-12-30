@@ -119,7 +119,13 @@ def suggest_reach(values: np.ndarray, min_points: int, seed: int = 0) -> float:
     search = NearestNeighbors(n_neighbors=k, algorithm="kd_tree", n_jobs=-1).fit(values)
     far = np.sort(search.kneighbors(few)[0][:, -1])
     if far[-1] <= 0:
-        return 1.0  # Every row has identical neighbours, so any distance will do.
+        # Every row has enough identical ones, which say nothing about how far apart groups are.
+        # So join only identical rows: half the smallest distance between different ones.
+        different = np.unique(values, axis=0)
+        if len(different) < 2:
+            return 1.0
+        search = NearestNeighbors(n_neighbors=2, algorithm="kd_tree", n_jobs=-1).fit(different)
+        return float(search.kneighbors(different)[0][:, 1].min()) / 2
     # Measure the bend against a straight line, ignoring the furthest few outliers.
     top = far[: max(int(np.ceil(0.99 * len(far))), 1)]
     if top[-1] <= 0:
@@ -153,11 +159,13 @@ class _Near:
 
     Left to choose, scikit-learn finds a few rows by a shortcut whose rounding can miss those at
     exactly ``reach``, and its trees decide such ties differently in different places. Rows that
-    close to the limit are therefore measured directly from their coordinates.
+    close to the limit are therefore measured directly from their coordinates, and count as within
+    reach if only rounding could have put them outside: 0.4 is 0.1 from 0.3, but not in binary.
     """
 
     def __init__(self, values: np.ndarray, reach: float) -> None:
-        self.values, self.reach = values, reach
+        rounding = 1e-9 * reach + 4 * np.finfo(float).eps * float(np.abs(values).max(initial=0))
+        self.values, self.reach = values, reach + rounding
         self.tree = NearestNeighbors(algorithm="kd_tree", n_jobs=-1).fit(values)
 
     def pairs(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

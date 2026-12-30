@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -11,7 +12,7 @@ import pyarrow as pa
 import pyarrow.csv as pa_csv
 from pydantic import Field
 from scipy.sparse import csr_array
-from scipy.sparse.csgraph import maximum_bipartite_matching
+from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
 
 from cytomap.analyses import plots
 from cytomap.analyses.base import (
@@ -259,40 +260,40 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
         {k: sample.channels[c].round(6) for k, c in zip(keys, shared, strict=True)}
     )
     given = pd.DataFrame({k: incoming[c].round(6) for k, c in zip(keys, shared, strict=True)})
-    copies = given.groupby(keys, dropna=False)[keys[0]].transform("size").to_numpy()
-    given = given.drop_duplicates()
-    known["cell"], given["row"] = known.index, given.index
-    pairs = known.merge(given, on=keys)[["cell", "row"]]
-    # Each row is one cell. Cells that are all the same are told apart by nothing in the file.
-    exact = pairs[pairs.groupby("row").cumcount().to_numpy() < copies[pairs["row"]]]
+    # Every row is a cell of its own, even if it looks like another.
+    alike = pd.concat([known, given]).groupby(keys, dropna=False, sort=False).ngroup().to_numpy()
+    for frame, group in ((known, alike[: len(known)]), (given, alike[len(known) :])):
+        frame["alike"], frame["row"] = group, np.arange(len(group))
+        frame["turn"] = frame.groupby("alike").cumcount()
+    exact = known.merge(given, on=["alike", "turn"], suffixes=("", " given"))
     # A blank is unknown, and may have been filled when the sample was imported. So it does not make
     # a cell different, as long as everything known about both agrees.
     axes = [k for k, c in zip(keys, shared, strict=True) if c in AXES]
-    values = [k for k in keys if k not in axes]
-    unmatched = given[~given["row"].isin(pairs["row"])]
-    near = known[~known["cell"].isin(exact["cell"])].merge(
-        unmatched, on=axes, suffixes=("", " given")
+    near = known[~known["row"].isin(exact["row"])].merge(
+        given[~given["row"].isin(exact["row given"])], on=axes, suffixes=("", " given")
     )
     agrees = np.ones(len(near), dtype=np.bool_)
-    for key in values:
-        a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
-        agrees &= (a == b) | np.isnan(a) | np.isnan(b)
-    near = near.loc[agrees, ["cell", "row"]]
-    possible = pd.concat([pairs, near], ignore_index=True)
-    depths = pd.Series(sample.channels["Z"][possible["cell"]]).groupby(possible["row"].to_numpy())
+    for key in keys:
+        if key not in axes:
+            a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
+            agrees &= (a == b) | np.isnan(a) | np.isnan(b)
+    near = near[agrees]
+    same = known.merge(given.drop_duplicates("alike"), on="alike", suffixes=("", " given"))
+    possible = pd.concat([part[["row", "row given"]] for part in (same, near)])
+    depths = pd.Series(sample.channels["Z"][possible["row"]]).groupby(
+        possible["row given"].to_numpy()
+    )
     if "Z" not in shared and (depths.nunique() > 1).any():
         raise ValueError(
             "The file has no Z positions, and some of its cells are above others in the sample, so "
             "CytoMAP cannot tell which are meant. Add a Z column to the file"
         )
-    chosen = pd.concat([exact, _one_to_one(near)], ignore_index=True)
-    place = chosen["cell"].to_numpy()
-    fresh = np.setdiff1d(given["row"].to_numpy(), chosen["row"].to_numpy())
-    guessed = near[near.duplicated("row", keep=False) | near.duplicated("cell", keep=False)]
-    several = guessed["row"].nunique()
+    cells, rows, several = _one_to_one(near["row"].to_numpy(), near["row given"].to_numpy())
+    place = np.concatenate([exact["row"].to_numpy(), cells])
+    fresh = np.setdiff1d(given["row"].to_numpy(), np.concatenate([exact["row given"], rows]))
     if len(shared) < len(sample.channels):
-        found = pairs["row"].value_counts()
-        several += int((found.to_numpy() > copies[found.index]).sum())
+        there, listed = (np.bincount(f["alike"], minlength=len(alike)) for f in (known, given))
+        several += int(listed[there > listed].sum())
     if several:
         notes.append(
             f"{several:,} cells in the file could each be one of several cells in the same place, "
@@ -328,15 +329,28 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     return result
 
 
-def _one_to_one(pairs: pd.DataFrame) -> pd.DataFrame:
-    """As many of these pairs as possible, using each cell and each row once."""
-    if pairs.empty:
-        return pairs
-    cells, cell = np.unique(pairs["cell"], return_inverse=True)
-    rows, row = np.unique(pairs["row"], return_inverse=True)
-    links = csr_array((np.ones(len(pairs)), (row, cell)), shape=(len(rows), len(cells)))
+def _one_to_one(cells: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+    """Use as many of these pairs as possible, with each cell and each row once.
+
+    Also returns how many rows were a guess. If everything that could go together does, it does not
+    matter which goes with which.
+    """
+    if not len(cells):
+        return cells, rows, 0
+    cell_names, cell = np.unique(cells, return_inverse=True)
+    row_names, row = np.unique(rows, return_inverse=True)
+    n = len(row_names)
+    links = csr_array((np.ones(len(cell)), (row, cell)), shape=(n, len(cell_names)))
     found = maximum_bipartite_matching(links, perm_type="column")
-    return pd.DataFrame({"cell": cells[found[found >= 0]], "row": rows[found >= 0]})
+    matched = found >= 0
+    _, part = connected_components(
+        csr_array((np.ones(len(cell)), (row, n + cell)), shape=(n + len(cell_names),) * 2),
+        directed=False,
+    )
+    left_out = np.ones(n + len(cell_names), dtype=np.bool_)
+    left_out[np.flatnonzero(matched)] = left_out[n + found[matched]] = False
+    guessed = int(np.isin(part[:n], part[left_out]).sum())
+    return cell_names[found[matched]], row_names[matched], guessed
 
 
 class NewSampleOptions(Options):
@@ -484,6 +498,8 @@ def clear_neighbourhoods(sample: Sample) -> list[str]:
     lost = sample.labels.keys() - lasting_labels(sample).keys()
     for scan in list(sample.neighbourhoods):
         set_neighbourhoods(sample, scan, None)
+    for name in lost:
+        sample.labels.pop(name, None)
     if not lost:
         return []
     return [
@@ -524,11 +540,17 @@ def export(context: Context, options: ExportOptions) -> Result:
         raise ValueError("Choose something to export")
     samples = context.choose(options.samples)
     files: list[tuple[str, pa.Table, np.ndarray]] = []
+    notes = []
+    model = context.model(options.model) if options.model else None
+    for channel in options.channels:
+        if channel.name in context.models:
+            context.model(channel.name)
     for i, sample in enumerate(samples):
         context.progress(i / len(samples), f"Preparing {sample.name}")
         table = sample.table(options.data)
         paths = [tuple(c.path) for c in options.cell_types]
         names = [c.name for c in options.channels]
+        notes += unchecked_notes(sample, table, names)
         if isinstance(table, Neighbourhoods):
             fill_missing(sample, table, paths, names, context.progress)
         rows = np.ones(len(table), dtype=np.bool_)
@@ -563,12 +585,11 @@ def export(context: Context, options: ExportOptions) -> Result:
             rows &= table.counts > 0
             if CELL_COUNT not in names:
                 put(CELL_COUNT, table.counts)
-        if options.model:
-            if options.model not in table.labels:
-                raise ValueError(f"{sample.name} has not been divided using {options.model}")
-            put(options.model, table.labels[options.model], " (regions)")
+        if model:
+            if model.name not in table.labels:
+                raise ValueError(f"{sample.name} has not been divided using {model.name}")
+            put(model.name, table.labels[model.name], " (regions)")
             if options.regions.strip():
-                model = context.model(options.model)
                 wanted = chosen_regions(options.regions, model, allow_outside=True)
                 rows &= np.isin(table.labels[model.name], wanted)
         for path in paths:
@@ -593,7 +614,14 @@ def export(context: Context, options: ExportOptions) -> Result:
         file = free_path(folder, name)
         pa_csv.write_csv(whole.filter(pa.array(rows)), file)
         done.append([file.name, int(rows.sum())])
-    return Result(tables=[DataTable("Saved files", ["File", "Rows"], done)])
+    return Result(tables=[DataTable("Saved files", ["File", "Rows"], done)], notes=notes)
+
+
+def unchecked_notes(sample: Sample, table: Table, names: Iterable[str]) -> list[str]:
+    """Warn about flags from earlier versions, or anything added up from them."""
+    own = table.own if isinstance(table, Neighbourhoods) else ()
+    old = [n for n in names if n in (table.unchecked if n in own else sample.unchecked)]
+    return [sample.unchecked_note(old)] if old else []
 
 
 def checked_folder(folder: str) -> Path:
@@ -627,8 +655,12 @@ def export_prism(context: Context, options: PrismOptions) -> Result:
     if not options.cell_types or not options.channels:
         raise ValueError("Choose at least one cell type and one channel")
     folder = checked_folder(options.folder)
-    done = []
+    done, notes = [], []
+    for channel in options.channels:
+        if channel.name in context.models:
+            context.model(channel.name)
     for sample in context.choose(options.samples):
+        notes += unchecked_notes(sample, sample, [c.name for c in options.channels])
         blocks, top, second = [], [], []
         for cell_type in options.cell_types:
             rows = members(sample, [cell_type])
@@ -644,7 +676,7 @@ def export_prism(context: Context, options: PrismOptions) -> Result:
             pd.DataFrame([top, second]).to_csv(file, header=False, index=False)
             frame.to_csv(file, header=False, index=False)
         done.append([path.name, len(frame)])
-    return Result(tables=[DataTable("Saved files", ["File", "Rows"], done)])
+    return Result(tables=[DataTable("Saved files", ["File", "Rows"], done)], notes=notes)
 
 
 class GalleryOptions(Options):

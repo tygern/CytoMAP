@@ -34,7 +34,7 @@ def report(
     """Every value must agree to about nine digits, and blanks must be in the same places.
 
     ``known`` explains a difference that is expected, if it is ``within`` this share of the largest
-    value.
+    value. Blanks must always be in the same places.
     """
     global failed
     theirs, ours = np.asarray(theirs, dtype=float), np.asarray(ours, dtype=float)
@@ -48,7 +48,12 @@ def report(
         print(f"  same       {what}: {same.size:,} values")
         return
     off = np.abs(theirs - ours)[~same]
-    fine = bool(known) and not np.nanmax(off, initial=0) > within * scale
+    blanks = (np.isnan(theirs) != np.isnan(ours)).sum()
+    if blanks:
+        failed = True
+        print(f"  DIFFERENT  {what}: {blanks:,} of {same.size:,} are blank in only one of them")
+        return
+    fine = bool(known) and np.nanmax(off, initial=0) <= within * scale
     failed |= not fine
     relative = np.nanmax(off / np.maximum(np.abs(theirs[~same]), 1e-300), initial=0)
     verdict = "known    " if fine else "DIFFERENT"

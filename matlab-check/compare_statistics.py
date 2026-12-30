@@ -10,10 +10,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from compare import order, report, result
+from scipy.stats import norm
 from sklearn.metrics import adjusted_rand_score, calinski_harabasz_score, davies_bouldin_score
 
 from cytomap.analyses.base import REGISTRY, Context
-from cytomap.core import clustering
+from cytomap.analyses.statistics import _relate
+from cytomap.core import clustering, surfaces
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import labels_for_cells, raster_scan
 from cytomap.core.prepare import IntensityNormalisation, Normalisation, prepare
@@ -34,6 +36,25 @@ def spread(values: np.ndarray, labels: np.ndarray) -> float:
         float(((values[labels == i] - values[labels == i].mean(axis=0)) ** 2).sum())
         for i in np.unique(labels)
     )
+
+
+def firsts(labels: np.ndarray) -> np.ndarray:
+    """The first row in the same group as each row, which does not depend on their numbers."""
+    return np.array([np.flatnonzero(labels == label)[0] if label >= 0 else -1 for label in labels])
+
+
+def continuity(x: np.ndarray, y: np.ndarray) -> float:
+    """Kendall's p-value with a continuity correction, from the usual formula with ties."""
+    n = len(x)
+    across, down = (np.sign(np.subtract.outer(v, v)) for v in (x, y))
+    a, b = (np.unique(v, return_counts=True)[1].astype(float) for v in (x, y))
+    pairs, triples = (lambda t: t * (t - 1)), (lambda t: t * (t - 1) * (t - 2))
+    variance = n * (n - 1) * (2 * n + 5) / 18
+    variance -= sum((pairs(t) * (2 * t + 5)).sum() for t in (a, b)) / 18
+    variance += triples(a).sum() * triples(b).sum() / (9 * n * (n - 1) * (n - 2))
+    variance += pairs(a).sum() * pairs(b).sum() / (2 * n * (n - 1))
+    strength = abs((across * down).sum() / 2) - 1
+    return min(1.0, float(2 * norm.sf(strength / np.sqrt(variance))))
 
 
 def main(data: Path, out: Path, radius: float) -> None:
@@ -121,13 +142,15 @@ def main(data: Path, out: Path, radius: float) -> None:
     report("Davies-Bouldin", criteria[:, 0], [davies_bouldin_score(x, t) for t in tried.T])
     report("Calinski-Harabasz", criteria[:, 1], [calinski_harabasz_score(x, t) for t in tried.T])
     for reach, theirs in zip((0.05, 0.1, 0.2), read("dbscan").T, strict=True):
+        what = f"DBSCAN within {reach}, {theirs.max():g} groups"
         try:
             mine = clustering.dbscan(x, reach, 10).labels
-        except ValueError:
+        except ValueError as error:
+            if "found no clusters" not in str(error):
+                raise
             mine = np.full(len(x), -1)
-        same = len(np.unique(np.column_stack([theirs, mine]), axis=0))
-        same = same == len(np.unique(theirs)) == len(np.unique(mine))
-        report(f"DBSCAN within {reach}, {len(np.unique(theirs))} groups", [1], [float(same)])
+        report(f"{what}: rows in no group", theirs == -1, mine == -1)
+        report(f"{what}: which rows are together", *(firsts(own) for own in (theirs, mine)))
     print("  Each finds its own regions here, from its own starting points")
     for name, how in (
         ("som", clustering.Algorithm.SOM),
@@ -199,6 +222,24 @@ def main(data: Path, out: Path, radius: float) -> None:
         report(f"prevalence, {sample.name}", np.array(theirs_line.split(), float),
                share[share.Sample == sample.name].iloc[0, 1:5].to_numpy(float))  # fmt: skip
 
+    exact = read("correlation-values")
+    owner, exact = exact[:, 0], exact[:, 1:]
+    lower = np.tril_indices(exact.shape[1], -1)
+    print("Correlations of the same rounded values, so that ties are the same in both")
+    for method in ("Pearson", "Spearman", "Kendall"):
+        for i in range(len(samples) + 1):
+            rows = exact[(owner == i) | (i == 0)]
+            r, p = np.split(read(f"corr-{method}-{i}"), 2)
+            own_r, own_p, _, _ = _relate(rows, np.ones(len(rows)), [], [], method, [])
+            assert own_p is not None
+            where = samples[i - 1].name if i else "all"
+            report(f"{method}, {where}", r[lower], own_r[lower])
+            if method == "Kendall":  # Ours has no continuity correction, as in SciPy.
+                own_p = np.array([[continuity(a, b) for b in rows.T] for a in rows.T])
+                where += ", with MATLAB's continuity correction"
+            report(f"{method} p-values, {where}", p[lower], own_p[lower])
+
+    print("Correlations in the app")
     for method in ("Pearson", "Spearman", "Kendall", "Covariance", "Average in each region",
                    "Fold change weighted average"):  # fmt: skip
         for handling, label in (
@@ -207,9 +248,13 @@ def main(data: Path, out: Path, radius: float) -> None:
         ):
             done = run("Correlation", counts="Composition", intensities="Standardised",
                        method=method, handling=handling, **chosen)  # fmt: skip
-            for number, (title, table) in enumerate(done.items(), 1):
-                if not (out / f"correlation-{label}-{method}-map{number}.csv").exists():
-                    break  # The rest compare one sample with another, which MATLAB did not.
+            # The rest of ours compare one sample with another, which MATLAB did not.
+            expected = (1 + (method in ("Pearson", "Spearman", "Kendall"))) * (
+                1 if label == "Combined" else len(samples)
+            )
+            saved = len(list(out.glob(f"correlation-{label}-{method}-map*.csv")))
+            report(f"{method}, {label.lower()}: number of maps", [expected], [saved])
+            for number, (title, table) in enumerate(list(done.items())[:expected], 1):
                 theirs = read(f"correlation-{label}-{method}-map{number}")
                 mine = table.iloc[:, 1:].to_numpy(float)
                 known, within = "", np.inf
@@ -217,21 +262,18 @@ def main(data: Path, out: Path, radius: float) -> None:
                     theirs = theirs[~np.isnan(theirs).all(axis=1)]
                 elif method == "Fold change weighted average":
                     # Standardised channels average 0, and MATLAB divides by what rounding leaves.
-                    theirs = np.where(np.isnan(mine), np.nan, theirs)
+                    theirs[len(gates) :] = np.nan
                 elif method in ("Spearman", "Kendall"):
                     known = "Near ties are split by rounding"
                     within = 1e-3
                     if "p-values" in title:
-                        known, within = "Another approximation, or near ties", 0.01
+                        known, within = "Another approximation, or near ties", 0.005
                 if "p-values" in title:  # Ours leaves out each with itself, which is always 1.
                     np.fill_diagonal(theirs, np.nan)
-                report(
-                    f"{method}, {label.lower()}, {title.split(':')[-1].strip()}",
-                    theirs,
-                    mine,
-                    known,
-                    within,
-                )
+                what = f"{method}, {label.lower()}, {title.split(':')[-1].strip()}"
+                report(what, theirs, mine, known, within)
+                if "p-values" in title:
+                    report(f"{what}, below 0.05", theirs < 0.05, mine < 0.05)
 
     for name, options in {
         "number": {},
@@ -242,9 +284,19 @@ def main(data: Path, out: Path, radius: float) -> None:
     }.items():
         done = run("Cellularity", cell_types=chosen["cell_types"], **options)
         table = next(iter(done.values()))
-        known = "MATLAB's outline leaves out much of the tissue" if name == "by-volume" else ""
-        theirs = read(f"cellularity-{name}-map1").T
-        report(f"cellularity, {name}", theirs, table.iloc[:, 2:], known)
+        theirs, mine = read(f"cellularity-{name}-map1").T, table.iloc[:, 2:].to_numpy(float)
+        if name == "by-volume":  # Each divides the same numbers by its own size of the tissue.
+            count = read("cellularity-number-map1").T
+            outline = read("outline-sizes")[:, 0]
+            own = np.array([surfaces.tissue_size(s.positions()) for s in samples])
+            for whose, found, size in (("MATLAB", theirs, outline), ("ours", mine, own)):
+                report(
+                    f"cells in each cubic millimetre, {whose}", count / size[:, None] * 1e9, found
+                )
+            missed = ", ".join(f"{1 - a / b:.0%}" for a, b in zip(outline, own, strict=True))
+            print(f"             MATLAB's outline is smaller than ours by {missed}")
+            continue
+        report(f"cellularity, {name}", theirs, mine)
 
 
 if __name__ == "__main__":

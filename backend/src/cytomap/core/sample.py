@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +20,18 @@ CELL_COUNT = "Cells per neighbourhood"
 _POSITION_WORD = "(position|pos|centroid|center|centre)?"
 
 
+@dataclass(frozen=True)
+class Origin:
+    """Where the regions in one table came from."""
+
+    version: str
+    """Changes whenever the rows are divided differently, but not when rows are added or lost."""
+    parents: dict[str, str] = field(default_factory=dict)
+    """The versions that the regions they are within or made from had in this table."""
+    microns: float = 1
+    """Micrometres per unit when they were made."""
+
+
 @dataclass(eq=False)
 class Table:
     """Rows are cells or neighbourhoods."""
@@ -29,6 +42,10 @@ class Table:
     """Membership for cells; number of cells for neighbourhoods."""
     labels: dict[str, NDArray[np.int32]] = field(default_factory=dict)
     """Cluster or region number given by each model; 0 means none."""
+    origins: dict[str, Origin] = field(default_factory=dict, kw_only=True)
+    """What is known about the regions in ``labels``."""
+    unchecked: set[str] = field(default_factory=set, kw_only=True)
+    """Columns of 0 and 1 from earlier versions. If an equation made them, blanks may be wrong."""
 
     def __post_init__(self) -> None:
         columns = [*self.channels.values(), *self.gates.values(), *self.labels.values()]
@@ -68,6 +85,9 @@ class Neighbourhoods(Table):
     own: set[str] = field(default_factory=set)
     """Channels worked out for the neighbourhoods themselves, such as from an equation. They are
     neither totals nor averages of a channel that the cells have."""
+    mode: str = ""
+    """How they were made: Corrected, MATLAB fast or MATLAB slow. Blank if an older file did not
+    say."""
     averaged: bool = False
     """Channels hold averages rather than sums, as MATLAB's slow scan did. It counted cells without
     a value as 0, so only ``column`` gives what it showed."""
@@ -109,6 +129,7 @@ class Neighbourhoods(Table):
             raise ValueError("A channel needs one value for every neighbourhood")
         self.channels[name] = np.where(np.isfinite(values), values, np.nan)
         self.measured.pop(name, None)
+        self.unchecked.discard(name)
         self.own.add(name)
 
     def forget(self, *, channel: str | None = None, gate: GatePath | None = None) -> None:
@@ -174,10 +195,26 @@ class Sample(Table):
     """Drawn gates only: others came from the imported files."""
     neighbourhoods: dict[Scan, Neighbourhoods] = field(default_factory=dict)
     surfaces: dict[str, Surface] = field(default_factory=dict)
+    id: str = field(default_factory=lambda: uuid4().hex)
+    """Stays the same when the sample is renamed, changed or saved."""
 
     @property
     def n_cells(self) -> int:
         return len(self)
+
+    @property
+    def warnings(self) -> list[str]:
+        """What to say wherever its values are used."""
+        tables = (self, *self.neighbourhoods.values())
+        names = sorted({name for table in tables for name in table.unchecked})
+        return [self.unchecked_note(names)] if names else []
+
+    def unchecked_note(self, names: Iterable[str]) -> str:
+        return (
+            f"{self.name}: {', '.join(names)} came from an earlier version and only has 0 and 1. "
+            "If it was made from an equation, make it again, because undefined values may have "
+            "been counted as 0 or 1"
+        )
 
     def table(self, data: DataType) -> Table:
         if data == "cells":

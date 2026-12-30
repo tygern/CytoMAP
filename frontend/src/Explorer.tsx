@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  describeError, editSurface, fetchPoints, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
+  ApiError, describeError, editSurface, fetchPoints, fetchProject, fetchSurface, previewGate, removeDrawing, removeGate, renameGate, saveDrawing,
   saveGate, type Column, type DataType, type Gate, type Point, type Project, type Sample,
 } from './api'
-import { edit as submit, Outdated } from './edits'
+import { differences, edit as submit, Outdated } from './edits'
 import { ColumnPicker, GateMenu, SaveDialog, SpotsDialog } from './ExplorerParts'
 import { ImagePanel, type ImageLayer } from './ImagePanel'
 import { useLook } from './look'
@@ -15,7 +15,7 @@ import {
 import { PICTURES, savePicture, saveText, type Key, type PictureKind } from './saving'
 import { sharedDeck } from './SharedDrawing'
 import {
-  CheckList, chosenSamples, ColourInput, columnOf, holding, key, mixedNote, NumberInput, outdatedNote, shared, titleOf, Toggle,
+  CheckList, chosenSamples, ColourInput, columnOf, followRegions, holding, key, mixedNote, NumberInput, outdatedNote, shared, titleOf, Toggle,
 } from './widgets'
 
 type SurfaceShape = Awaited<ReturnType<typeof fetchSurface>>
@@ -81,6 +81,8 @@ interface Settings {
   types: string[]
   model: string
   regions: number[]
+  /** What all of the regions were called when some were chosen, to follow those if the order changes. */
+  names: string[]
   x: string
   y: string
   z: string
@@ -100,7 +102,7 @@ interface Props {
 /** A plot of cells or neighbourhoods, with its own choice of samples and axes. */
 export function Explorer({ project, onProject, onError, showing }: Props) {
   const [settings, setSettings] = useState<Settings>(() => ({
-    samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [],
+    samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [], names: [],
     x: X, y: Y, z: Z, in3d: false, colour: '', filterBy: '',
   }))
   const [loaded, setLoaded] = useState<Loaded | null>(null)
@@ -124,7 +126,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const [angles, setAngles] = useState<[number, number]>([-37, 30])
   const [styles, setStyles] = useState<Record<string, Style>>({})
   const [order, setOrder] = useState<string[]>([])
-  const [slider, setSlider] = useState<{ middle: number; width: number } | null>(null)
+  /** With what the regions were called, if it is a slice of those. */
+  const [slider, setSlider] = useState<{ middle: number; width: number; names: string[] } | null>(null)
+  /** Text in the number boxes that is not a number. */
+  const [drafts] = useState(() => new Map<string, string>())
   const [tool, setTool] = useState<Tool | null>(null)
   const [vertices, setVertices] = useState<Point[]>([])
   const [parts, setParts] = useState<Point[][]>([])
@@ -177,20 +182,35 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   }
   const types = settings.types.filter((t) => typeNames.includes(t))
   const model = project.models.find((m) => m.name === settings.model && available.labels.includes(m.name))
-  const region = model && settings.regions.length ? { model: model.name, regions: settings.regions } : null
+  const regions = model ? followRegions(settings.regions, settings.names, model.names) : []
+  const region = model && regions?.length ? { model: model.name, regions } : null
+  const sliced = project.models.find((m) => names.filterBy === `label:${m.name}`)
+  /** Why it is not clear what to plot. */
+  const unsure = regions === null ? `The regions of ${model!.name} have changed. Choose again which to plot.`
+    : slider && sliced && slider.names.join('\n') !== sliced.names.join('\n') ? `The regions of ${sliced.name} have changed. Choose the slice again.` : ''
   const set = (change: Partial<Settings>) => setSettings((old) => ({ ...old, ...change }))
   const wantedAxes = settings.in3d ? [names.x, names.y, names.z] : [names.x, names.y]
   const narrowed = types.length > 0 || region !== null
 
   const wanted = {
     data, axes: wantedAxes, filterBy: names.filterBy, colour: names.colour, region, types,
-    samples: samples.map((s) => [s.id, s.name]), grey: grey && narrowed, revision: project.revision,
+    samples: samples.map((s) => [s.id, s.name]), grey: grey && narrowed, revision: project.revision, unsure,
   }
   const request = JSON.stringify(wanted)
+
+  /** If somebody has changed something that this page has not heard of, show how things are now. */
+  const caughtUp = async (reason: unknown): Promise<boolean> => {
+    if (!(reason instanceof ApiError && reason.stale)) return false
+    try {
+      onProject(await fetchProject())
+      return true
+    } catch { return false }
+  }
 
   useEffect(() => {
     const abort = new AbortController()
     const load = async () => {
+      if (unsure) throw new Error(unsure)
       // Density describes the columns before it, so ask for it only with the axes.
       const plain = names.colour && names.colour !== DENSITY ? [names.colour] : []
       const asked = [...wantedAxes, ...(names.filterBy ? [names.filterBy] : []), ...plain]
@@ -202,7 +222,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           id: `${s.id}/${type}`, name: `${s.name}${type && `, ${type}`}`, gate: paths[i] ?? null, background: false,
         })),
       ].map(async ({ gate, ...item }) => {
-        const body = { data, gate, region: item.background ? null : region }
+        const body = { data, gate, region: item.background ? null : region, revision: project.revision }
         const [found, density] = await Promise.all([
           fetchPoints(s.id, { ...body, columns: refs(asked) }, abort.signal),
           names.colour === DENSITY && !item.background
@@ -226,7 +246,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       setFailure(null)
       setPicked(null)
     }
-    load().catch((reason) => abort.signal.aborted || setFailure({ request, message: describeError(reason) }))
+    load().catch(async (reason) => {
+      if (abort.signal.aborted || await caughtUp(reason)) return
+      setFailure({ request, message: describeError(reason) })
+    })
     return () => abort.abort()
   }, [request, attempt]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -269,7 +292,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     if (!colourBy || !complete) return [0, 1]
     const { log, low, high } = axisSettings[3]
     const found = range(complete.filter((l) => !l.background).map((l) => l.columns[colourAt]), log)
-    const usable = (limit: number | null, other: number) => (limit === null || (log && limit <= 0) ? other : limit)
+    const usable = (limit: number | null, other: number) => (limit === null || Number.isNaN(limit) || (log && limit <= 0) ? other : limit)
     if (limitsConflict(axisSettings[3])) return found
     return [usable(low, found[0]), usable(high, found[1])]
   }, [complete, colourBy, colourAt, axisSettings])
@@ -306,7 +329,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       const found = item.columns
       if (style.hidden) continue
       let kept: Uint32Array | null = null
-      if (slider && loaded?.filterBy) {
+      if (slider && Number.isFinite(slider.width) && loaded?.filterBy) {
         const [low, high] = [slider.middle - slider.width / 2, slider.middle + slider.width / 2]
         // The points have less precision than the limits, so round those to match.
         const [from, to] = [Math.fround(low), Math.fround(high)]
@@ -358,9 +381,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       const total = s.positions.length / 2
       // Exactly the points that are counted and saved as being on the plot.
       const used = Uint32Array.from({ length: total }, (_, i) => keptOf[s.id]?.[i] ?? i).filter((at) => hasPlace(item, at))
-      const places = Float32Array.from(used, (at) => toPlot(along, item.columns[0][at]))
-      const values = draw === 'histogram' ? countAlong(places, along.size, bars)
-        : averageAlong(places, Float32Array.from(used, (at) => item.columns[1][at]), along.size, smoothness)
+      const [across, heights] = [0, 1].map((axis) => Float32Array.from(used, (at) => item.columns[axis][at]))
+      const values = draw === 'histogram' ? countAlong(along, across, bars) : averageAlong(along, across, heights, smoothness)
       return { id: s.id, colour: colourOf(item), values: draw === 'histogram' && percent ? values.map((v) => (100 * v) / (total || 1)) : values }
     })
     const settings = draw === 'histogram' ? { ...plainAxis, low: 0 } : up.settings
@@ -400,10 +422,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     if (!missing.length) return
     let current = true
     const { revision } = project
-    Promise.all(missing.map(async ({ id, sample, name }) => [id, { ...await fetchSurface(sample, name), revision }] as const)).then(
+    Promise.all(missing.map(async ({ id, sample, name }) => [id, { ...await fetchSurface(sample, name, revision), revision }] as const)).then(
       (found) => { if (current) setShapes((all) => ({ ...all, ...Object.fromEntries(found) })) },
-      (reason) => {
-        if (!current) return
+      async (reason) => {
+        if (!current || await caughtUp(reason)) return
         // An old shape would be worse than none.
         setShapes((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !missing.some((m) => m.id === id))))
         setLost(missed)
@@ -516,10 +538,12 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     if (!question) return
     let current = true
     const timer = setTimeout(() => {
-      Promise.all(samples.map((s) => previewGate(s.id, gate))).then((found) => current && setCount({
+      Promise.all(samples.map((s) => previewGate(s.id, { ...gate, revision: project.revision }))).then((found) => current && setCount({
         question,
         answer: { inside: found.reduce((n, r) => n + r.inside, 0), total: found.reduce((n, r) => n + r.total, 0) },
-      }), (reason) => current && setCount({ question, answer: describeError(reason) }))
+      }), async (reason) => {
+        if (current && !await caughtUp(reason)) setCount({ question, answer: describeError(reason) })
+      })
     }, 100)
     return () => { current = false; clearTimeout(timer) }
   }, [question]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -683,9 +707,33 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const gateable = data !== 'cells' || [names.x, names.y].every((id) => id.startsWith('channel:'))
   const single = types.length === 1 ? types[0] : null
 
+  /** The scales that can be set now. Histograms make their own vertical one. */
+  const scaled = [...activeAxes.filter((i) => i !== 1 || !curves || draw === 'line'), ...(colourBy && !colourModel ? [3] : [])]
+  const scaleName = (i: number) => (i === 3 ? 'Colour' : ['Horizontal', 'Vertical', 'Depth'][i])
+  /** A box whose text is not a number, so the plot does not show what was meant. */
+  const unreadable = [
+    ...scaled.flatMap((i) => [
+      ...(Number.isNaN(axisSettings[i].low) ? [`${scaleName(i)} from`] : []), ...(Number.isNaN(axisSettings[i].high) ? [`${scaleName(i)} to`] : []),
+    ]),
+    ...(names.filterBy && Number.isNaN(slider?.width) ? ['Thickness of the slice'] : []),
+  ]
+
   const drawnRows = visible.reduce((n, l) => n + (keptOf[l.id]?.length ?? l.rows.length), 0)
   /** Save what is on the plot with each cell once, or everything behind each series. */
-  const exportCsv = (which: 'plotted' | 'rows') => {
+  const exportCsv = async (which: 'plotted' | 'rows') => {
+    try {
+      const now = await fetchProject()
+      if (now.revision !== project.revision) onProject(now)
+      const used = [...loaded!.axes, loaded!.colour, loaded!.filterBy].filter((id) => id.startsWith('label:')).map((id) => id.slice(6))
+      const changed = differences(project, now, { samples: ids, models: [...used, ...(region ? [region.model] : [])] })
+      if (changed.length) {
+        onError(`Nothing was saved, because ${changed.join(', and ')} since this was drawn. Look at the plot again, then save it.`)
+        return
+      }
+    } catch (reason) {
+      onError(describeError(reason))
+      return
+    }
     const once = which === 'plotted'
     const lines = ['']
     /** Each series has its own ranking, so a cell in several has no single density. */
@@ -805,11 +853,12 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           {model?.outdated && <p className="hint">{outdatedNote(model)}</p>}
           {model && (
             <CheckList
-              label="Regions to plot" chosen={settings.regions.map(String)}
+              label="Regions to plot" chosen={(regions ?? []).map(String)}
               options={model.names.map((n, i) => ({ id: String(i + 1), label: n }))}
-              onChange={(ids) => set({ regions: ids.map(Number) })}
+              onChange={(ids) => set({ regions: ids.map(Number), names: model.names })}
             />
           )}
+          {regions === null && <p role="note" className="hint">{unsure}</p>}
           {narrowed && <Toggle label="Show the rest in grey" checked={grey} onChange={setGrey} />}
         </details>
         <details open>
@@ -890,14 +939,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 step={(filterRange[1] - filterRange[0]) / 200}
                 value={slider?.middle ?? (filterRange[0] + filterRange[1]) / 2}
                 onChange={(e) => setSlider({
-                  middle: Number(e.target.value), width: slider?.width ?? (filterRange[1] - filterRange[0]) / 5,
+                  middle: Number(e.target.value), width: slider?.width ?? (filterRange[1] - filterRange[0]) / 5, names: sliced?.names ?? [],
                 })}
               />
               <label>
                 Thickness
                 <NumberInput
-                  label="Thickness of the slice" value={slider?.width ?? null} placeholder="Everything"
-                  onChange={(width) => setSlider(width === null ? null : { middle: slider?.middle ?? (filterRange[0] + filterRange[1]) / 2, width })}
+                  label="Thickness of the slice" strict drafts={drafts} value={slider?.width ?? null} placeholder="Everything"
+                  onChange={(width) => setSlider(width === null ? null : { middle: slider?.middle ?? (filterRange[0] + filterRange[1]) / 2, width, names: sliced?.names ?? [] })}
                 />
               </label>
             </div>
@@ -908,15 +957,15 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           <table className="scales">
             <thead><tr><th /><th>From</th><th>To</th><th>Log</th><th>Flip</th></tr></thead>
             <tbody>
-              {[...activeAxes.filter((i) => i !== 1 || !curves || draw === 'line'), ...(colourBy && !colourModel ? [3] : [])].map((i) => {
+              {scaled.map((i) => {
                 const change = (next: Partial<AxisSettings>) =>
                   setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, ...next } : a)))
-                const title = i === 3 ? 'Colour' : ['Horizontal', 'Vertical', 'Depth'][i]
+                const title = scaleName(i)
                 return (
                   <tr key={i}>
                     <th>{title}</th>
-                    <td><NumberInput label={`${title} from`} placeholder="Auto" value={axisSettings[i].low} onChange={(low) => change({ low })} /></td>
-                    <td><NumberInput label={`${title} to`} placeholder="Auto" value={axisSettings[i].high} onChange={(high) => change({ high })} /></td>
+                    <td><NumberInput label={`${title} from`} strict drafts={drafts} placeholder="Auto" value={axisSettings[i].low} onChange={(low) => change({ low })} /></td>
+                    <td><NumberInput label={`${title} to`} strict drafts={drafts} placeholder="Auto" value={axisSettings[i].high} onChange={(high) => change({ high })} /></td>
                     <td><input type="checkbox" aria-label={`${title} log scale`} disabled={drawingOnly && i < 2} checked={axisSettings[i].log} onChange={(e) => change({ log: e.target.checked })} /></td>
                     <td><input type="checkbox" aria-label={`Flip ${title.toLowerCase()}`} checked={axisSettings[i].reverse} onChange={(e) => change({ reverse: e.target.checked })} /></td>
                   </tr>
@@ -1089,14 +1138,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             <>
               <button onClick={() => begin('polygon')} disabled={!ready || !gateable}>Draw outline</button>
               <button onClick={() => begin('rectangle')} disabled={!ready || !gateable}>Draw rectangle</button>
-              <select className="button" aria-label="Save picture" value="" disabled={waiting} onChange={(e) => save(e.target.value as PictureKind)}>
+              <select className="button" aria-label="Save picture" value="" disabled={waiting || unreadable.length > 0} onChange={(e) => save(e.target.value as PictureKind)}>
                 <option value="" hidden>Save picture…</option>
                 {Object.keys(PICTURES).map((kind) => <option key={kind} value={kind}>As {kind}</option>)}
               </select>
               <select
-                className="button" aria-label="Save as CSV" value="" disabled={!ready}
+                className="button" aria-label="Save as CSV" value="" disabled={!ready || unreadable.length > 0}
                 title="Once each, or every row behind each series with a note of whether it could be drawn"
-                onChange={(e) => exportCsv(e.target.value as 'plotted' | 'rows')}
+                onChange={(e) => void exportCsv(e.target.value as 'plotted' | 'rows')}
               >
                 <option value="" hidden>Save as CSV…</option>
                 <option value="plotted">{`The ${shownCount.toLocaleString()} ${what} on the plot, once each`}</option>
@@ -1105,6 +1154,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             </>
           )}
           {!busy && !gateable && <small>To draw a cell type, choose a channel for each axis.</small>}
+          {!busy && unreadable.length > 0 && <small role="alert">{unreadable.join(' and ')} should be a number like 50.5.</small>}
           <p role="status">{status()}{unshown && <b> {unshown}</b>}</p>
         </div>
         <div className="plot" ref={holder} data-ready={ready || undefined}>
@@ -1147,7 +1197,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 </div>
               )}
               {colourModel && colourModel.names.slice(0, LISTED).map((n, i) => (
-                <button key={n + i} title="Show only this region" onClick={() => set({ model: colourModel.name, regions: settings.regions.length === 1 && settings.regions[0] === i + 1 ? [] : [i + 1] })}>
+                <button key={n + i} title="Show only this region" onClick={() => set({ model: colourModel.name, regions: regions?.length === 1 && regions[0] === i + 1 ? [] : [i + 1], names: colourModel.names })}>
                   <i style={{ background: colourModel.colours[i] }} />{n}
                 </button>
               ))}
@@ -1177,7 +1227,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
       </div>
       {spots && (
         <SpotsDialog
-          {...spots} onClose={() => setSpots(null)}
+          {...spots} saved={project.drawings[spots.name]?.parts.flat()} onClose={() => setSpots(null)}
           onSave={async (name, typed) => { if (await keepDrawing(name, 'spots', [typed], spots.name || null)) setSpots(null) }}
         />
       )}

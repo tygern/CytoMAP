@@ -14,6 +14,10 @@ from scipy.spatial import Delaunay, QhullError, cKDTree
 
 from cytomap.core.sample import Surface
 
+SLACK = 1e-9
+"""Sizes this close, as a share, are the same: adding up many small ones is not exact."""
+PAIRS_AT_ONCE = 1_000_000
+
 
 def alpha_shape(
     points: np.ndarray,
@@ -31,14 +35,14 @@ def alpha_shape(
     sizes, radii = _measure(points, simplices)
     # Join pieces that only touch across flat gaps before deciding which are small.
     kept = _fill_flat(points, simplices, neighbours, sizes, radii <= alpha)
-    if smallest_region > 0:
-        kept &= _sizes_of_groups(kept, simplices, sizes) >= smallest_region
     if largest_hole > 0 and not kept.all():
         # Holes are the gaps that do not reach the outside.
         gap_of = _regions(~kept, neighbours)
         open_gaps = np.unique(gap_of[(neighbours == -1).any(axis=1) & ~kept])
         holes = ~kept & ~np.isin(gap_of, open_gaps)
-        kept |= holes & (_sizes_of_groups(holes, simplices, sizes) <= largest_hole)
+        kept |= holes & (_sizes_of_groups(holes, simplices, sizes) <= largest_hole * (1 + SLACK))
+    if smallest_region > 0:  # After filling holes, as in MATLAB.
+        kept &= _sizes_of_groups(kept, simplices, sizes) >= smallest_region * (1 - SLACK)
     kept = _fill_flat(points, simplices, neighbours, sizes, kept)
     if not kept.any():
         raise ValueError(
@@ -75,9 +79,9 @@ def inside(surface: Surface, points: np.ndarray) -> np.ndarray:
     if surface.points.shape[1] == 3:
         # Faces can also hold points without a corner nearby, such as in a stack that was cropped.
         low, high = surface.points.min(axis=0), surface.points.max(axis=0)
-        slack = 1e-9 * float((high - low).max())
-        near = ~found & ((test >= low - slack) & (test <= high + slack)).all(axis=1)
-        found[near] = _to_triangles(surface.points[surface.faces], test[near]) <= slack
+        slack = SLACK * float((high - low).max())
+        near = np.flatnonzero(~found & ((test >= low - slack) & (test <= high + slack)).all(axis=1))
+        found[near[_on_faces(surface.points[surface.faces], test[near], slack)]] = True
     result[known] = found
     return result
 
@@ -347,6 +351,23 @@ def _polygons(surface: Surface) -> shapely.Geometry:
     return shapely.union_all(patches[_below_odd_lines(surface, middles)])
 
 
+def _on_faces(corners: np.ndarray, points: np.ndarray, slack: float) -> np.ndarray:
+    """Which points are on a triangle. Only looks at triangles whose box the point is in."""
+    low, high = corners.min(axis=1) - slack, corners.max(axis=1) + slack
+    tree = shapely.STRtree(shapely.box(low[:, 0], low[:, 1], high[:, 0], high[:, 1]))
+    result = np.zeros(len(points), dtype=np.bool_)
+    for start in range(0, len(points), 20_000):
+        part = points[start : start + 20_000]
+        place, face = tree.query(shapely.points(part[:, 0], part[:, 1]))
+        level = (part[place, 2] >= low[face, 2]) & (part[place, 2] <= high[face, 2])
+        place, face = place[level], face[level]
+        for some in range(0, len(place), PAIRS_AT_ONCE):
+            rows = slice(some, some + PAIRS_AT_ONCE)
+            touching = _triangle_distance(corners[face[rows]], part[place[rows]]) <= slack
+            result[start + place[rows][touching]] = True
+    return result
+
+
 def _to_triangles(corners: np.ndarray, points: np.ndarray) -> np.ndarray:
     middles = corners.mean(axis=1)
     reach = np.linalg.norm(corners - middles[:, None], axis=2).max()
@@ -357,11 +378,17 @@ def _to_triangles(corners: np.ndarray, points: np.ndarray) -> np.ndarray:
         _, first = tree.query(part, workers=-1)
         # Nothing further than this can be nearer than the triangle already found.
         limit = _triangle_distance(corners[first], part)
-        lists = tree.query_ball_point(part, limit + reach * (1 + 1e-9), workers=-1)
-        counts = np.array([len(found) for found in lists])
-        where = np.repeat(np.arange(len(part)), counts)
-        distance = _triangle_distance(corners[np.concatenate(lists).astype(int)], part[where])
-        np.minimum.at(limit, where, distance)
+        around = limit + reach * (1 + 1e-9)
+        counts = tree.query_ball_point(part, around, workers=-1, return_length=True)
+        # A few large triangles can put every other one in reach, so take fewer points at once.
+        for rows in np.split(
+            np.arange(len(part)),
+            np.flatnonzero(np.diff(np.cumsum(counts) // PAIRS_AT_ONCE)) + 1,
+        ):
+            lists = tree.query_ball_point(part[rows], around[rows], workers=-1)
+            where = np.repeat(rows, counts[rows])
+            face = np.concatenate(lists).astype(int)
+            np.minimum.at(limit, where, _triangle_distance(corners[face], part[where]))
         result[start : start + 5_000] = limit
     return result
 

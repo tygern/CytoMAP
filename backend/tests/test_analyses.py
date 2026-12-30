@@ -435,9 +435,9 @@ def test_saves_and_reuses_regions(app: App, tmp_path: Path) -> None:
     other.run("neighbourhoods.neighbourhoods", samples=[0], radius=40)
     other.run("neighbourhoods.apply_model", samples=[0], model="Regions")
     opened = other.client.post("/api/project/open", json=path | {"discard": True}).json()
-    assert [s | {"id": 0} for s in opened["samples"]] == [
-        s | {"id": 0} for s in saved.json()["samples"]
-    ]
+    # These are only for telling samples and versions apart while CytoMAP is open.
+    own = {"id": 0, "contents": 0}
+    assert [s | own for s in opened["samples"]] == [s | own for s in saved.json()["samples"]]
 
 
 def test_extension(app: App, tmp_path: Path) -> None:

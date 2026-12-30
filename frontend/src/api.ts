@@ -84,11 +84,11 @@ async function arrowColumn(response: Response, ...names: string[]) {
 export const fetchProject = async (signal?: AbortSignal): Promise<Project> =>
   (await request('/api/project', { signal })).json()
 
-export const openProject = async (path: string, discard = false): Promise<Project> =>
-  (await post('/api/project/open', { path, discard })).json()
+export const openProject = async (path: string, discard: boolean, revision: number): Promise<Project> =>
+  (await post('/api/project/open', { path, discard, revision })).json()
 
-export const addProject = async (path: string): Promise<Project> =>
-  (await post('/api/project/add', { path })).json()
+export const addProject = async (path: string, revision: number): Promise<Project> =>
+  (await post('/api/project/add', { path, revision })).json()
 
 export const saveProject = async (body: Schemas['SaveRequest']): Promise<Project> =>
   (await post('/api/project/save', body)).json()
@@ -102,8 +102,8 @@ export const inspectCsv = async (path: string): Promise<CsvInspection> =>
 export const importCsv = async (body: CsvImport): Promise<Project> =>
   (await post('/api/import/csv', body)).json()
 
-export const importFlowJo = async (path: string): Promise<Project> =>
-  (await post('/api/import/flowjo', { path })).json()
+export const importFlowJo = async (path: string, revision: number): Promise<Project> =>
+  (await post('/api/import/flowjo', { path, revision })).json()
 
 export const removeSample = (id: number, revision: number) =>
   project(send('DELETE', `/api/samples/${id}?revision=${revision}`))
@@ -135,7 +135,8 @@ export const editChannel = (body: Schemas['ChannelRequest']) =>
   project(post('/api/channels', body))
 export const removeModel = (name: string, revision: number) =>
   project(send('DELETE', `/api/models/${encode(name)}?revision=${revision}`))
-export const importModels = (path: string) => project(post('/api/models/import', { path }))
+export const importModels = (path: string, revision: number) =>
+  project(post('/api/models/import', { path, revision }))
 export const saveDrawing = (name: string, drawing: Schemas['DrawingChange']) =>
   project(send('PUT', `/api/drawings/${encode(name)}`, drawing))
 export const removeDrawing = (name: string, revision: number) =>
@@ -143,8 +144,8 @@ export const removeDrawing = (name: string, revision: number) =>
 
 export const listAnalyses = async (): Promise<Analysis[]> =>
   (await request('/api/analyses')).json()
-export const runAnalysis = async (id: string, options: Record<string, unknown>): Promise<Job> =>
-  (await post(`/api/analyses/${encode(id)}/run`, { options })).json()
+export const runAnalysis = async (id: string, options: Record<string, unknown>, revision: number): Promise<Job> =>
+  (await post(`/api/analyses/${encode(id)}/run`, { options, revision })).json()
 export const fetchJob = async (id: number): Promise<Job> => (await request(`/api/jobs/${id}`)).json()
 export const cancelJob = (id: number) => send('DELETE', `/api/jobs/${id}`)
 
@@ -170,8 +171,8 @@ export const previewGate = async (
   id: number, gate: Schemas['PolygonGate'],
 ): Promise<Schemas['GateCount']> => (await post(`/api/samples/${id}/gate-preview`, gate)).json()
 
-export const fetchSurface = async (id: number, name: string): Promise<Schemas['SurfaceShape']> =>
-  (await request(`/api/samples/${id}/surfaces/${encode(name)}`)).json()
+export const fetchSurface = async (id: number, name: string, revision: number): Promise<Schemas['SurfaceShape']> =>
+  (await request(`/api/samples/${id}/surfaces/${encode(name)}?revision=${revision}`)).json()
 export const inspectImage = async (path: string): Promise<ImageDetails> =>
   (await post('/api/image/inspect', { path })).json()
 export const fetchImage = async (body: Schemas['ImageRequest']): Promise<string> =>

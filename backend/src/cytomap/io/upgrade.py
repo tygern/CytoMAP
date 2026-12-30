@@ -1,5 +1,6 @@
 """Bring results from earlier versions up to date, without losing any or passing them off as new."""
 
+import re
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -7,96 +8,79 @@ import numpy as np
 
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import fill_missing, labels_for_cells
-from cytomap.core.prepare import Normalisation
 from cytomap.core.progress import silent
+from cytomap.core.provenance import WITHIN, densities_of, parents, remember, set_labels
 from cytomap.core.sample import AXES, CELL_COUNT, Neighbourhoods, Sample, Table
 
-RULES = 2
+RULES = 3
 """Goes up when the same settings start to give different results. Files without it have 1."""
-
-
-PARENTS = ("within", "within_model", "made_from")
-"""Settings of a model that name others."""
 
 EMPTIES = "it put neighbourhoods without any cells in its regions"
 ZEROS = "it left out rows that measure 0, which are now used"
 UNKNOWN = "it may have left out rows that measure 0, or used neighbourhoods without any cells"
-VOLUMES = "its densities used volumes inside the tissue that were not accurate"
+DENSITIES = "an earlier version did not keep the units and sizes behind its densities"
 TOTALS = "it may have been drawn on the total of a channel, and plots now show the average"
-UNITS = "nothing says whether its densities are for areas or for volumes"
+MEANS = "its averages counted cells without a value as 0, and those are now left out"
 
 
-def upgrade(samples: list[Sample], models: dict[str, Model], drawn_on_totals: bool) -> list[str]:
+def upgrade(samples: list[Sample], models: dict[str, Model], rules: int) -> list[str]:
     """Correct what earlier versions worked out. Returns notes about the samples.
 
     Models that cannot be corrected are marked as outdated, which is saved with them.
-    ``drawn_on_totals`` is for versions that showed the total of a channel in neighbourhoods.
     """
-    for model in models.values():
-        _mark(model, _rows_used(samples, model), _old_volumes(samples, model))
-    notes = _separate_results(samples, models)
+    unsure = [model for model in models.values() if not model.outdated]
+    for model in unsure:
+        _mark(model, _rows_used(samples, model), DENSITIES if densities_of(model) else "")
+    # Versions with rules 2 were never published, but had already done this.
+    notes = _separate_results(samples, models) if rules < 2 else []
     for sample in samples:
         for table in sample.neighbourhoods.values():
-            if not table.averaged:  # Otherwise it is MATLAB's own number.
-                table.effective_size = None
+            _check_sizes(table)
         notes += _without_infinity(sample)
         notes += _current_regions(sample, models)
+        for each in (sample, *sample.neighbourhoods.values()):
+            each.unchecked |= _flags(each)
     if any(name not in AXES for sample in samples for name in sample.channels):
         notes.append(
             "Channels made from equations need making again if they compared or divided values "
             "that were blank or infinite. The file does not say which channels were made that way"
         )
-    if drawn_on_totals:
-        for model in models.values():
-            _mark(model, TOTALS if _on_a_total(samples, model) else "")
-    check_models(samples, models)
-    # Whatever was found from outdated regions is no better than they are.
-    waiting = [model for model in models.values() if model.outdated]
-    while waiting:
-        source = waiting.pop()
-        for model in models.values():
-            if not model.outdated and source.name in parents(model):
-                _mark(model, f"it was made from {source.name}, which is out of date")
-                waiting.append(model)
+    for model in unsure:
+        _mark(model, _changed_columns(samples, model), _outside_parent(samples, model))
+        remember(model, [], models)
+    for sample in samples:
+        for each in (sample, *sample.neighbourhoods.values()):
+            for model in models.values():
+                if model.name in each.labels:
+                    set_labels(sample, each, model, each.labels[model.name])
     return notes
-
-
-def check_models(samples: list[Sample], models: dict[str, Model]) -> None:
-    """Mark models that could not be used the same way again, for lack of something in the file."""
-    for model in models.values():
-        gone = [n for n in parents(model, ("within", "within_model")) if n not in models]
-        if gone and not model.outdated:
-            _mark(model, f"{gone[0]}, which it is within, is not in the file")
-        reusable = model.centres is not None or model.mixture is not None
-        if model.flat is None and reusable and densities_of(model):
-            tables = _tables(samples, model)
-            kinds = {table.flat for _, table in tables if isinstance(table, Neighbourhoods)}
-            if len(kinds) == 1 and _all_here(tables, model):
-                [model.flat] = kinds
-            elif not model.outdated:
-                _mark(model, UNITS)
-
-
-def parents(model: Model, keys: Iterable[str] = PARENTS) -> list[str]:
-    """The names of the models that this one came from."""
-    found = [model.options.get(key) or [] for key in keys]
-    return [n for used in found for n in ([used] if isinstance(used, str) else used)]
-
-
-def densities_of(model: Model) -> set[str]:
-    """The kinds of density that a model was found from, if any."""
-    if model.data == "cells":
-        return set()
-    used = {
-        model.options.get(how)
-        for of, how in (("cell_types", "counts"), ("channels", "intensities"))
-        if model.options.get(of)
-    }
-    return {str(how) for how in used} & {Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY}
 
 
 def _mark(model: Model, *reasons: str) -> None:
     model.outdated = ", and ".join(r for r in (model.outdated, *reasons) if r)
+
+
+def _check_sizes(table: Neighbourhoods) -> None:
+    """MATLAB's sizes were deliberate, and areas were always right. Volumes were not accurate."""
+    sizes = table.effective_size
+    if table.averaged:
+        table.mode = "MATLAB slow"
+    elif sizes is not None and np.allclose(sizes, table.size, rtol=1e-9, atol=0):
+        table.mode = "MATLAB fast"
+    elif table.dimensions == 3:
+        table.effective_size = None
+
+
+def _flags(table: Table) -> set[str]:
+    """Columns that could be whether something is true, where a blank used to be made 0 or 1."""
+    names = table.own if isinstance(table, Neighbourhoods) else table.channels.keys()
+    return {
+        name
+        for name in names
+        if name not in AXES
+        and (known := table.channels[name][np.isfinite(table.channels[name])]).size
+        and np.isin(known, (0, 1)).all()
+    }
 
 
 def _tables(samples: list[Sample], model: Model) -> list[tuple[Sample, Table]]:
@@ -141,37 +125,65 @@ def _rows_used(samples: list[Sample], model: Model) -> str:
                 left_out &= values == 0
         for name in parents(model, ("within_model",)):
             if name in table.labels:
-                left_out &= table.labels[name] > 0
+                left_out &= _wanted(table, model, name)
         if left_out.any():
             return ZEROS
     return "" if sure else UNKNOWN
 
 
-def _old_volumes(samples: list[Sample], model: Model) -> str:
-    """Areas were always right, and MATLAB's sizes have not changed."""
-    if Normalisation.CORRECTED_DENSITY not in densities_of(model):
-        return ""
-    tables = _tables(samples, model)
-    right = [
-        table.averaged or table.dimensions == 2
-        for _, table in tables
-        if isinstance(table, Neighbourhoods)
-    ]
-    return "" if all(right) and _all_here(tables, model) else VOLUMES
-
-
-def _on_a_total(samples: list[Sample], model: Model) -> bool:
-    axes = [a for a in model.options.get("axes") or [] if a not in (*AXES, CELL_COUNT)]
+def _changed_columns(samples: list[Sample], model: Model) -> str:
+    """Whether the same names now give other values in neighbourhoods."""
     if model.data == "cells":
-        return False
-    tables = _tables(samples, model) or [
-        (sample, sample.neighbourhoods.get(model.data, sample)) for sample in samples
-    ]
-    return any(
-        axis in sample.channels and not (isinstance(table, Neighbourhoods) and axis in table.own)
-        for sample, table in tables
-        for axis in axes
-    )
+        return ""
+    axes = model.options.get("axes") or []
+    names = [*axes, *(chosen["name"] for chosen in model.options.get("channels", []))]
+    names = [name for name in names if name not in (*AXES, CELL_COUNT)]
+    for sample in samples:
+        table = sample.neighbourhoods.get(model.data)
+        if table is None:
+            continue
+        for name in names:
+            if name in table.own:
+                continue
+            if name not in sample.channels:  # An axis can also be a cell type.
+                if model.name in table.labels and name not in axes:
+                    return f"{sample.name} has no {name}, which it was found from"
+                continue
+            if table.averaged and np.isfinite(sample.channels[name]).all():
+                continue
+            if table.averaged:
+                return MEANS
+            if name in axes:
+                return TOTALS
+    return ""
+
+
+def _outside_parent(samples: list[Sample], model: Model) -> str:
+    """Whether it has rows that are not in the regions that it should be within."""
+    for name in parents(model, WITHIN):
+        for sample, table in _tables(samples, model):
+            if name not in table.labels:
+                return f"{sample.name} no longer has {name}, which it came from"
+            if (table.labels[model.name][~_wanted(table, model, name)] > 0).any():
+                return f"{name}, which it came from, has changed in {sample.name}"
+    return ""
+
+
+def _wanted(table: Table, model: Model, parent: str) -> np.ndarray:
+    """The rows in the regions of another model that this one should be within."""
+    wanted = model.options.get("regions") or _numbers(model.options.get("within_regions", ""))
+    within = table.labels[parent]
+    return np.isin(within, wanted) if wanted else within > 0
+
+
+def _numbers(text: str) -> list[int]:
+    """Regions written such as 1, 3-5. Empty for all of them, or if it cannot be read."""
+    found: list[int] = []
+    for part in filter(None, re.split(r"[,|\s]+", text)):
+        if not (match := re.fullmatch(r"(\d+)(?:-(\d+))?", part)):
+            return []
+        found += range(int(match[1]), int(match[2] or match[1]) + 1)
+    return found
 
 
 def _separate_results(samples: list[Sample], models: dict[str, Model]) -> list[str]:

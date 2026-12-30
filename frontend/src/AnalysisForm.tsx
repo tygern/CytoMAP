@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { describeError, runAnalysis, type Analysis, type Job, type Model, type Project } from './api'
+import { ask, differences, Outdated } from './edits'
 import { FileBrowser } from './FileBrowser'
 import { CheckList, chosenSamples, holding, key, mixedNote, NumberInput, outdatedNote, shared, Toggle } from './widgets'
 
@@ -49,11 +50,12 @@ export function forgetSamples() {
   for (const { values } of remembered.values()) delete values.samples
 }
 
-export function AnalysisForm({ analysis, project, initial, onStarted }: {
+export function AnalysisForm({ analysis, project, initial, onProject, onStarted }: {
   analysis: Analysis
   project: Project
   /** What made a result, to change it. Otherwise, the last settings used are offered. */
   initial?: Submitted
+  onProject: (project: Project) => void
   onStarted: (job: Job, submitted: Submitted) => void
 }) {
   const fields = fieldsOf(analysis).filter(([, field]) => !field.hidden)
@@ -104,15 +106,17 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
       return next
     })
   }
-  const visible = fields.filter(([, field]) =>
-    Object.entries(field.when ?? {}).every(([other, allowed]) => allowed.includes(values[other])))
+  /** Some options depend on others, which may themselves be hidden. */
+  const applies = (field: Field): boolean => Object.entries(field.when ?? {}).every(([other, allowed]) =>
+    allowed.includes(values[other]) && applies(fields.find(([name]) => name === other)?.[1] ?? {}))
+  const visible = fields.filter(([, field]) => applies(field))
   // Hidden options keep their usual values, so that a forgotten choice has no effect.
-  const chosen: Values = Object.fromEntries(visible.map(([name]) => [name, values[name]]))
+  const chosen: Values = Object.fromEntries(visible.map(([name]) => [name, emptied.includes(name) ? [] : values[name]]))
   if (usesSamples) chosen.samples = samples.map((s) => s.id)
   const sending: Values = Object.fromEntries(visible.map(([name, field]) => [name, clean(field, chosen[name], available, project, model)]))
 
   // Regions are written as numbers, which mean something else once the regions change.
-  const numbered = (name: string) => (name === 'within_model' ? ['within_regions'] : ['groups', 'regions', 'region', 'region_order'])
+  const numbered = (name: string) => (name === 'within_model' ? ['within_regions'] : ['groups', 'regions', 'region', 'region_order', 'divide_by'])
     .filter((n) => n in chosen && (n === 'groups' || (chosen[n] ?? '') !== ''))
   const shuffled = visible.map(([name]) => name).filter((name) => {
     const now = namesOf(chosen[name])
@@ -129,6 +133,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
   // An empty list often means everything, so losing every choice must not turn into that.
   const lost = visible.filter(([name, field]) => field.widget === 'cell_types' && samples.length > 0
     && ((chosen[name] ?? []) as unknown[]).length > 0 && !(sending[name] as unknown[]).length).map(([name]) => name)
+  /** What a list says once nothing is left in it. */
   const nothing = (name: string) => (name === 'centres' ? 'Use every cell' : 'Go on without any')
 
   const outdated = project.models.filter((m) => m.outdated)
@@ -139,13 +144,15 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
   const removed = usesSamples
     ? initial?.samples.filter(({ id }) => !project.samples.some((s) => s.id === id)).map((s) => s.name) ?? [] : []
 
-  const run = async () => {
+  /** Set to run again with what the server now has. The question is one that people have already answered. */
+  const [again, setAgain] = useState<{ agreed: string } | null>(null)
+  const run = async (agreed = '') => {
     setError(null)
     if (shuffled.length) {
       setError('Check the regions first, since they have changed')
       return
     }
-    const gone = visible.find(([name]) => lost.includes(name) && !emptied.includes(name))
+    const gone = visible.find(([name]) => lost.includes(name))
     if (gone) {
       setError(`Everything chosen for ${gone[1].title ?? gone[0]} is gone. Choose again, or tick “${nothing(gone[0])}”`)
       return
@@ -170,28 +177,47 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
     // Regions with one name are one set, so making it again takes it away from every other sample.
     const made = MAKES_REGIONS.has(analysis.id) && sending.replace
       ? project.models.find((m) => m.name === String(sending.name).trim()) : undefined
+    let question = ''
     if (made) {
       const making = usesSamples ? samples : holding(project.samples, String(chosen.model))
       const others = holding(project.samples, made.name).filter((s) => !making.includes(s)).map((s) => s.name)
-      if (others.length && !window.confirm(
-        `Replace ${made.name}? It will also be removed from ${others.join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not part of this. `
-        + 'To keep it there, cancel and choose another name.',
-      )) return
+      if (others.length) {
+        question = `Replace ${made.name}? It will also be removed from ${others.join(', ')}, which ${others.length === 1 ? 'is' : 'are'} not part of this. `
+          + 'To keep it there, cancel and choose another name.'
+      }
+      if (question && question !== agreed && !window.confirm(question)) return
     }
     setStarting(true)
     try {
       const body = Object.fromEntries(Object.entries(sending).filter(([, value]) => value !== undefined))
       if (fieldsOf(analysis).some(([name, field]) => name === 'names' && field.hidden)) body.names = seen.model.names
-      remembered.set(analysis.id, { values: { ...values }, seen })
-      onStarted(await runAnalysis(analysis.id, body), {
-        values: { ...values }, samples: samples.map(({ id, name }) => ({ id, name })), seen,
+      // Remember the choices that were really used, not those that are gone and may come back.
+      const used = { ...values, ...Object.fromEntries(visible.filter(([, f]) => CHOICES.has(f.widget ?? '')).map(([name]) => [name, sending[name]])) }
+      const job = await ask(project.revision, (revision) => runAnalysis(analysis.id, body, revision))
+      remembered.set(analysis.id, { values: used, seen })
+      onStarted(job, {
+        values: used, samples: samples.map(({ id, name }) => ({ id, name })), seen,
       })
     } catch (reason) {
-      setError(describeError(reason))
+      if (!(reason instanceof Outdated)) {
+        setError(describeError(reason))
+        return
+      }
+      onProject(reason.project)
+      const named = (widgets: string[]) => visible.filter(([, f]) => widgets.includes(f.widget ?? '')).flatMap(([name]) => sending[name] as string | string[])
+      const changed = differences(project, reason.project, {
+        samples: samples.map((s) => s.id), models: named(['model', 'models']), drawings: named(['drawings']),
+      })
+      // Without a choice of samples, it uses whatever there is.
+      if (!usesSamples) changed.push(...reason.project.samples.filter((s) => !samples.some((o) => o.id === s.id)).map((s) => `${s.name} was added`))
+      if (changed.length) setError(`Nothing was run, because ${changed.join(', and ')} since this was shown. Check the settings, then run it again`)
+      else setAgain({ agreed: question })
     } finally {
       setStarting(false)
     }
   }
+
+  useEffect(() => { if (again) void run(again.agreed) }, [again]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const control = (name: string, field: Field) => {
     const value = chosen[name]
@@ -365,7 +391,7 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
                 </div>
               </div>
             )}
-            {lost.includes(name) && (
+            {(lost.includes(name) || emptied.includes(name)) && (
               <Toggle
                 label={nothing(name)} checked={emptied.includes(name)}
                 onChange={(on) => setEmptied((all) => (on ? [...all, name] : all.filter((n) => n !== name)))}
@@ -394,6 +420,8 @@ export function AnalysisForm({ analysis, project, initial, onStarted }: {
 /** Analyses that make a set of regions, and can replace one. */
 const MAKES_REGIONS = new Set(['neighbourhoods.cluster', 'neighbourhoods.annotate'])
 
+/** Lists of things in the workspace, which may be renamed or removed. */
+const CHOICES = new Set(['cell_types', 'channels', 'surfaces', 'drawings', 'models'])
 const LISTS = new Set(['samples', 'cell_types', 'channels', 'surfaces', 'drawings', 'models', 'region_groups', 'value_groups'])
 
 const regionRows = (model?: Project['models'][number]): Row[] =>
@@ -407,7 +435,7 @@ const hasWrongNumber = (value: unknown): boolean =>
 function missingFrom(field: Field, value: unknown, available: ReturnType<typeof shared>, project: Project): string[] {
   const names = (list: unknown) => ((list ?? []) as (string | { name?: string; path?: string[] })[])
     .map((item) => (typeof item === 'string' ? item : item.name ?? key(item.path ?? [])))
-  if (!field.widget || !['cell_types', 'channels', 'surfaces', 'drawings', 'models'].includes(field.widget)) return []
+  if (!CHOICES.has(field.widget ?? '')) return []
   const left = names(clean(field, value, available, project))
   return names(value).filter((name) => !left.includes(name))
 }

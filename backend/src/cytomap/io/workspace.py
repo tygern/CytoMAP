@@ -25,9 +25,19 @@ import pyarrow.parquet as pq
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from cytomap.core.model import Model
-from cytomap.core.sample import AXES, Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
+from cytomap.core.provenance import mark_outdated
+from cytomap.core.sample import (
+    AXES,
+    Drawing,
+    GateShape,
+    Neighbourhoods,
+    Origin,
+    Sample,
+    Surface,
+    Table,
+)
 from cytomap.io.problems import explain
-from cytomap.io.upgrade import RULES, check_models, upgrade
+from cytomap.io.upgrade import RULES, upgrade
 
 SUFFIX = ".cytomap"
 NUMBERS = "biuf"
@@ -64,11 +74,19 @@ class _Saved(BaseModel):
     model_config = ConfigDict(strict=True)
 
 
+class _SavedOrigin(_Saved):
+    version: str
+    parents: dict[str, str]
+    microns: float
+
+
 class _SavedTable(_Saved):
     table: str
     channels: _Names
     gates: Annotated[list[list[str]], AfterValidator(_all_different)]
     labels: _Names = []
+    origins: dict[str, _SavedOrigin] = {}
+    unchecked: _Names = []
 
 
 class _SavedShape(_Saved):
@@ -84,6 +102,7 @@ class _SavedHoods(_SavedTable):
     radius: float
     dimensions: Literal[2, 3]
     averaged: bool
+    mode: str = ""
     measured: _Names = []
     own: _Names = []
 
@@ -103,6 +122,7 @@ class _SavedSurface(_Saved):
 
 
 class _SavedSample(_SavedTable):
+    id: str = ""
     name: str
     group: int
     annotation: float | None
@@ -124,6 +144,8 @@ class _SavedModel(_Saved):
     names: list[str] = []
     flat: bool | None = None
     outdated: str = ""
+    trained_on: dict[str, float] = {}
+    came_from: dict[str, str] = {}
 
 
 class _SavedDrawing(_Saved):
@@ -283,13 +305,11 @@ def load(path: Path) -> Contents:
             }
             samples = [_load_sample(archive, entry) for entry in manifest["samples"]]
             notes = []
-            older = manifest.get("rules", 1) < RULES
+            rules = manifest.get("rules", 1)
+            older = rules < RULES
             if older:
-                scans = [
-                    t for s in manifest["samples"] for t in s.get("neighbourhoods", {}).values()
-                ]
-                notes = upgrade(samples, models, not any("own" in scan for scan in scans))
-            check_models(samples, models)
+                notes = upgrade(samples, models, rules)
+            mark_outdated(samples, models)
             return Contents(
                 samples=samples,
                 models=models,
@@ -330,7 +350,8 @@ def _save_sample(archive: zipfile.ZipFile | None, place: str, sample: Sample) ->
         measured = list(table.measured)
         extra |= {f"m{i}": table.measured[name] for i, name in enumerate(measured)}
         hoods[scan] = _save_table(archive, f"{place}/{scan}", table, extra) | {
-            key: getattr(table, key) for key in ("size", "flat", "radius", "dimensions", "averaged")
+            key: getattr(table, key)
+            for key in ("size", "flat", "radius", "dimensions", "averaged", "mode")
         }
         hoods[scan] |= {"measured": measured, "own": sorted(table.own)}
     surfaces = {}
@@ -341,6 +362,7 @@ def _save_sample(archive: zipfile.ZipFile | None, place: str, sample: Sample) ->
             **{key: getattr(surface, key) for key in SURFACE_FIELDS},
         }
     return _save_table(archive, f"{place}/cells", sample) | {
+        "id": sample.id,
         "name": sample.name,
         "group": sample.group,
         "annotation": sample.annotation,
@@ -367,6 +389,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
         microns=float(entry.get("microns", 1)),
         **_load_table(archive, entry)[0],
     )
+    sample.id = entry.get("id") or sample.id
     for shape in entry.get("shapes", []):
         x, y = shape["axes"]
         points = [(float(px), float(py)) for px, py in shape["points"]]
@@ -385,6 +408,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             own=set(saved.get("own", set(columns["channels"]) - set(sample.channels))),
             measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
             **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
+            mode=saved.get("mode", ""),
         )
         _check_neighbourhoods(sample.neighbourhoods[scan])
     for name, saved in entry.get("surfaces", {}).items():
@@ -430,6 +454,8 @@ def _save_table(
         "channels": list(table.channels),
         "gates": [list(gate) for gate in table.gates],
         "labels": list(table.labels),
+        "origins": {n: asdict(o) for n, o in table.origins.items() if n in table.labels},
+        "unchecked": sorted(table.unchecked & table.channels.keys()),
     }
 
 
@@ -450,6 +476,8 @@ def _load_table(
             "channels": {name: column(f"c{i}") for i, name in enumerate(entry["channels"])},
             "gates": {tuple(gate): column(f"g{i}") for i, gate in enumerate(entry["gates"])},
             "labels": {name: column(f"l{i}") for i, name in enumerate(entry.get("labels", []))},
+            "origins": {name: Origin(**o) for name, o in entry.get("origins", {}).items()},
+            "unchecked": set(entry.get("unchecked", [])),
         },
         {
             name: column(name)

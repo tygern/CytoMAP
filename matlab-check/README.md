@@ -27,8 +27,9 @@ uv run python ../matlab-check/compare_more.py /tmp/check/several /tmp/check/seve
 `compare_more.py` prints both programs' results side by side, but does not judge them. UMAP runs the original's
 own MATLAB version, because its usual one needs Java, which newer versions of MATLAB do not include.
 
-`same` means equal to nine digits, and `known` is a difference that we expect, with the reason. The commands
-fail if there is any other difference.
+`same` means equal to nine digits, and `known` is a difference that we expect, with the reason and a limit. The
+commands fail if there is any other difference, if values are blank in only one of them, or if something is
+missing. Correlations are also compared on values rounded to nine decimals, because rounding can split ties.
 
 `updated_copy.m` changes one expression that newer versions of MATLAB refuse, in a temporary copy, and
 `stand-ins` replaces a function that is only used for colours, and the window for choosing a file. Nothing in `legacy/` is changed.

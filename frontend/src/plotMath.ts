@@ -90,9 +90,10 @@ export function range(columns: Float32Array[], log = false): [number, number] {
 }
 
 /** Limits as they can be used: rounded like the values, which arrive with less precision than people type, or 0.2
- * would be more than 0.2. A log scale has no place for zero, so it leaves those out. */
+ * would be more than 0.2. Leaves out text that is not a number, and zero on a log scale, which has no place for it. */
 function limitsOf({ low, high, log }: AxisSettings): [number | null, number | null] {
-  const usable = (limit: number | null) => (limit !== null && (!log || limit > 0) ? Math.fround(limit) : null)
+  const usable = (limit: number | null) =>
+    (limit !== null && !Number.isNaN(limit) && (!log || limit > 0) ? Math.fround(limit) : null)
   return [usable(low), usable(high)]
 }
 
@@ -269,13 +270,21 @@ export function colourByRegion(values: Float32Array, model: Model, opacity: numb
 export const rgba = (colour: string, opacity: number): [number, number, number, number] =>
   [...hex(colour), opacity]
 
-/** How many points fall in each of `bars` equal steps along the plot. */
-export function countAlong(places: Float32Array, size: number, bars: number): Float32Array {
+/** Which of some equal steps along the plot each value is in, or -1. Steps go from low to high even if the axis is
+ * flipped, so that a value on an edge always belongs to the same one. */
+function stepsOf(scale: Scale, values: Float32Array, steps: number): number[] {
+  const upward = { ...scale, settings: { ...scale.settings, reverse: false } }
+  return Array.from(values, (value) => {
+    const at = toPlot(upward, value) / scale.size
+    return at >= 0 && at <= 1 ? Math.min(steps - 1, Math.floor(at * steps)) : -1
+  })
+}
+
+/** How many values fall in each of `bars` equal steps, in the order that they are drawn. */
+export function countAlong(scale: Scale, values: Float32Array, bars: number): Float32Array {
   const counts = new Float32Array(bars)
-  for (const place of places) {
-    if (place >= 0 && place <= size) counts[Math.min(bars - 1, Math.floor((place / size) * bars))]++
-  }
-  return counts
+  for (const step of stepsOf(scale, values, bars)) if (step >= 0) counts[step]++
+  return scale.settings.reverse ? counts.reverse() : counts
 }
 
 /** Finds rows that were not seen before. Cells can be in several series, but should be counted once. */
@@ -296,16 +305,15 @@ export function unseenRows(items: { sample: number; rows: Uint32Array }[]) {
 const STEPS = 200
 /** The average of `values` along the plot, smoothed over a `width` between 0 and 1. Blank where there are too
  * few points nearby to say. */
-export function averageAlong(places: Float32Array, values: Float32Array, size: number, width: number): Float32Array {
+export function averageAlong(scale: Scale, across: Float32Array, values: Float32Array, width: number): Float32Array {
   const [sums, counts] = [new Float64Array(STEPS), new Float64Array(STEPS)]
-  for (let i = 0; i < places.length; i++) {
-    if (!(places[i] >= 0 && places[i] <= size) || !Number.isFinite(values[i])) continue
-    const step = Math.min(STEPS - 1, Math.floor((places[i] / size) * STEPS))
+  stepsOf(scale, across, STEPS).forEach((step, i) => {
+    if (step < 0 || !Number.isFinite(values[i])) return
     sums[step] += values[i]
     counts[step]++
-  }
+  })
   const spread = Math.max(width * STEPS, 0.5)
-  return Float32Array.from(sums, (_, at) => {
+  const averages = Float32Array.from(sums, (_, at) => {
     let [sum, count, near] = [0, 0, 0]
     for (let i = Math.max(0, Math.ceil(at - 3 * spread)); i <= Math.min(STEPS - 1, at + 3 * spread); i++) {
       const weight = Math.exp(-0.5 * ((i - at) / spread) ** 2)
@@ -315,4 +323,5 @@ export function averageAlong(places: Float32Array, values: Float32Array, size: n
     }
     return near ? sum / count : Number.NaN
   })
+  return scale.settings.reverse ? averages.reverse() : averages
 }

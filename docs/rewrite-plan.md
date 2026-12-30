@@ -59,7 +59,8 @@ Neighbourhoods and regions
   too dense, and its "Fast" scan did not correct at all.
 - All samples analysed together get neighbourhoods of the same shape. MATLAB decided for each sample
   between spheres and columns, so nearly identical sections could differ.
-- Cells without a value for a marker are left out of its averages, instead of counting as 0.
+- Cells without a value for a marker are left out of its averages, instead of counting as 0. A neighbourhood
+  where no cell has a value is blank, even in scans that otherwise repeat MATLAB's averages.
 - Plots, gates and tables of neighbourhoods show the average of a channel for each cell. MATLAB's "Fast"
   scan showed sums there, and its "Slow" scan showed averages.
 - "Present or absent" works. In MATLAB it did nothing, because of a spelling difference.
@@ -69,6 +70,7 @@ Neighbourhoods and regions
   setting merged regions that differ by small fractions.
 - Regions are numbered by their average over all samples, not by the first sample.
 - The number of regions is chosen using at most 10,000 rows, and the gap statistic uses 20 references.
+- DBSCAN treats distances that differ from its limit only by rounding as within it.
 - DBSCAN calls outliers region 0. Its regions cannot be applied to other samples.
 - Using earlier regions on new samples also reuses their settings, numbering and scale, so each
   neighbourhood gets the same region whichever other samples are chosen. MATLAB worked out the scale
@@ -97,7 +99,7 @@ Statistics
   There is no comparison for cell types of more than 30,000 cells, which would take too long.
   MATLAB's window could not choose the last cell type if there were at least as many types as samples.
 - Dispersion uses Clark-Evans, corrected for the tissue's edges, and a corrected Eberhardt index.
-- The volume of a thin section is its area times its thickness. MATLAB's outline left out 30 to 56% of the
+- The volume of a thin section is its area times its thickness. MATLAB's outline left out 20 to 54% of the
   samples compared, so its densities were too high.
 - Cross-correlation is divided by the number of rows. Confidence regions are chi-square
   ellipses, fitted to the rows being compared. MATLAB fitted them to the whole sample.
@@ -119,6 +121,7 @@ Surfaces and distances
 
 - Distance to a surface is measured to its nearest edge. MATLAB measured to its nearest corner.
 - An image is placed where its file says. MATLAB always started it at 0, 0.
+- A piece of a surface that is exactly the smallest size is kept. MATLAB drops it in 2D and keeps it in 3D.
 - Cutting one surface with another follows both outlines exactly in 2D.
 - Random cells have no values except their position. Added cells join any drawn cell types that they
   are inside.
@@ -142,12 +145,16 @@ Other
 - In equations, anything worked out from a blank is blank, including comparisons, and so is dividing by
   zero. MATLAB gives false and infinity. If a name means two things, add (channel), (cell type),
   (average) or (total).
-- Regions that are out of date, such as after a sample's scale changes, keep their labels but cannot be used
-  on more samples until they are found or drawn again.
+- Regions are out of date once anything they came from changes, such as a sample's scale or the regions that
+  they are within. They keep their labels, with a warning wherever they are used, but cannot be used on more
+  samples until they are found or drawn again.
+- If the samples changed in another window since a page was shown, CytoMAP does not make the change. It says
+  what is different first.
 - Adding a cell type marks one cell for each row of the file. If several fit equally well, it picks one and
   says so.
 - Opening a workspace from an earlier version brings some results up to date and lists what changed. The
-  file stays as it was until it is saved.
+  file stays as it was until it is saved. Some things cannot be checked, so correct results can be marked
+  too: all regions found from densities, those drawn on a marker's total, and columns of only 0 and 1.
 - Exported neighbourhoods say whether each channel is a total or an average.
 - Saving asks before replacing a file that another program, or another copy of CytoMAP, has changed.
 - Large images are averaged when they are made smaller, so small bright spots fade but do not vanish.

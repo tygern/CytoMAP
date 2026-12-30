@@ -1,9 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
-  addProject, ApiError, cancelJob, describeError, fetchJob, fetchProject, importFlowJo, inspectCsv, listAnalyses,
+  addProject, ApiError, cancelJob, describeError, fetchJob, fetchProject, importCsv, importFlowJo, inspectCsv, listAnalyses,
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
 import { AnalysisForm, forgetSamples, type Submitted } from './AnalysisForm'
+import { ask, edit, Outdated } from './edits'
 import { Explorer } from './Explorer'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
@@ -129,19 +130,23 @@ export default function App() {
     if (id === active) setActive(next.at(-1)!.id)
   }
 
-  const openInstead = async (entry: FileEntry) => {
-    const ask = () => window.confirm('Your unsaved changes will be lost. Open this workspace anyway?')
-    const discard = Boolean(project?.unsaved) && ask()
-    if (project?.unsaved && !discard) return
-    let next: Project
+  /** If this page is behind, show how things are now, and leave people to choose again. */
+  const upToDate = async <T,>(work: Promise<T>): Promise<T> => {
     try {
-      next = await openProject(entry.path, discard)
+      return await work
     } catch (reason) {
-      // Something may have changed since the page last heard.
-      if (!(reason instanceof ApiError && reason.status === 409 && reason.message.includes('unsaved'))) throw reason
-      if (!ask()) return
-      next = await openProject(entry.path, true)
+      if (reason instanceof Outdated) hear(reason.project)
+      throw reason
     }
+  }
+  const addTo = async (action: (revision: number) => Promise<Project>) =>
+    update(await upToDate(edit(project!.revision, action)))
+
+  const openInstead = async (entry: FileEntry) => {
+    // People agree to lose only the changes that they can see.
+    const { unsaved, revision: seen } = project!
+    if (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?')) return
+    const next = await upToDate(ask(seen, (revision) => openProject(entry.path, unsaved, revision)))
     setNotes([])
     forgetSamples()
     update(next)
@@ -156,7 +161,7 @@ export default function App() {
       if (project?.samples.length) setChoosing(entry)
       else await openInstead(entry)
     } else if (entry.kind === 'flowjo') {
-      update(await importFlowJo(entry.path))
+      await addTo((revision) => importFlowJo(entry.path, revision))
     } else {
       setInspection(await inspectCsv(entry.path))
     }
@@ -253,7 +258,7 @@ export default function App() {
                 {tab.kind === 'plot' && <Explorer project={project} onProject={update} onError={setError} showing={tab.id === active} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
-                    analysis={tab.analysis!} project={project} initial={tab.submitted}
+                    analysis={tab.analysis!} project={project} initial={tab.submitted} onProject={update}
                     onStarted={(job, submitted) => {
                       setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, submitted } : t)))
                       setProject((now) => now && { ...now, job })
@@ -301,7 +306,7 @@ export default function App() {
         <OpenOrAdd
           name={fileName(choosing.path)} onClose={() => setChoosing(null)}
           onOpen={() => openInstead(choosing)}
-          onAdd={async () => { update(await addProject(choosing.path)); setChoosing(null) }}
+          onAdd={async () => { await addTo((revision) => addProject(choosing.path, revision)); setChoosing(null) }}
         />
       )}
       {managing && ready && (
@@ -311,7 +316,7 @@ export default function App() {
         <ImportDialog
           found={inspection}
           onClose={() => setInspection(null)}
-          onImported={(updated) => { update(updated); setInspection(null) }}
+          onImport={async (choices) => { await addTo((revision) => importCsv({ ...choices, revision })); setInspection(null) }}
         />
       )}
     </div>

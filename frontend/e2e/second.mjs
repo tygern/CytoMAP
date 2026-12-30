@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { curvedPieces, limitsConflict, makeScales, plainAxis, withinLimits } from '../src/plotMath.ts'
+import { countAlong, curvedPieces, limitsConflict, makeScales, plainAxis, withinLimits } from '../src/plotMath.ts'
 import { withApp } from './app.mjs'
 
 const screenshots = process.argv[2]
@@ -37,6 +37,17 @@ const temporary = await realpath(await mkdtemp(join(tmpdir(), 'cytomap-e2e-')))
     if (high === null) assert.equal(scale.low, Math.fround(low))
     if (low === null) assert.equal(scale.high, high)
   }
+}
+
+// Flipping a histogram only turns it round, even for values on the edge of a bar.
+{
+  const values = Float32Array.from({ length: 16 }, (_, i) => [0, 49, 50, 100][i % 4])
+  const bars = (reverse) => {
+    const [scale] = makeScales([{ columns: [values], settings: { ...plainAxis, reverse } }], false, [1])
+    return [...countAlong(scale, values, 60)]
+  }
+  assert.deepEqual(bars(false).filter(Boolean), [4, 4, 4, 4])
+  assert.deepEqual(bars(true), bars(false).toReversed())
 }
 
 // Every sample has 400 cells of CD3, and 100 of them are also Ki67. A fifth of all cells have no Gap.
@@ -198,6 +209,14 @@ try {
     assert.equal((await csv('plotted')).length, 101)
     await pane.getByLabel('Horizontal from').fill('0.31')
     await says(/\b400 are outside the limits/)
+    // A limit that is not a number stays to be corrected, and nothing is saved until then
+    const from = pane.getByLabel('Horizontal from')
+    await from.fill('0,2')
+    await from.blur()
+    await pane.getByText('Horizontal from should be a number').waitFor()
+    assert.equal(await from.inputValue(), '0,2')
+    assert.ok(await pane.getByLabel('Save as CSV').isDisabled())
+    await from.fill('0.31')
     await pane.getByLabel('Horizontal to').fill('0.1')
     await pane.getByText('From is more than To, so no cells are within the limits').waitFor()
     await choose('Horizontal axis', 'X')
@@ -455,9 +474,12 @@ try {
     await page.waitForFunction(() => document.querySelector('[aria-label="Micrometres in one unit of A"]').value === '0.5')
     await units.fill('0')
     await units.press('Enter')
-    await dialog.getByText('should be more than zero').waitFor()
-    assert.equal(await units.inputValue(), '0.5')
-    assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b).map((b) => b.microns), [0.5])
+    await dialog.getByText('should be a number more than zero').waitFor()
+    assert.equal(await units.inputValue(), '0')
+    await units.fill('0.5')
+    await units.press('Enter')
+    await page.waitForFunction(() => !document.querySelector('[aria-label="Micrometres in one unit of A"][aria-invalid]'))
+    assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b).map((b) => b.microns), [0.5, 0.5])
     // Nothing is removed from a page that has not heard of a change, until people look and choose again
     await behind('PATCH', '/api/samples/1', { annotation: 7 })
     const origin = dialog.getByRole('button', { name: 'Origin ✕' })
@@ -643,6 +665,10 @@ try {
     await button('Run').click()
     await centred.getByText('Broken on purpose').waitFor()
     assert.deepEqual(scans().at(-1).options.centres, [])
+    // It still means every cell if the cell type comes back
+    await behind('POST', '/api/gates/rename', { samples: [0], path: ['CD3', 'Part'], name: 'Subset' })
+    await hear()
+    assert.equal(await centred.getByRole('checkbox', { name: 'Subset', exact: true }).isChecked(), false)
     await page.unroute('**/run')
 
     // Regions that no longer match their measurements say so, and are not used again
@@ -663,6 +689,132 @@ try {
     await reuse.getByText('Dense is out of date').waitFor()
     assert.ok(await reuse.locator('option[value=Dense]').isDisabled())
     step('forms notice what has changed')
+
+    // Regions are followed by name when their order changes, and people choose again when that is not possible
+    await analyseBehind('neighbourhoods.cluster', {
+      samples: [0], name: 'Halves', data: 'cells', channels: [{ name: 'Low' }],
+      algorithm: 'k-means', number: 'Choose myself', n_clusters: 2,
+    })
+    const classes = (names, order) => analyseBehind('neighbourhoods.annotate', {
+      model: 'Halves', name: 'Classes', replace: true,
+      groups: names.map((name, i) => ({ name, regions: String(order[i]), colour: '#ff0000' })),
+    })
+    await classes(['Lower', 'Higher'], [1, 2])
+    await hear()
+    await look('Plot 1')
+    await sample('B').uncheck()
+    await choose('Rows to plot', 'Cells')
+    await choose('Only regions from', 'Classes')
+    const shownRegions = pane.getByRole('group', { name: 'Regions to plot' })
+    const tick = (name) => shownRegions.getByRole('checkbox', { name, exact: true })
+    await tick('Lower').check()
+    await loaded()
+    const rowsOf = (table) => table.slice(1).map((l) => l[1]).toSorted()
+    const lower = rowsOf(await csv('plotted'))
+    assert.ok(lower.length > 0 && lower.length < 400)
+    await classes(['Higher', 'Lower'], [2, 1])
+    await pane.getByLabel('Save as CSV').selectOption('plotted')
+    await warns('Nothing was saved, because')
+    await loaded()
+    await classes(['Lower', 'Higher'], [1, 2])
+    await choose('Vertical axis', 'Tenth')
+    assert.deepEqual([await tick('Lower').isChecked(), await tick('Higher').isChecked()], [true, false])
+    assert.deepEqual(rowsOf(await csv('plotted')), lower)
+    await classes(['Same', 'Same'], [2, 1])
+    await pane.getByLabel('Vertical axis').selectOption({ label: 'Y' })
+    await pane.getByRole('alert').filter({ hasText: 'Choose again which to plot' }).waitFor()
+    assert.ok(await pane.getByLabel('Save as CSV').isDisabled())
+    await choose('Only regions from', 'Everything')
+    step('plots keep to the regions that were chosen')
+
+    // Every kind of region number is checked
+    await classes(['Lower', 'Higher'], [1, 2])
+    await hear()
+    const share = await form('Statistics', 'Region prevalence against sample values')
+    await share.getByLabel('Model', { exact: true }).selectOption('Classes')
+    await share.getByLabel('Divide by these regions').fill('1')
+    await classes(['Higher', 'Lower'], [2, 1])
+    await hear()
+    await share.getByText('Now: 1 Higher, 2 Lower').waitFor()
+    await button('Start again from the current regions').click()
+    assert.equal(await share.getByLabel('Divide by these regions').inputValue(), '')
+
+    // An analysis carries on after a change to something else, but not to what it uses
+    const again = await form('Neighbourhoods and regions', 'Make neighbourhoods')
+    await again.getByRole('checkbox', { name: 'A', exact: true }).check()
+    await again.getByRole('checkbox', { name: 'B', exact: true }).uncheck()
+    await again.getByLabel('Radius').fill('3')
+    await behind('PATCH', '/api/samples/0', { annotation: 8 })
+    const tried = scans().length
+    await button('Run').click()
+    await again.getByText('Nothing was run, because the name, group or value of A changed').waitFor()
+    assert.equal(await again.getByLabel('Radius').inputValue(), '3')
+    await behind('PATCH', '/api/samples/1', { annotation: 8 })
+    await button('Run').click()
+    await finished()
+    assert.equal(scans().length, tried + 3)
+
+    // The question about replacing regions is asked again if they are now in another sample
+    const redo = await form('Neighbourhoods and regions', 'Find regions or clusters')
+    await redo.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { name: 'B', exact: true }).uncheck()
+    await redo.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { name: 'A', exact: true }).check()
+    await redo.getByRole('textbox', { name: 'Name for the result' }).fill('Halves')
+    await redo.getByRole('checkbox', { name: /^Replace/ }).check()
+    await redo.getByLabel('Method').selectOption('k-means')
+    await redo.getByLabel('How many regions').selectOption('Choose myself')
+    await redo.getByLabel('Number of regions').fill('')
+    await redo.getByLabel('Method').selectOption('DBSCAN')
+    assert.equal(await redo.getByLabel('Number of regions').count(), 0)
+    await analyseBehind('neighbourhoods.apply_model', { model: 'Halves', samples: [1] })
+    answer = false
+    const before_ = questions.length
+    await button('Run').click()
+    for (let i = 0; questions.length === before_; i++) { assert.ok(i < 100); await page.waitForTimeout(50) }
+    answer = true
+    assert.match(questions.at(-1), /^Replace Halves\? It will also be removed from B/)
+    assert.ok(!('n_clusters' in clusters().at(-1).options))
+    step('analyses notice changes made elsewhere')
+
+    // Closing a window does not hide a change that was refused
+    await contents.click()
+    const unit = dialog.getByLabel('Micrometres in one unit of A')
+    await behind('PATCH', '/api/samples/1', { annotation: 9 })
+    await unit.fill('0.7')
+    await page.keyboard.press('Escape')
+    await dialog.getByRole('alert').filter({ hasText: 'µm per unit of A was not changed' }).waitFor()
+    assert.equal(await unit.inputValue(), '0.7')
+    answer = false
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(200)
+    assert.match(questions.at(-1), /Close anyway/)
+    answer = true
+    await unit.press('Enter')
+    await page.waitForFunction(() => !document.querySelector('[aria-label="Micrometres in one unit of A"][aria-invalid]'))
+    const { length: asked_ } = questions
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(questions.length, asked_)
+    assert.equal((await page.evaluate(async () => (await fetch('/api/project')).json())).samples.find((s) => s.name === 'A').microns, 0.7)
+
+    // Spots that somebody else moved are shown before they are replaced
+    await look('Plot 1')
+    await button('Type spots…').click()
+    await dialog.getByRole('textbox', { name: 'Positions' }).fill('0, 0')
+    await named('Centre')
+    await loaded()
+    await button('Edit Centre').click()
+    await dialog.getByRole('textbox', { name: 'Positions' }).fill('1, 0')
+    await behind('PUT', '/api/drawings/Centre', { kind: 'spots', parts: [[[7, 0]]], colour: '' })
+    await dialog.getByRole('button', { name: 'Save' }).click()
+    await dialog.getByText('Somebody changed Centre').waitFor()
+    assert.ok(await dialog.getByRole('button', { name: 'Save' }).isDisabled())
+    assert.equal(await dialog.getByRole('textbox', { name: 'Positions' }).inputValue(), '1, 0')
+    await shot('6-spots')
+    await dialog.getByRole('button', { name: 'Use these instead' }).click()
+    assert.equal(await dialog.getByRole('textbox', { name: 'Positions' }).inputValue(), '7, 0')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    step('nothing typed is lost or saved over')
 
     // Whole tables stay with a result after CytoMAP has forgotten it
     const summary = await form('Statistics', 'Compare channels between cell types')
@@ -725,7 +877,20 @@ try {
     await save()
     await dialog.getByText('Another workspace has been opened since').waitFor()
     assert.equal(questions.length, asked)
-    step('saving asks before replacing')
+    await page.keyboard.press('Escape')
+    await page.unroute('**/api/project/save')
+
+    // Opening another workspace loses only changes that were on screen
+    await behind('PATCH', '/api/samples/0', { annotation: 10 })
+    await page.getByRole('button', { name: 'Open…' }).click()
+    await page.getByRole('button', { name: /^study\.cytomap/ }).click()
+    await page.getByRole('button', { name: 'Open instead' }).click()
+    await dialog.getByRole('alert').filter({ hasText: 'changed since this was shown' }).waitFor()
+    assert.equal((await page.evaluate(async () => (await fetch('/api/project')).json())).samples[0].annotation, 10)
+    await page.getByRole('button', { name: 'Open instead' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.match(questions.at(-1), /unsaved changes will be lost/)
+    step('saving and opening ask before replacing')
   }, { expected: /409/ })
 } finally {
   await rm(temporary, { recursive: true, force: true })

@@ -1067,7 +1067,7 @@ def test_a_file_that_lost_a_parent_is_noticed(tmp_path: Path) -> None:
     path = tmp_path / "b.cytomap"
     repack(tmp_path / "a.cytomap", path, lambda manifest: manifest["models"].pop(0))
     open_file(app, path, discard=True)
-    assert "is not in the file" in shown(app, "Sub")["outdated"]
+    assert "is missing" in shown(app, "Sub")["outdated"]
 
 
 def test_replacing_regions_outdates_those_within() -> None:
@@ -1077,7 +1077,7 @@ def test_replacing_regions_outdates_those_within() -> None:
     divide(app, "R", **ON_M, replace=True)
     assert shown(app, "Sub")["outdated"] == ""
     divide(app, "R", data="cells", channels=[{"name": "N"}], replace=True)
-    assert "was found again" in shown(app, "Sub")["outdated"]
+    assert "has changed" in shown(app, "Sub")["outdated"]
     assert shown(app, "R")["outdated"] == ""
     divide(app, "Sub", **ON_M, **INSIDE, replace=True)
     assert shown(app, "Sub")["outdated"] == ""
@@ -1118,21 +1118,14 @@ def forget_units(manifest: dict[str, Any]) -> None:
         del model["flat"], model["outdated"]
 
 
-@pytest.mark.parametrize("complete", [True, False])
-def test_units_of_old_densities(tmp_path: Path, complete: bool) -> None:
+def test_units_of_old_densities(tmp_path: Path) -> None:
     app = App(two_places(gates={"T": [1, 1, 1, 1, 0, 0, 0, 1]}))
     app.ok("neighbourhoods.neighbourhoods", radius=20)
     divide(app, "Dense", cell_types=[T], counts="Density")
 
-    def older(manifest: dict[str, Any]) -> None:
-        forget_units(manifest)
-        if not complete:
-            manifest["models"][0]["options"]["samples"].append("Elsewhere")
-
-    open_file(app, old_file(app, tmp_path, older), discard=True)
-    model = app.project.models["Dense"]
-    assert model.flat is (True if complete else None)
-    assert ("areas or for volumes" in model.outdated) is not complete
+    # A sample with the right name could be another one, or could have been calibrated since.
+    open_file(app, old_file(app, tmp_path, forget_units), discard=True)
+    assert "units and sizes" in app.project.models["Dense"].outdated
 
 
 def old_cells(tmp_path: Path, change: Callable[[Sample], object]) -> tuple[App, list[str]]:
@@ -1191,10 +1184,9 @@ def test_old_volumes_are_worked_out_again(tmp_path: Path, mode: str) -> None:
     table = sample.neighbourhoods["raster"]
     if mode == "Corrected":
         assert table.effective_size is None
-        assert "volumes inside the tissue" in shown(app, "Dense")["outdated"]
     else:
         np.testing.assert_array_equal(table.effective_size, right * 3)
-        assert not shown(app, "Dense")["outdated"]
+    assert "units and sizes" in shown(app, "Dense")["outdated"]
 
 
 def test_an_old_shared_result_gets_one_name_everywhere(tmp_path: Path) -> None:

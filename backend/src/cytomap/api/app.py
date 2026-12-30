@@ -13,6 +13,7 @@ from cytomap.api.analysis import analysis_routes, describe_job, describe_model
 from cytomap.api.editing import editing_routes
 from cytomap.api.files import list_folder
 from cytomap.api.models import (
+    AddRequest,
     CsvImportRequest,
     CsvInspectionInfo,
     CsvSampleInfo,
@@ -29,7 +30,7 @@ from cytomap.api.models import (
     SurfaceInfo,
 )
 from cytomap.api.plotting import plotting_routes
-from cytomap.core.sample import GatePath, Neighbourhoods, Sample
+from cytomap.core.sample import GatePath, Neighbourhoods, Sample, Table
 from cytomap.io import csv_import, flowjo
 from cytomap.io.problems import RESERVED, explain
 from cytomap.io.workspace import SUFFIX
@@ -48,6 +49,7 @@ def create_app(
     """`notes` are shown whenever the interface opens."""
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
     jobs = app.state.jobs = Jobs()
+    contents = Contents()
 
     @app.middleware("http")
     async def require_token(
@@ -94,14 +96,25 @@ def create_app(
             raise HTTPException(404, "That sample is no longer open")
         return sample
 
-    def view(sample_id: int) -> Sample:
-        if (sample := project.view(sample_id)) is None:
-            raise HTTPException(404, "That sample is no longer open")
-        return sample
+    def view(sample_id: int, revision: int | None) -> Sample:
+        with project.lock:
+            project.must_be_at(revision)
+            if (sample := project.view(sample_id)) is None:
+                raise HTTPException(404, "That sample is no longer open")
+            return sample
 
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
-            return describe_project(project, warnings, jobs.running())
+            return describe_project(project, warnings, jobs.running(), contents.revisions(project))
+
+    def at[T](revision: int | None, action: Callable[[], T]) -> T:
+        """Change the workspace that was on screen, and no other."""
+
+        def work() -> T:
+            project.must_be_at(revision)
+            return action()
+
+        return jobs.exclusively(work)
 
     @app.get("/launch", include_in_schema=False)
     def launch(key: str, request: Request) -> Response:
@@ -122,16 +135,20 @@ def create_app(
     @app.post("/api/project/open")
     def open_project(request: OpenRequest) -> ProjectInfo:
         def work() -> list[str]:
-            if project.unsaved and not request.discard:
-                raise HTTPException(409, "There are unsaved changes. Save them first")
+            if project.unsaved:
+                # People agree to lose only the changes that they saw.
+                project.must_be_at(request.revision)
+                if not request.discard:
+                    raise Conflict("There are unsaved changes. Save them first", stale=True)
             return project.open(Path(request.path), describe_project)
 
         return describe(jobs.exclusively(work))
 
     @app.post("/api/project/add")
-    def add_workspace(request: PathRequest) -> ProjectInfo:
+    def add_workspace(request: AddRequest) -> ProjectInfo:
         """Add another workspace's samples, regions and drawings to the ones that are open."""
-        notes = jobs.exclusively(lambda: project.combine(Path(request.path), describe_project))
+        path = Path(request.path)
+        notes = at(request.revision, lambda: project.combine(path, describe_project))
         return describe(notes)
 
     @app.post("/api/project/save")
@@ -181,24 +198,22 @@ def create_app(
             sample.microns = choice.microns or 1
             samples.append(sample)
             warnings += notes
-        jobs.exclusively(lambda: project.add(samples))
+        at(request.revision, lambda: project.add(samples))
         return describe(warnings)
 
     @app.post("/api/import/flowjo")
-    def import_flowjo(request: PathRequest) -> ProjectInfo:
+    def import_flowjo(request: AddRequest) -> ProjectInfo:
         samples, notes = flowjo.load_workspace(Path(request.path))
-        jobs.exclusively(lambda: project.add(samples))
+        at(request.revision, lambda: project.add(samples))
         return describe(notes)
 
     @app.delete("/api/samples/{sample_id}")
     def remove_sample(sample_id: int, revision: int | None = None) -> ProjectInfo:
         def work() -> None:
-            with project.lock:
-                project.must_be_at(revision)
-                find(sample_id)
-                project.remove(sample_id)
+            find(sample_id)
+            project.remove(sample_id)
 
-        jobs.exclusively(work)
+        at(revision, work)
         return describe()
 
     app.include_router(analysis_routes(project, jobs, describe))
@@ -232,13 +247,57 @@ def as_tree(paths: list[GatePath], parent: GatePath = ()) -> list[GatePath]:
     return ordered
 
 
+class Contents:
+    """Notices when the cells of a sample change in ways that its description does not show.
+
+    Columns are replaced and never edited, so it is enough to compare which arrays they are.
+    """
+
+    def __init__(self) -> None:
+        self._known: dict[int, tuple[int, list[tuple[object, object]]]] = {}
+
+    def revisions(self, project: Project) -> dict[int, int]:
+        """The project's revision when each sample was first seen as it is now."""
+        known: dict[int, tuple[int, list[tuple[object, object]]]] = {}
+        for key, sample in project.samples.items():
+            now = _columns(sample)
+            revision, before = self._known.get(key, (0, []))
+            same = len(now) == len(before) and all(
+                name == old_name and values is old
+                for (name, values), (old_name, old) in zip(now, before, strict=True)
+            )
+            known[key] = (revision if same else project.revision, now)
+        self._known = known
+        return {key: revision for key, (revision, _) in known.items()}
+
+
+def _columns(sample: Sample) -> list[tuple[object, object]]:
+    """Leaves out what neighbourhoods count from their cells, which is only kept to save time."""
+    found: list[tuple[object, object]] = []
+    tables: list[tuple[str, Table]] = [("", sample), *sample.neighbourhoods.items()]
+    for scan, table in tables:
+        if isinstance(table, Neighbourhoods):
+            columns = {name: table.channels[name] for name in table.own if name in table.channels}
+            found.append((scan, table.counts))
+        else:
+            columns = table.channels
+            found += table.gates.items()
+        found += [((scan, name), values) for name, values in columns.items()]
+        found += [((scan, "regions", name), values) for name, values in table.labels.items()]
+    return found + [((name,), surface.points) for name, surface in sample.surfaces.items()]
+
+
 def describe_project(
-    project: Project, warnings: list[str] | None = None, job: Job | None = None
+    project: Project,
+    warnings: list[str] | None = None,
+    job: Job | None = None,
+    contents: dict[int, int] | None = None,
 ) -> ProjectInfo:
+    versions = contents or {}
     return ProjectInfo(
         path=str(project.path) if project.path else None,
         unsaved=project.unsaved,
-        samples=[_describe(i, sample) for i, sample in list(project.samples.items())],
+        samples=[_describe(i, s, versions.get(i, 0)) for i, s in list(project.samples.items())],
         warnings=warnings or [],
         models=[describe_model(model) for model in list(project.models.values())],
         drawings={
@@ -250,7 +309,7 @@ def describe_project(
     )
 
 
-def _describe(sample_id: int, sample: Sample) -> SampleInfo:
+def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
     shapes = sample.shapes
     return SampleInfo(
         id=sample_id,
@@ -283,6 +342,8 @@ def _describe(sample_id: int, sample: Sample) -> SampleInfo:
             )
             for name, surface in list(sample.surfaces.items())
         ],
+        warnings=sample.warnings,
+        contents=contents,
     )
 
 
