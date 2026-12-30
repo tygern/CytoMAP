@@ -1,5 +1,6 @@
 """Make neighbourhoods, and divide cells or neighbourhoods into regions."""
 
+from collections.abc import Iterable
 from typing import Annotated, Literal
 
 import numpy as np
@@ -30,11 +31,14 @@ from cytomap.analyses.common import (
     members,
     new_name,
     numbers_in,
+    region_groups,
 )
+from cytomap.analyses.spatial import make_cell_type
 from cytomap.core import clustering
 from cytomap.core.clustering import Algorithm, Criterion
+from cytomap.core.equations import evaluate, names_in
 from cytomap.core.model import Model
-from cytomap.core.neighbourhoods import Compatibility, cell_centred, raster_scan
+from cytomap.core.neighbourhoods import Compatibility, cell_centred, raster_scan, thickness_of
 from cytomap.core.prepare import IntensityNormalisation, Normalisation, Prepared
 from cytomap.core.sample import Neighbourhoods, Sample, Table
 
@@ -55,6 +59,12 @@ class NeighbourhoodOptions(Options):
     """Leave empty to use every cell."""
     radius: Radius = 50
     """In the units of the cell positions, usually micrometres."""
+    shape: Annotated[
+        Literal["Same for every sample", "Columns through the whole thickness", "Spheres"],
+        Field(title="Shape", json_schema_extra=when(calculation="Corrected")),
+    ] = "Same for every sample"
+    """Spheres suit tissue that is thicker than the radius. The first choice uses them only if every
+    chosen sample is that thick, so that samples can be compared."""
     calculation: Calculation = "Corrected"
     """The MATLAB choices repeat results from the older version, including its known faults."""
 
@@ -64,6 +74,22 @@ def neighbourhoods(context: Context, options: NeighbourhoodOptions) -> Result:
     """Count the cells of each type around many points in the tissue."""
     samples = context.choose(options.samples)
     raster = options.method != "Centred on cells"
+    corrected = options.calculation == "Corrected"
+    thickness = [thickness_of(sample) for sample in samples]
+    thick = [depth >= options.radius for depth in thickness]
+    spheres = {"Spheres": True, "Same for every sample": all(thick)}.get(options.shape, False)
+    chosen = spheres if corrected else None
+    result = Result(changed=True)
+    if corrected and options.shape == "Same for every sample" and any(thick) and not all(thick):
+        result.notes.append(
+            f"The samples are {min(thickness):,.4g} to {max(thickness):,.4g} thick, so columns "
+            "through the whole thickness were used for all of them"
+        )
+    if corrected and spheres and min(thickness) < 2 * options.radius:
+        result.notes.append(
+            "Many spheres reach outside this thin tissue. Use “Density inside the tissue” rather "
+            "than “Density” for them"
+        )
     rows = []
     made: list[tuple[Sample, Neighbourhoods]] = []
     for i, sample in enumerate(samples):
@@ -72,11 +98,24 @@ def neighbourhoods(context: Context, options: NeighbourhoodOptions) -> Result:
             context.progress((done + fraction) / len(samples), message)
 
         if raster:
-            table = raster_scan(sample, options.radius, progress, options.calculation)
+            table = raster_scan(
+                sample,
+                options.radius,
+                progress,
+                options.calculation,
+                chosen,
+            )
         else:
             gates = [tuple(c.path) for c in options.centres]
             members(sample, options.centres)
-            table = cell_centred(sample, gates, options.radius, progress, options.calculation)
+            table = cell_centred(
+                sample,
+                gates,
+                options.radius,
+                progress,
+                options.calculation,
+                chosen,
+            )
         made.append((sample, table))
         used = table.counts > 0
         average = table.counts[used].mean() if used.any() else 0
@@ -86,7 +125,7 @@ def neighbourhoods(context: Context, options: NeighbourhoodOptions) -> Result:
         replaced |= bool(sample.neighbourhoods.get("raster" if raster else "cell"))
         sample.neighbourhoods["raster" if raster else "cell"] = table
     columns = ["Sample", "Neighbourhoods", "Containing cells", "Average cells in each"]
-    result = Result(tables=[DataTable("Neighbourhoods", columns, rows)], changed=True)
+    result.tables.append(DataTable("Neighbourhoods", columns, rows))
     if replaced:
         result.notes.append("Earlier neighbourhoods of this kind, and their regions, were replaced")
     return result
@@ -125,8 +164,9 @@ class ClusterOptions(Options):
     ] = 5
     reach: Annotated[
         float,
-        Field(gt=0, title="Furthest neighbour", json_schema_extra=when(algorithm="DBSCAN")),
-    ] = 2
+        Field(ge=0, title="Furthest neighbour", json_schema_extra=when(algorithm="DBSCAN")),
+    ] = 0
+    """0 chooses a distance that suits the data."""
     min_points: Annotated[
         int,
         Field(ge=1, title="Fewest neighbours", json_schema_extra=when(algorithm="DBSCAN")),
@@ -138,12 +178,19 @@ class ClusterOptions(Options):
     within_regions: Annotated[str, Field(title="Regions to use")] = ""
     """Such as 1, 3-5. Blank means all of them."""
     order_by: Annotated[
-        Literal["Total of all values", "Largest value", "One cell type or channel"],
+        Literal["Total of all values", "Largest value", "One cell type or channel", "An equation"],
         Field(title="Number regions by"),
     ] = "Total of all values"
     order_name: Annotated[
         str, Field(title="Which one", json_schema_extra=when(order_by="One cell type or channel"))
     ] = ""
+    order_equation: Annotated[
+        str,
+        Field(
+            title="Equation", json_schema_extra=widget("equation") | when(order_by="An equation")
+        ),
+    ] = ""
+    """Such as [CD4] / ([CD8] + 1), using the cell types and channels chosen above."""
     replace: Annotated[bool, Field(title="Replace an earlier result with this name")] = False
 
 
@@ -170,7 +217,7 @@ def _values(
     usable = np.isfinite(data.values).all(axis=1)
     if options.within_model:
         model = context.model(options.within_model)
-        wanted = numbers_in(options.within_regions) or list(range(1, model.n_clusters + 1))
+        [(_, wanted)] = region_groups(options.within_regions.replace("|", ","), model)
         for i, sample in enumerate(samples):
             labels = sample.table(options.data).labels
             if model.name not in labels:
@@ -186,13 +233,22 @@ def _values(
 def cluster(context: Context, options: ClusterOptions) -> Result:
     """Group similar neighbourhoods into regions, or similar cells into clusters."""
     name = new_name(options.name, context.models, options.replace)
+    if name == options.within_model:
+        raise ValueError("Give the new regions a different name from the ones they divide up")
     samples = context.choose(options.samples)
+    check_name(name, samples)
     data, usable = _values(context, samples, options)
     values = data.values[usable]
     result = Result(changed=True)
 
     if options.algorithm == Algorithm.DBSCAN:
-        found = clustering.dbscan(values, options.reach, options.min_points)
+        reach = options.reach or clustering.suggest_reach(values, options.min_points)
+        found = clustering.dbscan(values, reach, options.min_points, context.progress)
+        if not options.reach:
+            result.notes.append(
+                f"Used {reach:.3g} as the furthest neighbour. If there are too few regions, try a "
+                "smaller distance"
+            )
     else:
         k = options.n_clusters
         if options.number != Criterion.MANUAL:
@@ -221,6 +277,8 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
     )
     found = found.reordered(np.argsort(average, kind="stable"))
     settings = options.model_dump(mode="json", exclude={"samples", "name", "replace"})
+    if note := clustering.empty_note(found.labels, found.n_clusters):
+        result.notes.append(note)
     model = Model(
         name,
         str(options.algorithm),
@@ -232,11 +290,23 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
     )
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = found.labels + 1
+    forget_regions(context, name)
+    _store(context, model, samples, data, labels, result)
+    return result
+
+
+def check_name(name: str, samples: Iterable[Sample]) -> None:
+    for sample in samples:
+        for table in (sample, *sample.neighbourhoods.values()):
+            if name in table.channels:
+                raise ValueError(f"{sample.name} has a channel called {name}. Choose another name")
+
+
+def forget_regions(context: Context, name: str) -> None:
+    """Clear earlier regions of this name everywhere, so that old and new are never mixed."""
     for sample in context.samples.values():
         for table in (sample, *sample.neighbourhoods.values()):
             table.labels.pop(name, None)
-    _store(context, model, samples, data, labels, result)
-    return result
 
 
 def _order_score(
@@ -256,9 +326,13 @@ def _order_score(
         return raw.values.sum(axis=1)
     if options.order_by == "Largest value":
         return raw.values.max(axis=1)
-    if options.order_name not in raw.names:
-        raise ValueError(f"Number regions by one of the chosen values: {', '.join(raw.names)}")
-    return raw.values[:, raw.names.index(options.order_name)]
+    if options.order_by == "An equation":
+        columns = dict(zip(raw.names, raw.values.T, strict=True))
+        if missing := [n for n in names_in(options.order_equation) if n not in columns]:
+            raise ValueError(f"Choose {missing[0]} above to use it in the equation")
+        score = evaluate(options.order_equation, columns, len(raw.values))
+        return np.where(np.isfinite(score), score, 0)
+    return raw.values[:, raw.find(options.order_name)]
 
 
 def _store(
@@ -408,15 +482,20 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
         colours=[g.colour for g in options.groups],
         names=[g.name.strip() or f"Region {i}" for i, g in enumerate(options.groups, 1)],
     )
+    check_name(name, context.samples.values())
     unchanged = np.array_equal(becomes, np.arange(old.n_clusters + 1))
     if unchanged:
         new.centres, new.mixture = old.centres, old.mixture
         new.options = old.options
     result = Result(changed=True)
+    tables = [t for s in context.samples.values() for t in (s, *s.neighbourhoods.values())]
+    renamed = [
+        (t, becomes[t.labels[old.name]].astype(np.int32)) for t in tables if old.name in t.labels
+    ]
+    forget_regions(context, name)
+    for table, labels in renamed:
+        table.labels[name] = labels
     for sample in context.samples.values():
-        for table in (sample, *sample.neighbourhoods.values()):
-            if old.name in table.labels:
-                table.labels[name] = becomes[table.labels[old.name]]
         source = sample if new.data == "cells" else sample.neighbourhoods.get(new.data)
         if source is not None and name in source.labels:
             result.figures.append(region_map(sample.name, source, source.labels[name], new))
@@ -437,6 +516,7 @@ def combine(context: Context, options: CombineOptions) -> Result:
     if len(options.models) < 2:
         raise ValueError("Choose at least two results to combine")
     name = new_name(options.name, context.models)
+    check_name(name, context.samples.values())
     models = [context.model(m) for m in options.models]
     if len({m.data for m in models}) > 1:
         raise ValueError("These describe different kinds of rows, so they cannot be combined")
@@ -481,28 +561,38 @@ class ClusterTypesOptions(Options):
         list[RegionGroup],
         Field(title="Cell types to make", json_schema_extra=widget("region_groups")),
     ]
+    replace: Annotated[bool, Field(title="Replace cell types with these names")] = False
 
 
 @analysis("Make cell types from clusters or regions", "Cell types and channels")
 def cell_types_from_clusters(context: Context, options: ClusterTypesOptions) -> Result:
     """Turn the cells in each cluster or region into a cell type."""
     model = context.model(options.model)
+    _different_names([group.name for group in options.groups])
+    if any(not group.regions.strip() for group in options.groups):
+        raise ValueError("Say which regions each cell type is made from")
+    groups = [region_groups(g.regions.replace("|", ","), model)[0][1] for g in options.groups]
     rows = []
     for sample in context.samples.values():
         if model.name not in sample.labels:
             continue
-        for group in options.groups:
+        for group, numbers in zip(options.groups, groups, strict=True):
             label = group.name.strip()
-            if not label:
-                raise ValueError("Give each cell type a name")
-            found = np.isin(sample.labels[model.name], numbers_in(group.regions))
-            sample.gates[(label,)] = found
-            sample.shapes.pop((label,), None)
+            found = np.isin(sample.labels[model.name], numbers)
+            make_cell_type(sample, (label,), found, options.replace)
             rows.append([sample.name, label, int(found.sum())])
     if not rows:
         raise ValueError(f"No cells have been divided using {model.name}")
     table = DataTable("Cell types", ["Sample", "Cell type", "Cells"], rows)
     return Result(tables=[table], changed=True)
+
+
+def _different_names(names: list[str]) -> None:
+    names = [name.strip() for name in names]
+    if not names or not all(names):
+        raise ValueError("Give each cell type a name")
+    if len(set(names)) < len(names):
+        raise ValueError("Give each cell type a different name")
 
 
 class ValueGroup(BaseModel):
@@ -518,11 +608,13 @@ class ChannelTypesOptions(Options):
         Field(title="Cell types to make", json_schema_extra=widget("value_groups")),
     ]
     """Values such as 1, 4 or a range such as 2 to 5."""
+    replace: Annotated[bool, Field(title="Replace cell types with these names")] = False
 
 
 @analysis("Make cell types from channel values", "Cell types and channels")
 def cell_types_from_values(context: Context, options: ChannelTypesOptions) -> Result:
     """Make cell types from classes that other software saved as a channel."""
+    _different_names([group.name for group in options.groups])
     rows = []
     for sample in context.choose(options.samples):
         values = (
@@ -532,8 +624,6 @@ def cell_types_from_values(context: Context, options: ChannelTypesOptions) -> Re
             raise ValueError(f"{sample.name} has no channel called {options.channel}")
         for group in options.groups:
             label = group.name.strip()
-            if not label:
-                raise ValueError("Give each cell type a name")
             found = np.zeros(len(sample), dtype=np.bool_)
             for part in group.values.split(","):
                 low, _, high = part.partition(" to ")
@@ -541,8 +631,7 @@ def cell_types_from_values(context: Context, options: ChannelTypesOptions) -> Re
                     found |= (values >= float(low)) & (values <= float(high or low))
                 except ValueError:
                     raise ValueError(f"Write values such as 1, 4 or 2 to 5, not {part!r}") from None
-            sample.gates[(label,)] = found
-            sample.shapes.pop((label,), None)
+            make_cell_type(sample, (label,), found, options.replace)
             rows.append([sample.name, label, int(found.sum())])
     table = DataTable("Cell types", ["Sample", "Cell type", "Cells"], rows)
     return Result(tables=[table], changed=True)

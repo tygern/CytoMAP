@@ -9,15 +9,18 @@ dependencies = [
     "flowkit>=1.3",
     "h5py>=3.16.0",
     "joblib",
+    "lxml>=6.2.1",
     "numba>=0.61",
     "numpy",
     "orjson>=3.13.0",
     "pandas",
     "pillow>=13.0.0",
     "pyarrow",
+    "python-calamine>=0.12.0",
     "scikit-learn>=1.10.0",
     "scipy",
     "shapely>=2",
+    "tifffile>=2026.12.12",
     "umap-learn>=0.6.1",
     "uvicorn",
 ]
@@ -29,6 +32,7 @@ cytomap = "cytomap.cli:main"
 dev = [
     "httpx",
     "mypy",
+    "openpyxl>=3.1.5",
     "pytest",
     "pytest-xdist>=3.9.0",
     "ruff",
@@ -66,7 +70,7 @@ packages = ["cytomap"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["flowkit.*", "pandas.*", "pyarrow.*", "scipy.*", "shapely.*", "sklearn.*", "umap.*", "h5py.*", "PIL.*", "plotly.*", "joblib.*"]
+module = ["flowkit.*", "lxml.*", "pandas.*", "pyarrow.*", "scipy.*", "shapely.*", "sklearn.*", "umap.*", "h5py.*", "PIL.*", "plotly.*", "joblib.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

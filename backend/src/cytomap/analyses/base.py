@@ -123,7 +123,10 @@ def analysis[O: Options](
     """Register a function as an analysis. Its docstring is shown to the user."""
 
     def register(function: Callable[[Context, O], Result]) -> Callable[[Context, O], Result]:
-        options = function.__annotations__["options"]
+        options = function.__annotations__.get("options")
+        if isinstance(options, str):
+            # Files that start with "from __future__ import annotations" hold only its name.
+            options = eval(options, function.__globals__)
         if not (isinstance(options, type) and issubclass(options, Options)):
             raise TypeError(f"{function.__name__} needs an 'options' argument that is an Options")
         key = f"{function.__module__.rsplit('.', 1)[-1]}.{function.__name__}"

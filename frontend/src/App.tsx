@@ -1,12 +1,14 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import {
-  describeError, fetchJob, fetchProject, importFlowJo, inspectCsv, listAnalyses, openProject,
-  saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
+  addProject, ApiError, cancelJob, describeError, fetchJob, fetchProject, importFlowJo, inspectCsv, listAnalyses,
+  openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
-import { AnalysisForm } from './AnalysisForm'
+import { AnalysisForm, forgetSamples } from './AnalysisForm'
 import { Explorer } from './Explorer'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
+import { changeLook, TEXT_SIZES, THEMES, useLook, type Look } from './look'
+import { Modal } from './Modal'
 import { SampleTable } from './SampleTable'
 import { SharedDrawing } from './SharedDrawing'
 
@@ -20,6 +22,12 @@ const SECTIONS = [
 ]
 const place = (section: string) => (SECTIONS.includes(section) ? SECTIONS.indexOf(section) : SECTIONS.length)
 
+const HELP = {
+  'Original CytoMAP guide': 'https://gitlab.com/gernerlab/cytomap/wikis/home/',
+  'Laboratory website': 'https://cstoltzfus.com/',
+}
+
+const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '') || '/'
 const fileName = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.cytomap$/, '')
 
 interface Tab { id: number; kind: 'plot' | 'form' | 'job'; title: string; analysis?: Analysis; job?: Job }
@@ -32,6 +40,11 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>(() => [newPlot()])
   const [active, setActive] = useState(tabs[0].id)
   const [browsing, setBrowsing] = useState<'open' | 'save' | null>(null)
+  /** A workspace that could replace this one or be added to it. */
+  const [choosing, setChoosing] = useState<FileEntry | null>(null)
+  /** Kept apart from the tabs, so that closing one loses nothing. */
+  const [running, setRunning] = useState<number | null>(null)
+  const look = useLook()
   const [managing, setManaging] = useState(false)
   const [inspection, setInspection] = useState<CsvInspection | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -40,20 +53,28 @@ export default function App() {
   /** Opening or changing the workspace may bring notes, which stay until they are dismissed. */
   const update = (next: Project) => {
     setProject(next)
+    if (next.job) setRunning(next.job.id)
     if (next.warnings.length) setNotes(next.warnings)
   }
 
   useEffect(() => {
     const abort = new AbortController()
     const failed = (reason: unknown) => { if (!abort.signal.aborted) setError(describeError(reason)) }
-    fetchProject(abort.signal).then(update, failed)
+    fetchProject(abort.signal).then((found) => {
+      update(found)
+      // The page may have been closed or loaded again while an analysis was running.
+      const { job } = found
+      if (!job) return
+      const tab: Tab = { id: nextTab++, kind: 'job', title: job.title, job }
+      setTabs((all) => [...all, tab])
+      setActive(tab.id)
+    }, failed)
     listAnalyses().then((found) => { if (!abort.signal.aborted) setAnalyses(found) }, failed)
     return () => abort.abort()
   }, [])
 
-  const running = tabs.find((t) => t.job?.status === 'running')?.job?.id
   useEffect(() => {
-    if (running === undefined) return
+    if (running === null) return
     let current = true
     let timer = 0
     const check = async () => {
@@ -66,7 +87,8 @@ export default function App() {
         }
         if (!current) return
         setTabs((all) => all.map((t) => (t.job?.id === running ? { ...t, job } : t)))
-        if (job.status === 'running') timer = window.setTimeout(() => void check(), 300)
+        if (job.status !== 'running') setRunning(null)
+        else timer = window.setTimeout(() => void check(), 300)
       } catch (reason) {
         if (!current) return
         setError(describeError(reason))
@@ -78,29 +100,51 @@ export default function App() {
   }, [running])
 
   useEffect(() => {
-    if (!project?.unsaved) return
+    if (!project?.unsaved && running === null) return
     const warn = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [project?.unsaved])
+  }, [project?.unsaved, running])
 
   const add = (tab: Tab) => { setTabs((all) => [...all, tab]); setActive(tab.id) }
   const close = (id: number) => {
+    const job = tabs.find((t) => t.id === id)?.job
+    if (job?.status === 'running') {
+      if (!window.confirm(`${job.title} is still running. Stop it and close the tab?`)) return
+      cancelJob(job.id).catch((reason) => setError(describeError(reason)))
+    }
     const left = tabs.filter((t) => t.id !== id)
     const next = left.length ? left : [newPlot()]
     setTabs(next)
     if (id === active) setActive(next.at(-1)!.id)
   }
 
+  const openInstead = async (entry: FileEntry) => {
+    const ask = () => window.confirm('Your unsaved changes will be lost. Open this workspace anyway?')
+    const discard = Boolean(project?.unsaved) && ask()
+    if (project?.unsaved && !discard) return
+    let next: Project
+    try {
+      next = await openProject(entry.path, discard)
+    } catch (reason) {
+      // Something may have changed since the page last heard.
+      if (!(reason instanceof ApiError && reason.status === 409 && reason.message.includes('unsaved'))) throw reason
+      if (!ask()) return
+      next = await openProject(entry.path, true)
+    }
+    setNotes([])
+    forgetSamples()
+    update(next)
+    const plot = newPlot()
+    setTabs([plot])
+    setActive(plot.id)
+    setChoosing(null)
+  }
+
   const open = async (entry: FileEntry) => {
     if (entry.kind === 'workspace') {
-      const discard = 'Your unsaved changes will be lost. Open this workspace anyway?'
-      if (project?.unsaved && !window.confirm(discard)) throw new Error('Not opened')
-      setNotes([])
-      update(await openProject(entry.path))
-      const plot = newPlot()
-      setTabs([plot])
-      setActive(plot.id)
+      if (project?.samples.length) setChoosing(entry)
+      else await openInstead(entry)
     } else if (entry.kind === 'flowjo') {
       update(await importFlowJo(entry.path))
     } else {
@@ -114,6 +158,7 @@ export default function App() {
     setBrowsing(null)
   }
 
+  const analysisOf = (tab: Tab) => tab.analysis ?? analyses.find((a) => a.title === tab.title)
   const ready = project !== null && project.samples.length > 0
   const sections = [...new Set(analyses.map((a) => a.section))].toSorted((a, b) => place(a) - place(b))
   return (
@@ -123,6 +168,25 @@ export default function App() {
         <button onClick={() => setBrowsing('open')}>Open…</button>
         <button onClick={() => setBrowsing('save')} disabled={!ready}>Save…</button>
         <button onClick={() => setManaging(true)} disabled={!ready}>Samples…</button>
+        <select
+          className="button" aria-label="View" value=""
+          onChange={(e) => {
+            const { value } = e.target
+            changeLook(value in TEXT_SIZES ? { text: value as Look['text'] } : { theme: value as Look['theme'] })
+          }}
+        >
+          <option value="" hidden>View</option>
+          {[...THEMES, ...Object.keys(TEXT_SIZES)].map((name) => (
+            <option key={name} value={name}>{[look.theme, look.text].includes(name as never) ? '✓ ' : ''}{name}</option>
+          ))}
+        </select>
+        <select
+          className="button" aria-label="Help" value=""
+          onChange={(e) => window.open(e.target.value, '_blank', 'noopener')}
+        >
+          <option value="" hidden>Help</option>
+          {Object.entries(HELP).map(([name, link]) => <option key={name} value={link}>{name}</option>)}
+        </select>
         {ready && (
           <p className="workspace">
             {project.path ? fileName(project.path) : 'New workspace'}
@@ -180,16 +244,19 @@ export default function App() {
                 {tab.kind === 'form' && (
                   <AnalysisForm
                     analysis={tab.analysis!} project={project}
-                    onStarted={(job) => setTabs((all) =>
-                      all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job } : t)))}
+                    onStarted={(job) => {
+                      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job } : t)))
+                      setProject((now) => now && { ...now, job })
+                      setRunning(job.id)
+                    }}
                   />
                 )}
                 {tab.kind === 'job' && (
                   <>
-                    {tab.job!.status !== 'running' && (
+                    {tab.job!.status !== 'running' && analysisOf(tab) && (
                       <button
                         className="again"
-                        onClick={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'form' } : t)))}
+                        onClick={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'form', analysis: analysisOf(tab) } : t)))}
                       >
                         Change settings
                       </button>
@@ -217,6 +284,14 @@ export default function App() {
         <FileBrowser
           mode={browsing} onClose={() => setBrowsing(null)} onOpen={open} onSave={save}
           initialName={project?.path ? fileName(project.path) : ''}
+          folder={browsing === 'save' && project?.path ? folderOf(project.path) : undefined}
+        />
+      )}
+      {choosing && (
+        <OpenOrAdd
+          name={fileName(choosing.path)} onClose={() => setChoosing(null)}
+          onOpen={() => openInstead(choosing)}
+          onAdd={async () => { update(await addProject(choosing.path)); setChoosing(null) }}
         />
       )}
       {managing && ready && (
@@ -230,5 +305,28 @@ export default function App() {
         />
       )}
     </div>
+  )
+}
+
+function OpenOrAdd({ name, onClose, onOpen, onAdd }: {
+  name: string; onClose: () => void; onOpen: () => Promise<void>; onAdd: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true)
+    setError(null)
+    try { await action() } catch (reason) { setError(describeError(reason)) }
+    setBusy(false)
+  }
+  return (
+    <Modal title={`Open ${name}`} onClose={onClose}>
+      <p>Open it instead of this workspace, or add its samples, regions and drawings to this one?</p>
+      {error && <p role="alert">{error}</p>}
+      <footer>
+        <button disabled={busy} onClick={() => void run(onAdd)}>Add to this one</button>
+        <button disabled={busy} className="primary" onClick={() => void run(onOpen)}>Open instead</button>
+      </footer>
+    </Modal>
   )
 }

@@ -1,7 +1,25 @@
-import { useState, type ReactNode } from 'react'
-import type { Project, Sample } from './api'
+import { useEffect, useState, type ReactNode } from 'react'
+import type { Column, Project, Sample } from './api'
 
 export const key = (path: string[]) => path.join('/')
+
+/** Channels, regions and cell types can share a name, so choices are written "kind:name". */
+export function columnOf(id: string): Column {
+  const at = id.indexOf(':')
+  const [kind, name] = [id.slice(0, at) as NonNullable<Column['kind']>, id.slice(at + 1)]
+  return kind === 'gate' ? { kind, name: '', path: name.split('/') } : { kind, name, path: [] }
+}
+
+/** What to call a choice. When a cell type or region shares a channel's name, say which it is. */
+export function titleOf(id: string, available: { channels: string[]; labels: string[]; gates: string[][] }): string {
+  if (id.startsWith('density:')) return 'Point density'
+  const name = id.slice(id.indexOf(':') + 1)
+  const isChannel = available.channels.includes(name)
+  const isLabel = available.labels.includes(name)
+  if (id.startsWith('gate:')) return isChannel || isLabel ? `${name} (cell type)` : name
+  if (id.startsWith('label:')) return isChannel ? `${name} (regions)` : name
+  return name
+}
 
 export function Toggle({ label, checked, onChange, disabled }: {
   label: ReactNode; checked: boolean; onChange: (checked: boolean) => void; disabled?: boolean
@@ -47,12 +65,14 @@ export function CheckList({ options, chosen, onChange, extra, label }: {
   )
 }
 
-/** A number box that people can clear or leave half typed, such as "-". */
-export function NumberInput({ value, onChange, label, placeholder }: {
+/** A number box that people can clear or leave half typed, such as "-". With `settled`, it waits until
+ * people press Enter or move on, for changes that are saved. */
+export function NumberInput({ value, onChange, label, placeholder, settled }: {
   value: number | null
   onChange: (value: number | null) => void
   label: string
   placeholder?: string
+  settled?: boolean
 }) {
   const [text, setText] = useState(value === null ? '' : String(value))
   const [shown, setShown] = useState(value)
@@ -61,20 +81,43 @@ export function NumberInput({ value, onChange, label, placeholder }: {
     setShown(value)
     setText(value === null ? '' : String(value))
   }
+  const read = (typed: string) => (typed.trim() === '' ? null : Number(typed))
+  const wrong = !['', '-', '.', '-.'].includes(text.trim()) && !Number.isFinite(read(text))
+  const settle = () => {
+    const next = read(text)
+    if (settled && next !== shown && (next === null || Number.isFinite(next))) onChange(next)
+    // Whoever is told may refuse the change, so go back to the current value until it really changes.
+    setText(shown === null ? '' : String(shown))
+  }
   return (
     <input
       type="text" inputMode="decimal" aria-label={label} placeholder={placeholder} value={text}
+      aria-invalid={wrong || undefined}
       onChange={(e) => {
         setText(e.target.value)
-        const typed = e.target.value.trim()
-        const next = typed === '' ? null : Number(typed)
+        if (settled) return
+        const next = read(e.target.value)
         if (next !== null && !Number.isFinite(next)) return
         setShown(next)
         onChange(next)
       }}
-      onBlur={() => setText(shown === null ? '' : String(shown))}
+      onBlur={settle}
+      onKeyDown={(e) => { if (settled && e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() } }}
     />
   )
+}
+
+/** A colour that is saved once people stop changing it. */
+export function ColourInput({ value, onChange, label }: {
+  value: string; onChange: (colour: string) => void; label: string
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  useEffect(() => {
+    if (draft === null) return
+    const timer = setTimeout(() => { setDraft(null); onChange(draft) }, 400)
+    return () => clearTimeout(timer)
+  }, [draft]) // eslint-disable-line react-hooks/exhaustive-deps
+  return <input type="color" aria-label={label} title={label} value={draft ?? value} onChange={(e) => setDraft(e.target.value)} />
 }
 
 const inAll = <T,>(lists: T[][]): T[] =>

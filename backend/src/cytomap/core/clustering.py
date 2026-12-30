@@ -6,7 +6,9 @@ from enum import StrEnum
 
 import numpy as np
 from scipy.linalg import solve_triangular
-from sklearn.cluster import DBSCAN, KMeans
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
+from sklearn.cluster import KMeans
 from sklearn.metrics import (
     calinski_harabasz_score,
     davies_bouldin_score,
@@ -14,12 +16,16 @@ from sklearn.metrics import (
     pairwise_distances_argmin_min,
 )
 from sklearn.mixture import GaussianMixture
+from sklearn.neighbors import NearestNeighbors
 
 from cytomap.core.model import Model
 from cytomap.core.progress import Progress, silent
 
 SAMPLE_FOR_CRITERIA = 10_000
 GAP_REFERENCES = 20
+MOST_PAIRS = 2_000_000_000
+"""DBSCAN gets slower with every pair of rows that are close together."""
+PAIRS_AT_ONCE = 20_000_000
 
 
 class Algorithm(StrEnum):
@@ -68,7 +74,12 @@ def fit(values: np.ndarray, algorithm: Algorithm, k: int, seed: int = 0) -> Fit:
             found = KMeans(k, n_init=1, random_state=seed).fit(values)
             return Fit(found.labels_, k, centres=found.cluster_centers_)
         case Algorithm.GAUSSIAN:
-            mixture = GaussianMixture(k, reg_covar=0.1, random_state=seed).fit(values)
+            if len(values) < 2:
+                raise ValueError("A Gaussian mixture needs at least 2 rows")
+            # A little is added to each variance so that identical rows do not break it. It must be
+            # small beside the real variance: a fixed 0.1 swamps compositions, which are 0 to 1.
+            extra = max(1e-3 * float(values.var(axis=0).mean()), 1e-9)
+            mixture = GaussianMixture(k, reg_covar=extra, random_state=seed).fit(values)
             parts = {
                 "weights": mixture.weights_,
                 "means": mixture.means_,
@@ -79,10 +90,91 @@ def fit(values: np.ndarray, algorithm: Algorithm, k: int, seed: int = 0) -> Fit:
             raise ValueError("DBSCAN decides the number of clusters itself")
 
 
-def dbscan(values: np.ndarray, reach: float, min_points: int) -> Fit:
-    labels = DBSCAN(eps=reach, min_samples=min_points, n_jobs=-1).fit_predict(values)
-    if labels.max(initial=-1) < 0:
+def empty_note(labels: np.ndarray, n_clusters: int, what: str = "regions") -> str | None:
+    """Something to tell people if fewer clusters were used than they asked for.
+
+    ``labels`` count from 0, with -1 for none.
+    """
+    used = len(np.unique(labels[labels >= 0]))
+    if used >= n_clusters:
+        return None
+    return (
+        f"Only {used} of {n_clusters} {what} have any rows, because the rows are too alike to "
+        "divide further. Try fewer, or another method"
+    )
+
+
+def suggest_reach(values: np.ndarray, min_points: int, seed: int = 0) -> float:
+    """A distance for DBSCAN: the bend in how far rows are from their ``min_points``th neighbour.
+
+    Rows inside clusters come before the bend, and outliers after it. At most a tenth of the rows
+    are taken to be outliers, because identical rows can put the bend too early.
+    """
+    random = np.random.default_rng(seed)
+    few = values
+    if len(values) > 2000:
+        few = values[random.choice(len(values), 2000, replace=False)]
+    k = min(max(min_points, 2), len(values))
+    search = NearestNeighbors(n_neighbors=k, n_jobs=-1).fit(values)
+    far = np.sort(search.kneighbors(few)[0][:, -1])
+    if far[-1] <= 0:
+        return 1.0  # Every row has identical neighbours, so any distance will do.
+    # Measure the bend against a straight line, ignoring the furthest few outliers.
+    top = far[: max(int(np.ceil(0.99 * len(far))), 1)]
+    if top[-1] <= 0:
+        return float(far[far > 0][0]) / 2
+    line = np.linspace(top[0], top[-1], len(top))
+    bend = float(top[int(np.argmax(line - top))])
+    return max(bend, float(np.quantile(far, 0.9)), float(top[-1]) * 1e-6)
+
+
+def dbscan(values: np.ndarray, reach: float, min_points: int, progress: Progress = silent) -> Fit:
+    """``reach`` of 0 chooses one with ``suggest_reach``. Works in parts, so that rows with many
+    neighbours do not fill the memory."""
+    reach = reach if reach > 0 else suggest_reach(values, min_points)
+    n = len(values)
+    random = np.random.default_rng(0)
+    few = values if n <= 500 else values[random.choice(n, 500, replace=False)]
+    search = NearestNeighbors(radius=reach, n_jobs=-1).fit(values)
+    near = float(np.mean([len(found) for found in search.radius_neighbors(few)[1]]))
+    if near * n > MOST_PAIRS:
+        raise ValueError(
+            f"Each row has about {near:,.0f} others within {reach:.3g}, which is too many to "
+            "compare. Choose a smaller distance, or fewer rows"
+        )
+    size = int(max(1, min(n, PAIRS_AT_ONCE / max(near, 1))))
+    starts = range(0, n, size)
+
+    core = np.zeros(n, dtype=np.bool_)
+    for start in starts:
+        progress(0.5 * start / n, "Finding crowded rows")
+        found = search.radius_neighbors(values[start : start + size], return_distance=False)
+        core[start : start + size] = [len(rows) >= min_points for rows in found]
+    crowded = np.flatnonzero(core)
+    if not len(crowded):
         raise ValueError("DBSCAN found no clusters. Try a larger distance or fewer points")
+
+    # Join crowded rows that are close together, keeping only one link from each to its group.
+    group = np.arange(len(crowded))
+    inner = NearestNeighbors(radius=reach, n_jobs=-1).fit(values[crowded])
+    labels = np.full(n, -1)
+    for start in range(0, len(crowded), size):
+        progress(0.5 + 0.4 * start / len(crowded), "Joining crowded rows")
+        found = inner.radius_neighbors(values[crowded[start : start + size]], return_distance=False)
+        one = np.repeat(np.arange(start, start + len(found)), [len(rows) for rows in found])
+        ends = np.concatenate([one, np.arange(len(crowded))]), np.concatenate([*found, group])
+        links = coo_array((np.ones(len(ends[0]), np.int8), ends), shape=(len(crowded),) * 2)
+        part = connected_components(links, directed=False)[1]
+        group = np.unique(part, return_index=True)[1][part]
+    labels[crowded] = np.unique(group, return_inverse=True)[1]
+
+    # Other rows join the first cluster within reach, if any.
+    others = np.flatnonzero(~core)
+    for start in range(0, len(others), size):
+        rows = others[start : start + size]
+        found = inner.radius_neighbors(values[rows], return_distance=False)
+        labels[rows] = [labels[crowded[near_by]].min(initial=n) for near_by in found]
+    labels[labels == n] = -1
     return Fit(labels, int(labels.max()) + 1)
 
 

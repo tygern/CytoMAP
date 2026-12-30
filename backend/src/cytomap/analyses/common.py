@@ -1,5 +1,6 @@
 """Pieces shared by several analyses."""
 
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal
@@ -16,13 +17,17 @@ from cytomap.analyses.base import (
     widget,
 )
 from cytomap.core.model import Model
+from cytomap.core.neighbourhoods import fill_missing
 from cytomap.core.prepare import IntensityNormalisation, Normalisation, Prepared, prepare
-from cytomap.core.sample import Sample, Table
+from cytomap.core.sample import AXES, DataType, Neighbourhoods, Sample, Table
 
 NormalisePer = Annotated[Literal["Sample", "Dataset"], Field(title="Normalise within each")]
 Layout = Annotated[Literal["One per sample", "All samples together"], Field(title="Figures")]
 Scale = Literal["Linear", "Log"]
 OrderedText = Annotated[str, Field(json_schema_extra=widget("text", placeholder="1, 2, 3"))]
+
+
+MOST_NUMBERS = 10_000
 
 
 @dataclass
@@ -67,6 +72,8 @@ def features(
     context: Context,
     per: str = "Sample",
     drop_empty: bool = False,
+    allow_missing: bool = False,
+    rows: Sequence[np.ndarray] | None = None,
 ) -> Prepared:
     return prepare(
         samples,
@@ -77,8 +84,53 @@ def features(
         intensities=intensities,
         per_sample=per == "Sample",
         drop_empty=drop_empty,
+        allow_missing=allow_missing,
+        rows=rows,
         progress=context.progress,
     )
+
+
+def missing_types(samples: Sequence[Sample], cell_types: Sequence[CellType]) -> list[str]:
+    """Notes about samples without some of these cell types. At least one sample must have each."""
+    notes = []
+    for path in dict.fromkeys(tuple(c.path) for c in cell_types):
+        without = [s.name for s in samples if path not in s.gates]
+        if len(without) == len(samples):
+            raise ValueError(f"{without[0]} has no cell type called {'/'.join(path)}")
+        if without:
+            notes.append(f"No {'/'.join(path)} in {', '.join(without)}, so nothing is shown for it")
+    return notes
+
+
+def rows_with(
+    context: Context, samples: Sequence[Sample], data: DataType, cell_types: Sequence[CellType]
+) -> list[np.ndarray]:
+    """Which rows of each sample have any of these cell types, or any cells if none are given."""
+    paths = [tuple(c.path) for c in cell_types]
+    found = []
+    for sample in samples:
+        table = sample.table(data)
+        if isinstance(table, Neighbourhoods):
+            fill_missing(sample, table, paths, [], context.progress)
+        used = np.zeros(len(table), dtype=np.bool_)
+        for path in paths:
+            if path in table.gates:
+                used |= table.gates[path] > 0
+        if not paths:
+            used = table.counts > 0 if isinstance(table, Neighbourhoods) else ~used
+        found.append(used)
+    return found
+
+
+def average_label(channel: str, data: DataType) -> str:
+    """What to call a channel on an axis that shows its average for neighbourhoods."""
+    return channel if data == "cells" or channel in AXES else f"{channel} (average per cell)"
+
+
+def value_label(channel: str, how: IntensityNormalisation, data: DataType) -> str:
+    if how != IntensityNormalisation.SUM:
+        return f"{channel}: {str(how).lower()}"
+    return channel if data == "cells" else f"{channel}: sum in each neighbourhood"
 
 
 SampleHandling = Annotated[
@@ -119,14 +171,24 @@ def region_groups(text: str, model: Model) -> list[tuple[str, list[int]]]:
         return [("All regions", list(range(1, model.n_clusters + 1)))]
     groups = []
     for part in text.split("|"):
-        numbers = numbers_in(part)
-        if bad := [n for n in numbers if not 0 <= n <= model.n_clusters]:
-            raise ValueError(f"{model.name} has no region {bad[0]}")
-        if not numbers:
+        if not part.strip(" ,"):
             raise ValueError("Each group of regions needs at least one number")
-        names = [model.names[n - 1] if n else "Outside every region" for n in numbers]
-        groups.append((", ".join(names), numbers))
+        numbers = chosen_regions(part, model, allow_outside=True)
+        groups.append((region_names(numbers, model), numbers))
     return groups
+
+
+def chosen_regions(text: str, model: Model, allow_outside: bool = False) -> list[int]:
+    """Read region numbers, which must exist. Blank means all, and 0 means outside every region."""
+    numbers = numbers_in(text)
+    for n in numbers:
+        if n > model.n_clusters or (n == 0 and not allow_outside):
+            raise ValueError(f"{model.name} has no region {n}")
+    return numbers or list(range(1, model.n_clusters + 1))
+
+
+def region_names(numbers: Sequence[int], model: Model) -> str:
+    return ", ".join(model.names[n - 1] if n else "Outside every region" for n in numbers)
 
 
 def numbers_in(text: str) -> list[int]:
@@ -134,9 +196,14 @@ def numbers_in(text: str) -> list[int]:
     numbers: list[int] = []
     for part in text.replace(",", " ").split():
         first, _, last = part.partition("-")
-        if not first.isdigit() or (last and not last.isdigit()):
+        if not re.fullmatch(r"[0-9]{1,9}(-[0-9]{1,9})?", part):
             raise ValueError(f"Write numbers such as 1, 3-5, not {text.strip()!r}")
-        numbers += range(int(first), int(last or first) + 1)
+        low, high = int(first), int(last or first)
+        if high < low:
+            raise ValueError(f"Write the smaller number first: {high}-{low}, not {part}")
+        if high - low >= MOST_NUMBERS:
+            raise ValueError(f"{part} is too many numbers")
+        numbers += range(low, high + 1)
     return list(dict.fromkeys(numbers))
 
 

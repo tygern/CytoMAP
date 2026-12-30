@@ -44,13 +44,14 @@ def editing_routes(
     router = APIRouter(prefix="/api")
 
     def change(action: Callable[[], object]) -> ProjectInfo:
-        def work() -> None:
+        def work() -> object:
             with project.all_or_nothing():
-                action()
+                notes = action()
             project.changed()
+            return notes
 
-        jobs.exclusively(work)
-        return describe()
+        notes = jobs.exclusively(work)
+        return describe(notes if isinstance(notes, list) else None)
 
     def find_all(ids: list[int]) -> list[Sample]:
         if not ids:
@@ -96,25 +97,35 @@ def editing_routes(
             raise ValueError("X, Y and Z hold the cell positions, so they cannot be changed")
         new = checked_name(request.new_name) if request.new_name is not None else None
 
-        def work() -> None:
+        def work() -> list[str]:
             samples = find_all(request.samples)
+            notes: list[str] = []
             if request.data != "cells":
-                for table in (sample.table(request.data) for sample in samples):
-                    if new and new in table.column_names():
+                for sample in samples:
+                    table = sample.table(request.data)
+                    if new and (new in table.column_names() or new in sample.channels):
                         raise ValueError(f"There is already a channel called {new}")
+                    if isinstance(table, Neighbourhoods) and request.name in table.measured:
+                        known = table.measured.pop(request.name)
+                        table.measured |= {new: known} if new else {}
                     table.channels = {
                         (new or k) if k == request.name else k: v
                         for k, v in table.channels.items()
                         if new or k != request.name
                     }
-                return
+                return notes
             for sample in samples:
                 if request.name not in sample.channels:
                     continue
                 if new:
                     rename_channel(sample, request.name, new)
                 else:
-                    remove_channel(sample, request.name)
+                    lost = remove_channel(sample, request.name)
+                    if lost:
+                        notes.append(
+                            f"{sample.name}: {', '.join(lost)} kept the same cells, but can no "
+                            f"longer be adjusted without {request.name}"
+                        )
             # Saved regions remember channels by name, so that they can be used on other samples.
             everywhere = not any(request.name in s.channels for s in project.samples.values())
             if new and everywhere:
@@ -122,6 +133,7 @@ def editing_routes(
                     for chosen in model.options.get("channels", []):
                         if chosen["name"] == request.name:
                             chosen["name"] = new
+            return notes
 
         return change(work)
 
@@ -216,7 +228,10 @@ def draw_gate(samples: list[Sample], gate: NewGate, name: str) -> None:
 
 
 def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: str) -> None:
-    """Neighbourhoods inside a gate become a set of regions with one member."""
+    """Neighbourhoods inside a gate become a set of regions with one member.
+
+    With ``parents``, only those that contain a cell of one of these types.
+    """
     if name in project.models and not gate.replace:
         raise ValueError(f"There are already regions called {name}")
     shape = GateShape((gate.x.name, gate.y.name), gate.vertices, gate.log)
@@ -227,6 +242,9 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
     }
     if gate.region:
         options |= {"within": gate.region.model, "regions": gate.region.regions}
+    if gate.parents:
+        options["cell_types"] = [{"path": list(path)} for path in gate.parents]
+    parents = [ColumnRef(kind="gate", path=path) for path in gate.parents]
     found = []
     for sample in samples:
         table = sample.table(gate.data)
@@ -236,6 +254,8 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
             if gate.region.model not in table.labels:
                 raise ValueError(f"{sample.name} has not been divided using {gate.region.model}")
             inside &= np.isin(table.labels[gate.region.model], gate.region.regions)
+        if parents:
+            inside &= np.any([v > 0 for v in columns(sample, table, parents)], axis=0)
         found.append((sample, table, inside.astype(np.int32)))
     for sample in project.samples.values():
         for table in (sample, *sample.neighbourhoods.values()):

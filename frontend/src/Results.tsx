@@ -130,10 +130,17 @@ function AxisControls({ axis, chart, onChange }: {
   const [high, setHigh] = useState<number | null>(null)
   const name = axis === 'xaxis' ? 'Horizontal' : 'Vertical'
   const current = () => (chart.current as unknown as { layout: Record<Axis, { range: number[] }> }).layout[axis]
+  const isLog = () => (chart.current as unknown as { _fullLayout: Record<Axis, { type: string }> })._fullLayout[axis].type === 'log'
+  const [refused, setRefused] = useState(false)
   const limit = (from: number | null, to: number | null) => {
     setLow(from)
     setHigh(to)
-    if (from !== null && to !== null) onChange({ [`${axis}.range`]: [from, to] })
+    // Plotly takes the ends of a log axis as powers of ten.
+    const log = isLog()
+    const bad = log && [from, to].some((v) => v !== null && v <= 0)
+    setRefused(bad)
+    if (bad) return
+    if (from !== null && to !== null) onChange({ [`${axis}.range`]: log ? [Math.log10(from), Math.log10(to)] : [from, to] })
     else if (from === null && to === null) onChange({ [`${axis}.autorange`]: true })
   }
   return (
@@ -142,6 +149,7 @@ function AxisControls({ axis, chart, onChange }: {
       <NumberInput label={`${name} from`} placeholder="From" value={low} onChange={(v) => limit(v, high)} />
       <NumberInput label={`${name} to`} placeholder="To" value={high} onChange={(v) => limit(low, v)} />
       <button type="button" onClick={() => onChange({ [`${axis}.range`]: current().range.toReversed() })}>Flip</button>
+      {refused && <p className="hint">A log axis cannot show zero or less.</p>}
     </div>
   )
 }

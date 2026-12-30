@@ -1,6 +1,6 @@
 """Measure where cells are compared with each other, and with drawings, regions and surfaces."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from pydantic import Field
@@ -10,6 +10,7 @@ from cytomap.analyses import plots
 from cytomap.analyses.base import (
     CellType,
     CellTypes,
+    ChannelName,
     Context,
     DataTable,
     DrawingNames,
@@ -33,7 +34,8 @@ from cytomap.analyses.common import (
 )
 from cytomap.core import distances as measure
 from cytomap.core import surfaces
-from cytomap.core.sample import AXES, Sample, Surface
+from cytomap.core.editing import set_channel, set_gate
+from cytomap.core.sample import GatePath, Sample, Surface
 
 SECTION = "Distances and patterns"
 OptionalModel = Annotated[str, Field(json_schema_extra=widget("model", optional=True))]
@@ -57,7 +59,8 @@ def distances(context: Context, options: DistanceOptions) -> Result:
     """Find how far every cell is from other cells, drawings, surfaces and regions.
 
     Each distance becomes a channel. Distances to outlines and surfaces are positive inside and
-    negative outside. A cell's distance to its own type is to the nearest other cell.
+    negative outside. A cell's distance to its own type is to the nearest other cell. Neighbourhoods
+    average these distances.
     """
     if not (options.cell_types or options.drawings or options.surfaces or options.regions_from):
         raise ValueError("Choose something to measure the distance to")
@@ -89,36 +92,44 @@ def distances(context: Context, options: DistanceOptions) -> Result:
             else:
                 outlines = [np.array(part, dtype=np.float64)[:, :2] for part in drawing.parts]
                 distance = measure.to_polygons(points[:, :2], outlines)
-            found[f"Distance to {name}"] = distance
+            found[f"Distance to {name} ({drawing.kind})"] = distance
         for name in options.surfaces:
             if name not in sample.surfaces:
                 result.notes.append(f"{sample.name} has no surface called {name}")
                 continue
-            surface = sample.surfaces[name]
-            found[f"Distance to {name}"] = surfaces.signed_distance(
-                surface, on_axes(sample, surface)
+            shape = sample.surfaces[name]
+            found[f"Distance to {name} (surface)"] = surfaces.signed_distance(
+                shape, on_axes(sample, shape)
             )
         if options.regions_from:
             model = context.model(options.regions_from)
-            if model.data != "cells" and model.data not in sample.neighbourhoods:
-                result.notes.append(f"{sample.name} has not been divided using {model.name}")
-                continue
-            table = sample.table(model.data)
-            if model.name not in table.labels:
-                result.notes.append(f"{sample.name} has not been divided using {model.name}")
-                continue
-            for region, title in enumerate(model.names, 1):
-                centres = table.positions()[table.labels[model.name] == region]
-                found[f"Distance to {title} ({model.name})"] = measure.to_nearest(points, centres)
+            divided = model.data == "cells" or model.data in sample.neighbourhoods
+            if divided and model.name in (table := sample.table(model.data)).labels:
+                for region, title in enumerate(model.names, 1):
+                    centres = table.positions()[table.labels[model.name] == region]
+                    found[f"Distance to {title} ({model.name})"] = measure.to_nearest(
+                        points, centres
+                    )
+            else:
+                result.notes.append(
+                    f"{sample.name} has not been divided using {model.name}, so distances to "
+                    "its regions were not measured"
+                )
         for name, values in found.items():
-            sample.channels[name] = values
-            for table in sample.neighbourhoods.values():
-                table.channels.pop(name, None)
+            note_detached(result, sample, name, set_channel(sample, name, values))
             known = values[np.isfinite(values)]
             middle = float(np.median(known)) if len(known) else None
             rows.append([sample.name, name, middle])
     result.tables.append(DataTable("New channels", ["Sample", "Channel", "Median"], rows))
     return result
+
+
+def note_detached(result: Result, sample: Sample, channel: str, gates: list[str]) -> None:
+    if gates:
+        result.notes.append(
+            f"{sample.name}: {', '.join(gates)} kept their cells, but were drawn on the earlier "
+            f"{channel}, so they can no longer be adjusted"
+        )
 
 
 def on_axes(sample: Sample, surface: Surface) -> np.ndarray:
@@ -145,10 +156,10 @@ class SurfaceOptions(SurfaceShape):
     cell_types: CellTypes = []
     """Leave empty to use every cell."""
     name: Annotated[str, Field(title="Name for the surface")] = "Tissue"
-
-
-def _axes(use_depth: bool, points: np.ndarray) -> tuple[str, ...]:
-    return AXES if use_depth and np.ptp(points[:, 2]) > 0 else AXES[:2]
+    x: Annotated[ChannelName, Field(title="Across")] = "X"
+    y: Annotated[ChannelName, Field(title="Up")] = "Y"
+    z: Annotated[ChannelName, Field(title="Depth", json_schema_extra=when(use_depth=True))] = "Z"
+    """Choose other channels to wrap cells on another plot, such as UMAP 1 and UMAP 2."""
 
 
 def _surface_table(rows: list[list[object]]) -> DataTable:
@@ -169,23 +180,42 @@ def surface(context: Context, options: SurfaceOptions) -> Result:
     made = []
     for i, sample in enumerate(samples):
         context.progress(i / len(samples), f"Wrapping {sample.name}")
-        points = sample.positions()[members(sample, options.cell_types)]
+        axes = _chosen_axes(sample, options.x, options.y, options.z if options.use_depth else None)
+        points = np.column_stack([sample.channels[a] for a in axes])
+        points = points[members(sample, options.cell_types)]
         source = ", ".join("/".join(c.path) for c in options.cell_types) or "All cells"
-        made.append(_wrap(sample, points, options, source))
+        made.append(_wrap(sample, points, options, source, axes))
     for sample, shape in zip(samples, made, strict=True):
         sample.surfaces[name] = shape
     rows = [_describe(sample, name) for sample in samples]
     return Result(tables=[_surface_table(rows)], changed=True)
 
 
-def _wrap(sample: Sample, points: np.ndarray, options: SurfaceShape, source: str) -> Surface:
+def _chosen_axes(sample: Sample, x: str, y: str, z: str | None) -> tuple[str, ...]:
+    axes = tuple(axis for axis in (x, y, z) if axis is not None)
+    if len(set(axes)) < len(axes):
+        raise ValueError("Choose a different channel for each direction")
+    if missing := [axis for axis in axes if axis not in sample.channels]:
+        raise ValueError(f"{sample.name} has no channel called {missing[0]}")
+    # A flat sample cannot have a solid surface.
+    if z is not None and not np.nanmax(sample.channels[z]) > np.nanmin(sample.channels[z]):
+        return axes[:2]
+    return axes
+
+
+def _wrap(
+    sample: Sample,
+    points: np.ndarray,
+    options: SurfaceShape,
+    source: str,
+    axes: tuple[str, ...],
+) -> Surface:
     points = points[np.isfinite(points).all(axis=1)]
     if not len(points):
         raise ValueError(f"{sample.name} has no cells to wrap")
-    axes = _axes(options.use_depth, points)
     try:
         return surfaces.alpha_shape(
-            points[:, : len(axes)],
+            points,
             options.radius,
             options.smallest_region,
             options.largest_hole,
@@ -214,11 +244,15 @@ def region_surfaces(context: Context, options: RegionSurfaceOptions) -> Result:
         if model.name not in table.labels:
             result.notes.append(f"{sample.name} has not been divided using {model.name}")
             continue
+        # Surfaces from an earlier version of these regions would be out of date.
+        for name in [n for n in sample.surfaces if n.startswith(f"{model.name}: ")]:
+            del sample.surfaces[name]
+        axes = _chosen_axes(sample, "X", "Y", "Z" if options.use_depth else None)
         for region, title in enumerate(model.names, 1):
             name = f"{model.name}: {title}"
-            points = table.positions()[table.labels[model.name] == region]
+            points = table.positions()[table.labels[model.name] == region, : len(axes)]
             try:
-                sample.surfaces[name] = _wrap(sample, points, options, name)
+                sample.surfaces[name] = _wrap(sample, points, options, name, axes)
             except ValueError:
                 result.notes.append(f"{sample.name}: {title} is too small or spread out to wrap")
                 continue
@@ -237,6 +271,7 @@ class InsideOptions(Options):
     parents: Annotated[CellTypes, Field(title="Split these cell types")] = []
     """Leave empty to use every cell."""
     name: Annotated[str, Field(title="Name for the new cell type")] = "Inside surface"
+    replace: Annotated[bool, Field(title="Replace a cell type with this name")] = False
 
 
 @analysis("Make a cell type from a surface", SURFACES)
@@ -246,15 +281,15 @@ def inside_surface(context: Context, options: InsideOptions) -> Result:
     rows = []
     for sample in _with_surface(context, options.samples, options.surface):
         shape = sample.surfaces[options.surface]
-        found = surfaces.inside(shape, on_axes(sample, shape))
+        points = on_axes(sample, shape)
+        found = surfaces.inside(shape, points)
         if options.side == "Outside":
-            found = ~found
+            found = ~found & np.isfinite(points).all(axis=1)
         parents: list[CellType | None] = [*options.parents] or [None]
         for parent in parents:
             within = found if parent is None else found & members(sample, [parent])
             path = (*(parent.path if parent else ()), name)
-            sample.gates[path] = within
-            sample.shapes.pop(path, None)
+            make_cell_type(sample, path, within, options.replace)
             rows.append([sample.name, "/".join(path), int(within.sum())])
     table = DataTable("Cell types", ["Sample", "Cell type", "Cells"], rows)
     return Result(tables=[table], changed=True)
@@ -267,7 +302,7 @@ def _with_surface(context: Context, ids: list[int], name: str) -> list[Sample]:
     return samples
 
 
-class SubsurfaceOptions(SurfaceShape):
+class SubsurfaceOptions(Options):
     samples: SampleIds
     surface: Annotated[SurfaceName, Field(title="Surface to cut")]
     side: Annotated[Literal["Inside", "Outside"], Field(title="Keep the part")] = "Inside"
@@ -284,18 +319,15 @@ def subsurface(context: Context, options: SubsurfaceOptions) -> Result:
         if options.other not in sample.surfaces:
             raise ValueError(f"{sample.name} has no surface called {options.other}")
         shape, other = sample.surfaces[options.surface], sample.surfaces[options.other]
-        if len(shape.axes) != len(other.axes):
-            raise ValueError("Both surfaces must be 2D, or both 3D")
-        # Cells fill the space evenly enough to describe the shape, as well as its corners.
-        points = np.vstack([on_axes(sample, shape), shape.points])
-        kept = surfaces.inside(other, points)
-        if options.side == "Outside":
-            kept = ~kept
-        points = points[kept & surfaces.inside(shape, points)]
-        wide = np.column_stack([points, np.zeros((len(points), 3 - points.shape[1]))])
-        settings = options.model_copy(update={"use_depth": len(shape.axes) == 3})
-        source = f"{options.surface} {options.side.lower()} {options.other}"
-        sample.surfaces[name] = _wrap(sample, wide, settings, source)
+        if shape.axes != other.axes:
+            raise ValueError("Both surfaces must be drawn on the same channels")
+        cells = on_axes(sample, shape)
+        try:
+            made = surfaces.cut(shape, other, options.side == "Inside", cells)
+        except ValueError as error:
+            raise ValueError(f"{sample.name}: {error}") from None
+        made.source = f"{options.surface} {options.side.lower()} {options.other}"
+        sample.surfaces[name] = made
         rows.append(_describe(sample, name))
     return Result(tables=[_surface_table(rows)], changed=True)
 
@@ -320,7 +352,10 @@ class RandomOptions(Options):
     limits: Annotated[
         str, Field(title="Limits", json_schema_extra=widget("text", placeholder="0, 100, 0, 100"))
     ] = ""
-    """Lowest and highest X, Y and, if needed, Z. Blank covers each whole sample."""
+    """Lowest and highest across, up and, if needed, depth. Blank covers each whole sample."""
+    x: Annotated[ChannelName, Field(title="Across")] = "X"
+    y: Annotated[ChannelName, Field(title="Up")] = "Y"
+    z: Annotated[ChannelName, Field(title="Depth")] = "Z"
     name: Annotated[str, Field(title="Name for the new cell type")] = "Random cells"
     seed: Annotated[int, Field(ge=0, title="Random seed")] = 0
 
@@ -329,7 +364,9 @@ class RandomOptions(Options):
 def random_cells(context: Context, options: RandomOptions) -> Result:
     """Scatter made-up cells evenly, to compare with where the real cells are.
 
-    They are added to the sample, so they also count towards "all cells". Every other value is 0.
+    They are added to the sample, so they also count towards "all cells". Every other value is
+    blank, so measure distances again to include them. Without a surface they fill a rectangle,
+    including any empty space around the tissue.
     """
     name = new_name(options.name, ())
     try:
@@ -344,9 +381,13 @@ def random_cells(context: Context, options: RandomOptions) -> Result:
     for sample in samples:
         if (name,) in sample.gates:
             raise ValueError(f"{sample.name} already has a cell type called {name}")
+    cleared = any(sample.neighbourhoods for sample in samples)
     for number, sample in enumerate(samples):
         random = np.random.default_rng([options.seed, number])
-        points = sample.positions()
+        axes = (options.x, options.y, options.z)
+        if len(set(axes)) < 3 or not set(axes) <= set(sample.channels):
+            raise ValueError(f"Choose three different channels that {sample.name} has")
+        points = np.column_stack([sample.channels[axis] for axis in axes])
         low, high = np.nanmin(points, axis=0), np.nanmax(points, axis=0)
         for i in range(len(given) // 2):
             low[i], high[i] = given[2 * i], given[2 * i + 1]
@@ -356,24 +397,32 @@ def random_cells(context: Context, options: RandomOptions) -> Result:
             more = random.uniform(low, high, (max(options.number, 1000), 3))
             if options.surface:
                 shape = sample.surfaces[options.surface]
-                if not set(shape.axes) <= set(AXES):
-                    raise ValueError("That surface was not drawn on the cell positions")
-                more = more[surfaces.inside(shape, more[:, [AXES.index(a) for a in shape.axes]])]
+                if not set(shape.axes) <= set(axes):
+                    raise ValueError("That surface was drawn on other channels")
+                more = more[surfaces.inside(shape, more[:, [axes.index(a) for a in shape.axes]])]
             placed = np.vstack([placed, more])[: options.number]
             if len(placed) == options.number:
                 break
         else:
             raise ValueError(f"The surface in {sample.name} is too small to fill")
-        add_cells(sample, {axis: placed[:, i] for i, axis in enumerate(AXES)}, (name,))
-    note = "Make neighbourhoods again to include the new cells"
-    return Result(notes=[note], changed=True)
+        add_cells(sample, {axis: placed[:, i] for i, axis in enumerate(axes)}, (name,))
+    result = Result(changed=True)
+    if cleared:
+        result.notes.append(CLEARED)
+    return result
+
+
+CLEARED = "Neighbourhoods were cleared. Make them again to include the new cells"
 
 
 def add_cells(sample: Sample, channels: dict[str, np.ndarray], gate: tuple[str, ...]) -> None:
-    """Add rows belonging to one cell type. Anything not given is 0."""
+    """Add rows belonging to one cell type. Anything not given is blank.
+
+    Neighbourhoods are cleared, since their totals would not include the new cells.
+    """
     old, extra = len(sample), len(next(iter(channels.values())))
     for name, values in sample.channels.items():
-        sample.channels[name] = np.concatenate([values, channels.get(name, np.zeros(extra))])
+        sample.channels[name] = np.concatenate([values, channels.get(name, np.full(extra, np.nan))])
     for path, member in sample.gates.items():
         sample.gates[path] = np.concatenate([member, np.zeros(extra, dtype=member.dtype)])
     for name, labels in sample.labels.items():
@@ -383,6 +432,16 @@ def add_cells(sample: Sample, channels: dict[str, np.ndarray], gate: tuple[str, 
     if gate in sample.gates:
         new |= sample.gates[gate].astype(np.bool_)
     sample.gates[gate] = new
+    sample.neighbourhoods = {}
+
+
+def make_cell_type(sample: Sample, path: GatePath, member: np.ndarray, replace: bool) -> None:
+    if path in sample.gates and not replace:
+        raise ValueError(
+            f"{sample.name} already has a cell type called {'/'.join(path)}. "
+            "Choose another name, or tick Replace"
+        )
+    set_gate(sample, path, member)
 
 
 class NearestOptions(Options):
@@ -416,7 +475,8 @@ def nearest_neighbours(context: Context, options: NearestOptions) -> Result:
     """Find which cell types are found next to each other more or less often than expected.
 
     Rows are the cells at the centre and columns are their neighbours. Expected values assume that
-    neighbours are a random selection of the chosen cells. There is no significance test.
+    neighbours are a random selection of the other chosen cells in the same sample. There is no
+    significance test.
     """
     types = options.cell_types
     if not types:
@@ -433,7 +493,7 @@ def nearest_neighbours(context: Context, options: NearestOptions) -> Result:
     handled = sample_groups(samples, options.handling)
     for sample_name, indices in handled:
         for region_name, regions in groups:
-            shares, flags = [], []
+            shares, flags, chances = [], [], []
             for i in indices:
                 sample = samples[i]
                 context.progress(i / len(samples), f"Finding neighbours in {sample.name}")
@@ -450,21 +510,25 @@ def nearest_neighbours(context: Context, options: NearestOptions) -> Result:
                 saved[i][used] = share
                 shares.append(share)
                 flags.append(member[used])
+                chances.append(_chance(member[used], options.include_itself))
             title = ", ".join(part for part in (sample_name, region_name) if part)
             share, flag = np.concatenate(shares), np.concatenate(flags)
+            chance = np.concatenate(chances)
             if not len(share):
                 result.notes.append(f"{title}: no cells of these types")
                 continue
             known = np.isfinite(share).all(axis=1)
-            expected = flag.mean(axis=0)
-            mean = np.array(
-                [
-                    share[known & flag[:, a]].mean(axis=0)
-                    if (known & flag[:, a]).any()
-                    else np.full(len(types), np.nan)
-                    for a in range(len(types))
-                ]
+            centres = [known & flag[:, a] for a in range(len(types))]
+            blank = np.full(len(types), np.nan)
+            mean, expected = (
+                np.array([v[rows].mean(axis=0) if rows.any() else blank for rows in centres])
+                for v in (share, chance)
             )
+            if few := [n for n, rows in zip(names, centres, strict=True) if 0 < rows.sum() < 20]:
+                result.notes.append(
+                    f"{title or 'All cells'}: fewer than 20 {', '.join(few)} cells, so their "
+                    "values are unreliable"
+                )
             with np.errstate(divide="ignore", invalid="ignore"):
                 fold = mean / np.where(expected > 0, expected, np.nan)
                 shown = np.log2(fold) if options.scale == "Log2 fold change" else fold - 1
@@ -501,7 +565,8 @@ def nearest_neighbours(context: Context, options: NearestOptions) -> Result:
     if options.save:
         for sample, values in zip(samples, saved, strict=True):
             for name, column in zip(names, values.T, strict=True):
-                sample.channels[f"Neighbours that are {name}"] = column
+                label = f"Neighbours that are {name}"
+                note_detached(result, sample, label, set_channel(sample, label, column))
     return result
 
 
@@ -527,6 +592,14 @@ def add_differences(
                 )
             )
             result.tables.append(plots.matrix_table(title, difference, columns, rows))
+
+
+def _chance(member: np.ndarray, itself: bool) -> np.ndarray:
+    """The share of each type among the cells that could be each cell's neighbour."""
+    totals = member.sum(axis=0)
+    if itself:
+        return np.tile(totals / max(len(member), 1), (len(member), 1))
+    return np.asarray((totals - member) / max(len(member) - 1, 1))
 
 
 def _neighbour_share(points: np.ndarray, member: np.ndarray, options: NearestOptions) -> np.ndarray:
@@ -569,7 +642,7 @@ class RipleyOptions(Options):
     samples: SampleIds
     cell_types: CellTypes
     start: Annotated[float, Field(ge=0, title="Shortest distance")] = 5
-    stop: Annotated[float, Field(gt=0, title="Longest distance")] = 2000
+    stop: Annotated[float, Field(gt=0, title="Longest distance")] = 500
     steps: Annotated[int, Field(ge=1, le=500, title="Number of steps")] = 25
     window: Annotated[
         Literal["Rectangle around all cells", "Rectangle around each cell type", "Surface"],
@@ -582,14 +655,17 @@ class RipleyOptions(Options):
         str,
         Field(title="Compare with", json_schema_extra=widget("cell_type", optional=True)),
     ] = ""
+    repeats: Annotated[int, Field(ge=0, le=200, title="Random selections to compare with")] = 19
+    """Cells of any type, chosen at random. They show what the shape of the tissue does alone."""
 
 
 @analysis("Ripley's clustering", SECTION)
 def ripley(context: Context, options: RipleyOptions) -> Result:
     """Measure whether each cell type is clustered or spread out, at a range of distances.
 
-    L equals the distance for randomly placed cells, and is higher when they are clustered. It is
-    worked out in 2D, without correcting for tissue edges, so it falls at long distances.
+    Compare each curve with the grey band, which shows as many cells chosen at random from the same
+    tissue. Above it, cells are clustered; below it, they are spread out. L itself also depends on
+    the shape of the tissue. It is worked out in 2D, without correcting for edges.
     """
     if options.stop <= options.start:
         raise ValueError("The longest distance must be more than the shortest")
@@ -601,19 +677,28 @@ def ripley(context: Context, options: RipleyOptions) -> Result:
     reach = np.linspace(options.start, options.stop, options.steps + 1)
     names = ["/".join(c.path) for c in options.cell_types]
     curves = np.full((len(samples), len(names), len(reach)), np.nan)
-    rows = []
+    bands = np.full((len(samples), len(names), 2, len(reach)), np.nan)
+    rows, notes = [], []
     for s, sample in enumerate(samples):
         everyone = sample.positions()[:, :2]
         everyone = everyone[np.isfinite(everyone).all(axis=1)]
+        if options.window == "Surface":
+            shape = sample.surfaces[options.surface]
+            if shape.axes != ("X", "Y"):
+                raise ValueError("Use a 2D surface drawn on X and Y")
+            everyone = everyone[surfaces.inside(shape, everyone)]
+        width = float(np.ptp(everyone, axis=0).min()) if len(everyone) else 0
+        if options.stop > width / 4:
+            notes.append(
+                f"{sample.name}: distances over {width / 4:,.0f} are more than a quarter of the "
+                "tissue, where edges matter most"
+            )
         for t, cell_type in enumerate(options.cell_types):
             done = (s * len(names) + t) / curves[..., 0].size
             context.progress(done, f"Measuring {names[t]} in {sample.name}")
             points = sample.positions()[members(sample, [cell_type]), :2]
             points = points[np.isfinite(points).all(axis=1)]
             if options.window == "Surface":
-                shape = sample.surfaces[options.surface]
-                if shape.axes != ("X", "Y"):
-                    raise ValueError("Use a 2D surface drawn on X and Y")
                 points = points[surfaces.inside(shape, points)]
                 area = shape.size
             else:
@@ -623,20 +708,30 @@ def ripley(context: Context, options: RipleyOptions) -> Result:
             if n > 1:
                 pairs = _pairs_within(points, reach, context, done)
                 curves[s, t] = np.sqrt(area * pairs / (np.pi * n * (n - 1)))
-                for distance, count, value in zip(reach, pairs, curves[s, t], strict=True):
-                    rows.append([sample.name, sample.group, names[t], distance, int(count), value])
-    result = Result(
-        tables=[
-            DataTable("Ripley", ["Sample", "Group", "Cell type", "Distance", "Pairs", "L"], rows)
-        ]
-    )
-    result.figures += _ripley_figures("Ripley's L", curves, reach, names, samples, True)
+                if options.repeats:
+                    random = np.random.default_rng([s, t])
+                    # The spread shrinks as cells are added, so this errs on the wide side.
+                    size = min(n, len(everyone), MOST_RANDOM)
+                    tried = []
+                    for _ in range(options.repeats):
+                        some = everyone[random.choice(len(everyone), size, replace=False)]
+                        found = _pairs_within(some, reach, context, done)
+                        tried.append(np.sqrt(area * found / (np.pi * size * (size - 1))))
+                    bands[s, t] = np.min(tried, axis=0), np.max(tried, axis=0)
+                low, high = bands[s, t]
+                for i, distance in enumerate(reach):
+                    own = [distance, int(pairs[i]), curves[s, t, i], low[i], high[i]]
+                    rows.append([sample.name, sample.group, names[t], *own])
+    heading = ["Sample", "Group", "Cell type", "Distance", "Pairs", "L"]
+    heading += ["Lowest at random", "Highest at random"]
+    result = Result(tables=[DataTable("Ripley", heading, rows)], notes=notes)
+    result.figures += _ripley_figures("Ripley's L", curves, reach, names, samples, bands)
     if options.reference:
         if options.reference not in names:
             raise ValueError("Compare with one of the chosen cell types")
         against = curves - curves[:, [names.index(options.reference)]]
         title = f"Difference from {options.reference}"
-        result.figures += _ripley_figures(title, against, reach, names, samples, False)
+        result.figures += _ripley_figures(title, against, reach, names, samples, None)
     return result
 
 
@@ -660,7 +755,7 @@ def _ripley_figures(
     reach: np.ndarray,
     names: list[str],
     samples: list[Sample],
-    show_random: bool,
+    bands: np.ndarray | None,
 ) -> list[Figure]:
     figures = []
     for group in sorted({s.group for s in samples}):
@@ -683,11 +778,18 @@ def _ripley_figures(
             known = np.isfinite(own).sum(axis=0)
             mean = np.where(known, np.nansum(own, axis=0) / np.maximum(known, 1), np.nan)
             traces.append(plots.points(reach, mean, name, colour, "lines"))
-        if show_random:
-            line = {"dash": "dash", "color": "#888888"}
-            traces.append(plots.points(reach, reach, "Random", mode="lines", line=line))
+        if bands is not None and np.isfinite(bands[rows]).any():
+            low = np.nanmin(bands[rows][:, :, 0], axis=(0, 1))
+            high = np.nanmax(bands[rows][:, :, 1], axis=(0, 1))
+            grey: dict[str, Any] = {"line": {"width": 0}, "fillcolor": "#8888884d"}
+            traces.insert(0, plots.points(reach, low, "", mode="lines", showlegend=False, **grey))
+            band = plots.points(reach, high, "Chosen at random", mode="lines", **grey)
+            traces.insert(1, band | {"fill": "tonexty"})
         figures.append(plots.figure(f"{title}, group {group}", traces, "Distance", title))
     return figures
+
+
+MOST_RANDOM = 5_000
 
 
 class DispersionOptions(Options):
@@ -702,8 +804,10 @@ class DispersionOptions(Options):
 def dispersion(context: Context, options: DispersionOptions) -> Result:
     """Summarise in one number whether each cell type is clustered or evenly spread.
 
-    Clark-Evans is 1 for randomly placed cells, less if clustered and more if evenly spread.
-    Eberhardt is about 1.27 for randomly placed cells, more if clustered and less if evenly spread.
+    Clark-Evans is 1 for randomly placed cells, less if clustered and more if evenly spread. It is
+    corrected for the edges of the tissue. Eberhardt is about 1.27 for randomly placed cells, more
+    if clustered and less if evenly spread. Tissue that is denser in places looks clustered by
+    itself, so the table also gives both for as many cells of any type, chosen at random.
     """
     samples = context.choose(options.samples)
     if not options.cell_types:
@@ -720,7 +824,7 @@ def dispersion(context: Context, options: DispersionOptions) -> Result:
         shape = (
             sample.surfaces[options.surface]
             if options.surface
-            else surfaces.alpha_shape(xy, _wide_enough(xy), largest_hole=np.inf)
+            else surfaces.alpha_shape(xy, surfaces.usual_reach(xy), largest_hole=np.inf)
         )
         if shape.axes != ("X", "Y"):
             raise ValueError("Use a 2D surface drawn on X and Y")
@@ -729,6 +833,7 @@ def dispersion(context: Context, options: DispersionOptions) -> Result:
         low, high = shape.points.min(axis=0), shape.points.max(axis=0)
         spots = random.uniform(low, high, (50_000, 2))
         spots = spots[surfaces.inside(shape, spots)]
+        everyone = np.unique(xy[surfaces.inside(shape, xy)], axis=0)
         for t, cell_type in enumerate(options.cell_types):
             points = sample.positions()[members(sample, [cell_type]), :2]
             points = np.unique(points[np.isfinite(points).all(axis=1)], axis=0)
@@ -737,11 +842,16 @@ def dispersion(context: Context, options: DispersionOptions) -> Result:
                 continue
             tree = cKDTree(points)
             nearest = tree.query(points, k=2, workers=-1)[0][:, 1].mean()
-            clark[s, t] = 2 * nearest * np.sqrt(len(points) / shape.size)
-            gap = tree.query(spots, workers=-1)[0]
-            eberhardt[s, t] = (gap**2).mean() / gap.mean() ** 2
-            row = [sample.name, names[t], len(points), nearest, clark[s, t], eberhardt[s, t]]
-            rows.append(row)
+            expected = _expected_nearest(len(points), shape, spots, random)
+            clark[s, t] = nearest / expected
+            eberhardt[s, t] = _eberhardt(tree, spots)
+            some = everyone[random.choice(len(everyone), len(points), replace=False)]
+            other = cKDTree(some)
+            usual = other.query(some, k=2, workers=-1)[0][:, 1].mean() / expected
+            rows.append(
+                [sample.name, names[t], len(points), nearest, clark[s, t], eberhardt[s, t]]
+                + [usual, _eberhardt(other, spots)]
+            )
     result = Result(
         tables=[
             DataTable(
@@ -753,6 +863,8 @@ def dispersion(context: Context, options: DispersionOptions) -> Result:
                     "Average distance to nearest",
                     "Clark-Evans",
                     "Eberhardt",
+                    "Clark-Evans, any cells",
+                    "Eberhardt, any cells",
                 ],
                 rows,
             )
@@ -774,6 +886,20 @@ def dispersion(context: Context, options: DispersionOptions) -> Result:
     return result
 
 
-def _wide_enough(xy: np.ndarray) -> float:
-    """A radius that spans the usual gaps between cells."""
-    return float(8 * np.sqrt(np.ptp(xy, axis=0).prod() / max(len(xy), 1))) or 1.0
+def _expected_nearest(
+    n: int, shape: Surface, spots: np.ndarray, random: np.random.Generator
+) -> float:
+    """Average distance to the nearest of n cells scattered evenly inside the surface."""
+    if n * 4 > len(spots):
+        return float(0.5 * np.sqrt(shape.size / n))  # Edges hardly matter for this many.
+    repeats = min(400, max(10, 20_000 // n))
+    found = []
+    for _ in range(repeats):
+        some = spots[random.choice(len(spots), n, replace=False)]
+        found.append(cKDTree(some).query(some, k=2)[0][:, 1].mean())
+    return float(np.mean(found))
+
+
+def _eberhardt(tree: cKDTree, spots: np.ndarray) -> float:
+    gap = tree.query(spots, workers=-1)[0]
+    return float((gap**2).mean() / gap.mean() ** 2)

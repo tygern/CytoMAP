@@ -69,7 +69,10 @@ export function ImagePanel({ layer, onChange, onError }: {
       {path && (
         <>
           <label>Opacity<input type="range" min={0} max={1} step={0.05} value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} /></label>
-          <p className="hint">Position in the units of the cells:</p>
+          <p className="hint">
+            Position in the units of the cells. If the image is upside down, swap Bottom and Top, or tick Flip
+            beside Vertical under Scales to turn the whole plot over.
+          </p>
           <div className="extent">
             {['Left', 'Bottom', 'Right', 'Top'].map((name, i) => (
               <label key={name}>

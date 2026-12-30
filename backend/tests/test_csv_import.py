@@ -156,6 +156,77 @@ def test_no_csv_files(tmp_path: Path) -> None:
         inspect(tmp_path)
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"X;Y;CD3\n1,5;2;5,25\n3;4;6\n",
+        "X\tY\tCD3\n1.5\t2\t5.25\n3\t4\t6\n".encode("utf-16"),
+        "Position\n=======\n\nX,Y,CD3\nµm,µm,\n1.5,2,5.25\n3,4,6\n".encode(),
+        b"\nMy cells,,\nX,Y,CD3\r\n1.5,2,5.25\r\n3,4,6\r\n",
+    ],
+    ids=["semicolons and decimal commas", "tabs in UTF-16", "title and units", "padded title"],
+)
+def test_other_layouts(tmp_path: Path, content: bytes) -> None:
+    (tmp_path / "a.csv").write_bytes(content)
+    sample, _ = load(tmp_path)
+    assert sample.channels["X"].tolist() == [1.5, 3]
+    assert sample.channels["CD3"].tolist() == [5.25, 6]
+
+
+def test_accents_far_down_the_file(tmp_path: Path) -> None:
+    rows = "1,1,a\n" * 200 + "2,2,µ\n"
+    (tmp_path / "a.csv").write_bytes(f"X,Y,Label\n{rows}".encode("cp1252"))
+    assert load(tmp_path)[0].n_cells == 2
+
+
+def test_excel(tmp_path: Path) -> None:
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.active.append(["My cells"])
+    for row in (["X", "Y", "CD3"], [1.5, 2, 5], [3, 4, None]):
+        book.active.append(row)
+    book.create_sheet("More").append(["ignored"])
+    book.save(tmp_path / "T.xlsx")
+    write(tmp_path, B="X,Y,CD3\n3,4,\n")
+    sample, _ = load(tmp_path)
+    assert sample.n_cells == 2 and sample.gates[("B",)].sum() == 1
+    np.testing.assert_array_equal(sample.channels["CD3"], [np.nan, 5])
+    assert "read only the first sheet" in " ".join(inspect(tmp_path).samples[0].warnings)
+    (tmp_path / "bad.xlsx").write_text("no")
+    with pytest.raises(ValueError, match="not an Excel file"):
+        inspect(tmp_path)
+
+
+def test_cells_in_the_same_place_stay_apart(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        B="X,Y,CD19\n1,1,7\n",
+        T="X,Y,CD3\n1,1,5\n1,1,9\n2,2,5\n",
+        T_active="X,Y,CD3\n1,1,9\n",
+    )
+    sample, warnings = load(tmp_path)
+    assert sample.n_cells == 3
+    assert sorted(sample.channels["CD3"].tolist()) == [5, 5, 9]
+    assert sample.channels["CD3"][sample.gates[("T_active",)]].tolist() == [9]
+    assert len(warnings) == 1 and "was a guess" in warnings[0]
+
+
+def test_ambiguous_names_and_ignored_folders_are_reported(tmp_path: Path) -> None:
+    row = "X,Y\n1,1\n"
+    write(tmp_path / "S1", CD4_Ki67=row, CD4_PD1=row)
+    write(tmp_path / "S2", CD8_Ki67=row, CD8_PD1=row)
+    notes = [w for s in inspect(tmp_path).samples for w in s.warnings]
+    assert len(notes) == 2 and "'CD4' was left out" in notes[0]
+    write(tmp_path, a=row)
+    assert "not the folders S1, S2" in inspect(tmp_path).samples[0].warnings[0]
+
+
+def test_blank_positions_are_reported(tmp_path: Path) -> None:
+    write(tmp_path, a="X,Y,CD3\n1,1,5\n,2,6\n")
+    assert "1 cells have no position" in load(tmp_path)[1][0]
+
+
 def test_legacy_sample_counts() -> None:
     sample, _ = load(LEGACY_2D)
     for path in LEGACY_2D.glob("*.csv"):

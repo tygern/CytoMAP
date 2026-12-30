@@ -4,6 +4,7 @@ Always change cell types and channels here, so that everything worked out from t
 """
 
 import numpy as np
+import pandas as pd
 
 from cytomap.core.gating import cells_in_shape
 from cytomap.core.sample import GatePath, GateShape, Sample, Table
@@ -136,11 +137,27 @@ def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
 
 
 def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
-    """Put the cells of several samples together. Also returns the channels that were left out."""
-    shared = [c for c in samples[0].channels if all(c in s.channels for s in samples)]
-    dropped = sorted({c for s in samples for c in s.channels} - set(shared))
+    """Put the cells of several samples together. Also returns notes about what was left out."""
+
+    def shared(kind: str) -> tuple[list[str], list[str]]:
+        held = [list(getattr(s, kind)) for s in samples]
+        kept = [c for c in held[0] if all(c in names for names in held)]
+        return kept, sorted({c for names in held for c in names} - set(kept))
+
+    channels, lost_channels = shared("channels")
+    labels, lost_labels = shared("labels")
     gates = list(dict.fromkeys(path for s in samples for path in s.gates))
-    labels = [m for m in samples[0].labels if all(m in s.labels for s in samples)]
+    notes = [
+        f"Left out {kind} that some samples do not have: {', '.join(lost)}"
+        for kind, lost in (("channels", lost_channels), ("regions", lost_labels))
+        if lost
+    ]
+    for path in gates:
+        if without := [s.name for s in samples if path not in s.gates]:
+            notes.append(
+                f"{'/'.join(path)} is not in {', '.join(without)}, "
+                "so no cells from there were counted as that type"
+            )
 
     def flags(table: Table, path: GatePath) -> np.ndarray:
         if path in table.gates:
@@ -149,13 +166,23 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
 
     merged = Sample(
         name=name,
-        channels={c: np.concatenate([s.channels[c] for s in samples]) for c in shared},
+        channels={c: np.concatenate([s.channels[c] for s in samples]) for c in channels},
         gates={p: np.concatenate([flags(s, p) for s in samples]) for p in gates},
         labels={m: np.concatenate([s.labels[m] for s in samples]) for m in labels},
         group=samples[0].group,
         annotation=samples[0].annotation,
     )
-    # A cell exported from two overlapping samples should count once.
-    everything = np.column_stack([*merged.channels.values(), *merged.gates.values()])
-    first = np.sort(np.unique(everything, axis=0, return_index=True)[1])
-    return (merged if len(first) == len(merged) else subset(merged, first, name)), dropped
+    # A cell in two overlapping samples counts once, with the cell types it has in either. Cells
+    # that look alike within one sample are different cells.
+    rows = pd.DataFrame({f"c{i}": merged.channels[c] for i, c in enumerate(channels)})
+    columns = list(rows)
+    rows["sample"] = np.repeat(np.arange(len(samples)), [len(s) for s in samples])
+    rows["turn"] = rows.groupby([*columns, "sample"], sort=False, dropna=False).cumcount()
+    cell = rows.groupby([*columns, "turn"], sort=False, dropna=False).ngroup().to_numpy()
+    first = np.unique(cell, return_index=True)[1]
+    if repeated := len(merged) - len(first):
+        notes.append(f"{repeated:,} cells were in more than one sample, and were counted once")
+        for path, member in merged.gates.items():
+            merged.gates[path] = np.bincount(cell, member)[cell] > 0
+        merged = subset(merged, first, name)
+    return merged, notes

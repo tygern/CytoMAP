@@ -42,8 +42,8 @@ async function start(args) {
 // GitHub's Windows computers have no graphics card, so ask Chrome to draw in software there.
 const software = slow || (process.env.CI && process.platform === 'win32')
 
-/** Without `graphics`, act like a browser that cannot draw plots. */
-export async function withApp(args, test, { graphics = true } = {}) {
+/** Without `graphics`, act like a browser that cannot draw plots. Problems matching `expected` are allowed. */
+export async function withApp(args, test, { graphics = true, expected = graphics ? null : /WebGL/ } = {}) {
   const { app, url } = await start(args)
   let browser, page
   const problems = []
@@ -74,7 +74,7 @@ export async function withApp(args, test, { graphics = true } = {}) {
     }
     await page.goto(url)
     await test(page)
-    assert.deepEqual(graphics ? problems : problems.filter((p) => !p.includes('WebGL')), [])
+    assert.deepEqual(problems.filter((p) => !expected?.test(p)), [])
   } catch (error) {
     console.log(`Failed after ${Date.now() - started} ms. Problems on the page:`, problems)
     const folder = process.env.CYTOMAP_FAILURES

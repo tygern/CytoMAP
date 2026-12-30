@@ -50,6 +50,9 @@ class HeatmapOptions(Options):
     scale: Scale = "Log"
     region_order: Annotated[OrderedText, Field(title="Region order")] = ""
     """Region numbers from left to right. Leave blank for numerical order."""
+    row_order: Annotated[OrderedText, Field(title="Row order")] = ""
+    """Numbers of the cell types, then channels, from top to bottom. Leave blank for the order they
+    were chosen in."""
     even_regions: Annotated[bool, Field(title="Make regions equally wide")] = False
 
 
@@ -69,7 +72,8 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
     )
     labels = np.concatenate(found.labels)
     standardised = options.counts == Normalisation.STANDARDISED
-    values = log(data.values) if options.scale == "Log" and not standardised else data.values
+    logged = options.scale == "Log" and not standardised
+    values = log(data.values) if logged else data.values
     groups = [(s.name, data.sample_of_row == i) for i, s in enumerate(found.samples)]
     if options.layout == "All samples together":
         groups = [("All samples", np.ones(len(values), dtype=np.bool_))]
@@ -78,6 +82,10 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
     if standardised and options.scale == "Log":
         result.notes.append("Standardised values can be negative, so the log scale was not used")
     order = order_numbers(options.region_order, range(1, found.model.n_clusters + 1))
+    listed = order_numbers(options.row_order, range(1, len(data.names) + 1))
+    down = [i - 1 for i in listed]
+    values, names = values[:, down], [data.names[i] for i in down]
+    label = f"log({options.counts})" if logged else str(options.counts)
     for name, rows in groups:
         blocks = [np.flatnonzero(rows & (labels == region)) for region in order]
         blocks = [block for block in blocks if len(block)]
@@ -90,11 +98,8 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
         if len(chosen) > WIDEST:
             result.notes.append(f"{name}: drew {WIDEST:,} of {len(chosen):,} rows, evenly spaced")
             chosen = chosen[np.linspace(0, len(chosen) - 1, WIDEST).astype(int)]
-        label = str(options.counts)
-        if values is not data.values:
-            label = f"log({label})"
         result.figures.append(
-            _strip_heatmap(name, values[chosen], labels[chosen], data.names, found, label)
+            _strip_heatmap(name, values[chosen], labels[chosen], names, found, label)
         )
     return result
 
@@ -158,7 +163,7 @@ def interactions(context: Context, options: InteractionOptions) -> Result:
     result = Result(notes=found.notes)
     first = 0 if options.include_unassigned else 1
     ids = list(range(first, found.model.n_clusters + 1))
-    names = [found.model.names[i - 1] if i else "None" for i in ids]
+    names = [found.model.names[i - 1] if i else "Outside every region" for i in ids]
     colours = [found.model.colours[i - 1] if i else "#dddddd" for i in ids]
     for number, (sample, table, labels) in enumerate(
         zip(found.samples, found.tables, found.labels, strict=True)
@@ -308,20 +313,24 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
     )
     result = Result(notes=found.notes)
     means = np.full((len(found.samples), len(data.names), n), np.nan)
-    share = np.zeros((len(found.samples), n))
+    share = np.full((len(found.samples), n), np.nan)
     for s, labels in enumerate(found.labels):
         values = data.values[data.sample_of_row == s]
         for region in range(n):
             rows = labels == region + 1
-            share[s, region] = 100 * rows.sum() / max((labels > 0).sum(), 1)
+            if labels.any():
+                share[s, region] = 100 * rows.sum() / (labels > 0).sum()
             if rows.any():
-                means[s, :, region] = values[rows].mean(axis=0)
+                # Averages leave out neighbourhoods without cells, which have no value.
+                means[s, :, region] = _nanmean(values[rows], 0)
     region_mean = _nanmean(means, 0)
     # Samples and regions count equally, however large they are.
     overall = _nanmean(_nanmean(means, 2), 0)[:, None]
-    highest = np.nanmax(means, axis=(0, 2))[:, None]
+    highest = np.where(np.isfinite(means), means, -np.inf).max(axis=(0, 2))[:, None]
+    highest = np.where(np.isfinite(highest), highest, np.nan)
     fold = region_mean / np.where(overall == 0, np.nan, overall)
 
+    row_name = "cell" if model.data == "cells" else "neighbourhood"
     along = list(range(len(data.names)))
     axis = {**plots.ticks(data.names), "tickangle": 45}
     if options.region_composition:
@@ -338,7 +347,7 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
                 )
             )
             result.figures.append(
-                plots.figure(model.names[region], traces, axis, "Mean per neighbourhood")
+                plots.figure(model.names[region], traces, axis, f"Mean per {row_name}")
             )
     for wanted, title, values, centre in (
         (options.difference_from_mean, "Difference from mean", region_mean - overall, 0),

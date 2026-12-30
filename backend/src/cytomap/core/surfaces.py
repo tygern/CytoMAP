@@ -65,35 +65,98 @@ def inside(surface: Surface, points: np.ndarray) -> np.ndarray:
     known = np.isfinite(points).all(axis=1)
     result = np.zeros(len(points), dtype=np.bool_)
     test = points[known]
-    if surface.points.shape[1] == 2:
-        lines = shapely.linestrings(surface.points[surface.faces])
-        area = shapely.build_area(shapely.union_all(lines))
-        shapely.prepare(area)
-        found = shapely.intersects_xy(area, test[:, 0], test[:, 1])
-    else:
-        found = _above_odd_faces(surface, test)
+    crossed = _below_odd_lines if surface.points.shape[1] == 2 else _above_odd_faces
     corner = cKDTree(surface.points).query(test, distance_upper_bound=1e-9)[0] == 0
-    result[known] = found | corner
+    result[known] = crossed(surface, test) | corner
     return result
 
 
 def signed_distance(surface: Surface, points: np.ndarray) -> np.ndarray:
-    """Distance to the nearest corner of the surface: positive inside and negative outside."""
+    """Distance to the nearest place on the surface: positive inside and negative outside."""
     known = np.isfinite(points).all(axis=1)
     distance = np.full(len(points), np.nan)
-    distance[known] = cKDTree(surface.points).query(points[known], workers=-1)[0]
+    if surface.points.shape[1] == 2:
+        lines = shapely.STRtree(shapely.linestrings(surface.points[surface.faces]))
+        (which, _), found = lines.query_nearest(
+            shapely.points(points[known]), return_distance=True, all_matches=False
+        )
+        nearest = np.empty(known.sum())
+        nearest[which] = found
+        distance[known] = nearest
+    else:
+        distance[known] = _to_triangles(surface.points[surface.faces], points[known])
     return np.where(inside(surface, points), distance, -distance)
 
 
-def tissue_size(points: np.ndarray, limit: int = 20_000) -> float:
-    """Area or volume of a shape drawn moderately tightly around all of the points.
+def cut(surface: Surface, other: Surface, keep_inside: bool, cells: np.ndarray) -> Surface:
+    """The part of one surface that is inside or outside another.
 
-    This matches MATLAB's ``boundary`` with its usual shrink factor of 0.5: of the radii that keep
-    all points in one piece, use the middle one.
+    In 2D this is exact. In 3D the two shapes and the ``cells`` are joined into tetrahedra, and
+    those on the right side of both surfaces are kept.
     """
-    if len(points) > limit:
-        chosen = np.random.default_rng(0).choice(len(points), limit, replace=False)
-        points = points[np.sort(chosen)]
+    if surface.points.shape[1] == 2:
+        one, two = _polygons(surface), _polygons(other)
+        shape = shapely.intersection(one, two) if keep_inside else shapely.difference(one, two)
+        rings = [
+            ring
+            for part in shapely.get_parts(shape)
+            if part.geom_type == "Polygon" and part.area > 0
+            for ring in (part.exterior, *part.interiors)
+        ]
+        if not rings:
+            raise ValueError("Nothing is left of the surface")
+        parts = [shapely.get_coordinates(ring) for ring in rings]
+        ends = np.concatenate([np.stack([p[:-1], p[1:]], axis=1) for p in parts])
+        corners, faces = np.unique(ends.reshape(-1, 2), axis=0, return_inverse=True)
+        size = float(shape.area)
+        faces = np.reshape(faces, (-1, 2))
+    else:
+        near = cells[inside(surface, cells)]
+        points, simplices, neighbours = _triangulate(
+            np.vstack([surface.points, other.points, near])
+        )
+        middles = points[simplices].mean(axis=1)
+        kept = inside(surface, middles) & (inside(other, middles) == keep_inside)
+        sizes, _ = _measure(points, simplices)
+        kept &= sizes > 0
+        if not kept.any():
+            raise ValueError("Nothing is left of the surface")
+        faces = _boundary(simplices, neighbours, kept)
+        used, renumbered = np.unique(faces, return_inverse=True)
+        corners, faces = points[used], renumbered.reshape(faces.shape)
+        size = float(sizes[kept].sum())
+    return Surface(
+        points=corners,
+        faces=np.asarray(faces, dtype=np.int32),
+        size=size,
+        edge=_edge_size(corners, faces),
+        alpha=surface.alpha,
+        axes=surface.axes,
+    )
+
+
+def usual_reach(xy: np.ndarray) -> float:
+    """A radius that spans the usual gaps between cells."""
+    return float(8 * np.sqrt(np.ptp(xy, axis=0).prod() / max(len(xy), 1))) or 1.0
+
+
+def tissue_size(points: np.ndarray, limit: int = 200_000) -> float:
+    """Area or volume of a shape drawn moderately tightly around the points.
+
+    This follows MATLAB's ``boundary`` with its usual shrink factor of 0.5: of the radii that keep
+    all points in one piece, use the middle one. A section much wider than it is thick is measured
+    as its area times its thickness, because a tight 3D shape would leave out the space between the
+    outermost cells and the cut faces.
+    """
+    points = points[np.isfinite(points).all(axis=1)]
+    if points.shape[1] == 3 and len(points):
+        width = np.ptp(points[:, :2], axis=0).min()
+        thickness = float(np.ptp(points[:, 2]))
+        if thickness < width / 5:
+            return tissue_size(points[:, :2], limit) * thickness
+        if len(points) > limit:
+            chosen = np.random.default_rng(0).choice(len(points), limit, replace=False)
+            points = points[np.sort(chosen)]
     points, simplices, neighbours = _triangulate(points)
     sizes, radii = _measure(points, simplices)
     steps = np.unique(radii)
@@ -101,9 +164,9 @@ def tissue_size(points: np.ndarray, limit: int = 20_000) -> float:
     while low < high:
         middle = (low + high) // 2
         kept = radii <= steps[middle]
-        whole = _regions(kept, neighbours).max(initial=-1) == 0
-        covers = len(np.unique(simplices[kept])) == len(np.unique(simplices))
-        low, high = (low, middle) if whole and covers else (middle + 1, high)
+        covers = np.bincount(simplices[kept].ravel(), minlength=len(points)).all()
+        whole = covers and _regions(kept, neighbours).max(initial=-1) == 0
+        low, high = (low, middle) if whole else (middle + 1, high)
     kept = radii <= steps[low + (len(steps) - 1 - low) // 2]
     return float(sizes[kept].sum())
 
@@ -200,3 +263,68 @@ def _above_odd_faces(surface: Surface, points: np.ndarray) -> np.ndarray:
         height = fa[:, 2] + u * (fb[:, 2] - fa[:, 2]) + v * (fc[:, 2] - fa[:, 2])
         above += np.bincount(point[height > points[point, 2]], minlength=len(points))
     return above % 2 == 1
+
+
+def _below_odd_lines(surface: Surface, points: np.ndarray) -> np.ndarray:
+    """A point is inside a closed outline if an odd number of its lines are directly above it."""
+    ends = surface.points[surface.faces]
+    ends = np.where((ends[:, 0, 0] > ends[:, 1, 0])[:, None, None], ends[:, ::-1], ends)
+    ends = ends[ends[:, 0, 0] < ends[:, 1, 0]]
+    top = surface.points[:, 1].max() + 1
+    tree = shapely.STRtree(shapely.linestrings(ends))
+    above = np.zeros(len(points), dtype=np.int64)
+    for start in range(0, len(points), 50_000):
+        part = points[start : start + 50_000]
+        up = shapely.box(part[:, 0], part[:, 1], part[:, 0], np.maximum(part[:, 1], top))
+        point, line = tree.query(up)
+        (x1, y1), (x2, y2) = ends[line, 0].T, ends[line, 1].T
+        x, y = part[point].T
+        # Each line owns its left end only, so that a shared corner is counted once.
+        crosses = (x1 <= x) & (x < x2) & (y1 + (x - x1) * (y2 - y1) / (x2 - x1) > y)
+        above += np.bincount(point[crosses] + start, minlength=len(points))
+    return above % 2 == 1
+
+
+def _polygons(surface: Surface) -> shapely.Geometry:
+    """Pieces may touch at corners and hold holes, so test each patch that the lines enclose."""
+    lines = shapely.linestrings(surface.points[surface.faces])
+    patches = shapely.get_parts(shapely.polygonize(lines))
+    middles = shapely.get_coordinates(shapely.point_on_surface(patches))
+    return shapely.union_all(patches[_below_odd_lines(surface, middles)])
+
+
+def _to_triangles(corners: np.ndarray, points: np.ndarray) -> np.ndarray:
+    middles = corners.mean(axis=1)
+    reach = np.linalg.norm(corners - middles[:, None], axis=2).max()
+    tree = cKDTree(middles)
+    result = np.empty(len(points))
+    for start in range(0, len(points), 5_000):
+        part = points[start : start + 5_000]
+        _, first = tree.query(part, workers=-1)
+        # Nothing further than this can be nearer than the triangle already found.
+        limit = _triangle_distance(corners[first], part)
+        lists = tree.query_ball_point(part, limit + reach * (1 + 1e-9), workers=-1)
+        counts = np.array([len(found) for found in lists])
+        where = np.repeat(np.arange(len(part)), counts)
+        distance = _triangle_distance(corners[np.concatenate(lists).astype(int)], part[where])
+        np.minimum.at(limit, where, distance)
+        result[start : start + 5_000] = limit
+    return result
+
+
+def _triangle_distance(corners: np.ndarray, points: np.ndarray) -> np.ndarray:
+    a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
+    best = np.full(len(points), np.inf)
+    for one, two in ((a, b), (b, c), (c, a)):
+        along, away = two - one, points - one
+        length = np.maximum((along**2).sum(axis=1), 1e-300)
+        at = np.clip((away * along).sum(axis=1) / length, 0, 1)
+        best = np.minimum(best, np.linalg.norm(away - at[:, None] * along, axis=1))
+    # Directly over the middle of the triangle, the distance is straight down to it.
+    normal = np.cross(b - a, c - a)
+    size = np.linalg.norm(normal, axis=1)
+    over = size > 0
+    for one, two in ((a, b), (b, c), (c, a)):
+        over &= (np.cross(two - one, points - one) * normal).sum(axis=1) >= 0
+    height = np.abs(((points - a) * normal).sum(axis=1)) / np.maximum(size, 1e-300)
+    return np.where(over, height, best)

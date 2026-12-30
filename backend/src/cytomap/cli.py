@@ -14,6 +14,7 @@ from cytomap.analyses.extensions import load_extensions
 from cytomap.api.app import create_app
 from cytomap.core.synthetic import synthetic_sample
 from cytomap.io import csv_import, flowjo
+from cytomap.io.problems import explain
 from cytomap.io.workspace import SUFFIX
 from cytomap.launcher import show_window
 from cytomap.project import Project
@@ -28,18 +29,21 @@ def static_dir() -> Path:
     sys.exit("The interface has not been built. Run: npm --prefix frontend run build")
 
 
-def open_path(project: Project, path: Path) -> None:
-    if path.suffix == SUFFIX:
+def open_path(project: Project, path: Path) -> list[str]:
+    """Returns anything the user should know."""
+    notes: list[str] = []
+    if path.suffix.lower() == SUFFIX:
         project.open(path)
-    elif path.suffix == ".wsp":
-        project.add(flowjo.load_workspace(path))
+    elif path.suffix.lower() == ".wsp":
+        samples, notes = flowjo.load_workspace(path)
+        project.add(samples)
     else:
         found = csv_import.inspect(path)
         for source in found.samples:
             sample, warnings = csv_import.load_sample(source, found.default_options())
             project.add([sample])
-            for warning in source.warnings + warnings:
-                print(f"Note: {warning}")
+            notes += source.warnings + warnings
+    return notes
 
 
 def main(window: bool = False) -> None:
@@ -49,7 +53,7 @@ def main(window: bool = False) -> None:
         "path",
         nargs="?",
         type=Path,
-        help="a CytoMAP workspace, a FlowJo .wsp file, or a folder of .csv files",
+        help="a CytoMAP workspace, a FlowJo .wsp file, a .csv file, or a folder of them",
     )
     parser.add_argument("--demo", type=int, metavar="N", help="open N synthetic cells")
     parser.add_argument("--port", type=int, default=0, help="default: any free port")
@@ -64,12 +68,19 @@ def main(window: bool = False) -> None:
         project.add([synthetic_sample(args.demo)])
     if args.path:
         try:
-            open_path(project, args.path.resolve())
+            notes = open_path(project, args.path.resolve())
         except (OSError, ValueError) as error:
-            sys.exit(f"Could not open {args.path}: {error}")
+            reason = explain(error) if isinstance(error, OSError) else error
+            sys.exit(f"Could not open {args.path}: {reason}")
+        for note in notes:
+            print(f"Note: {note}")
+        problems += notes
     token = secrets.token_urlsafe(32)
 
-    listener = socket.create_server(("127.0.0.1", args.port))
+    try:
+        listener = socket.create_server(("127.0.0.1", args.port))
+    except (OSError, OverflowError):
+        sys.exit(f"Port {args.port} is not available. Leave out --port to use any free one")
     url = f"http://127.0.0.1:{listener.getsockname()[1]}/launch?key={token}"
     print(f"CytoMAP is running at {url}\nPress Ctrl+C to stop.", flush=True)
     if args.url_file:
@@ -77,7 +88,8 @@ def main(window: bool = False) -> None:
         partial = args.url_file.with_suffix(".partial")
         partial.write_text(url)
         partial.replace(args.url_file)
-    config = uvicorn.Config(create_app(project, token, static, problems), log_level="warning")
+    app = create_app(project, token, static, problems)
+    config = uvicorn.Config(app, log_level="warning")
     server = uvicorn.Server(config)
     if args.no_browser or not window:
         if not args.no_browser:
@@ -86,7 +98,7 @@ def main(window: bool = False) -> None:
     else:
         # Windows and buttons only work in the main thread, so the server gets another one.
         threading.Thread(target=server.run, args=([listener],), daemon=True).start()
-        show_window(url, project)
+        show_window(url, project, lambda: app.state.jobs.running() is not None)
 
 
 if __name__ == "__main__":

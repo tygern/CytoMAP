@@ -40,11 +40,12 @@ export function SampleTable({ project, onProject, onClose }: {
                   <td>
                     <input
                       aria-label={`Name of ${s.name}`} defaultValue={s.name} key={s.name}
+                      onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                       onBlur={(e) => e.target.value !== s.name && void act(editSample(s.id, { name: e.target.value }))}
                     />
                   </td>
-                  <td><NumberInput label={`Group of ${s.name}`} value={s.group} onChange={(group) => group !== null && Number.isInteger(group) && void act(editSample(s.id, { group }))} /></td>
-                  <td><NumberInput label={`Value of ${s.name}`} value={s.annotation} onChange={(annotation) => annotation !== null && void act(editSample(s.id, { annotation }))} /></td>
+                  <td><NumberInput label={`Group of ${s.name}`} settled value={s.group} onChange={(group) => (group !== null && Number.isInteger(group) ? void act(editSample(s.id, { group })) : setError('Groups are whole numbers'))} /></td>
+                  <td><NumberInput label={`Value of ${s.name}`} settled placeholder="Not entered" value={s.annotation} onChange={(annotation) => void act(editSample(s.id, { annotation }))} /></td>
                   <td>{s.n_cells.toLocaleString()}</td>
                   <td>
                     <button
@@ -59,7 +60,7 @@ export function SampleTable({ project, onProject, onClose }: {
               ))}
             </tbody>
           </table>
-          <p className="hint">A value can be anything you measured for the whole sample, such as tumour growth.</p>
+          <p className="hint">A value can be anything you measured for the whole sample, such as tumour growth. Leave it blank if you have none.</p>
           <button onClick={() => void act(orderSamples(samples.toSorted((a, b) => a.group - b.group).map((s) => s.id)))}>
             Sort by group
           </button>

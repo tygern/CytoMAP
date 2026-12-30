@@ -14,7 +14,12 @@ export function Modal({ title, onClose, children }: {
     <dialog
       ref={dialog}
       aria-label={title}
-      onCancel={(event) => { event.preventDefault(); onClose() }}
+      onCancel={(event) => {
+        event.preventDefault()
+        // Leave the current box first, so that what was typed there is kept.
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+        onClose()
+      }}
     >
       <header>
         <h2>{title}</h2>

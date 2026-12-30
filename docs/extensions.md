@@ -39,7 +39,10 @@ def bright_cells(context: Context, options: BrightCellOptions) -> Result:
 
 - Figures are [Plotly](https://plotly.com/javascript/) charts, written as dictionaries.
 - `sample.channels` holds one array for each channel, and `sample.gates` one for each cell type.
-- To add a channel, put an array in `sample.channels` and return `Result(changed=True)`.
+- To add or replace a channel, use `set_channel(sample, "Name", values)`, and for a cell type use
+  `set_gate(sample, ("Name",), inside)`. Both come from `cytomap.core.editing` and need one value for
+  every cell, in the same order. Anything already counted from the old values is worked out again.
+  Do not change the arrays themselves, since that could not be undone if your analysis stops.
 - Raise `ValueError("...")` to tell the person what to do differently.
 - Call `context.progress(0.5, "Half way")` in slow analyses, so that they can be followed and stopped.
 

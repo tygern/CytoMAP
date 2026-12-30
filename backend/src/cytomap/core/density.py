@@ -42,19 +42,29 @@ def density_rank(points: np.ndarray) -> np.ndarray:
     used = points[known]
     if not len(used):
         return result
-    if points.shape[1] == 2:
-        grid, across, up = density_2d(used[:, 0], used[:, 1])
-        i = np.searchsorted((across[1:] + across[:-1]) / 2, used[:, 0])
-        j = np.searchsorted((up[1:] + up[:-1]) / 2, used[:, 1])
-        crowd = grid[j, i]
-    else:
-        bins = 100
-        low, high = used.min(axis=0), used.max(axis=0)
-        reach = np.where(high > low, high - low, 1)
-        place = np.minimum(((used - low) / reach * bins).astype(int), bins - 1)
-        flat = np.ravel_multi_index(tuple(place.T), (bins,) * 3)
-        grid = np.bincount(flat, minlength=bins**3).reshape((bins,) * 3).astype(float)
-        crowd = gaussian_filter(grid, 0.8).ravel()[flat]
+    # A few far away points must not squash all of the others into one square.
+    low, high = np.quantile(used, [0.001, 0.999], axis=0)
+    room = 0.5 * (high - low)
+    middle = ((used >= low - room) & (used <= high + room)).all(axis=1)
+    if not middle.any():
+        middle[:] = True
+    crowd = np.zeros(len(used))
+    crowd[middle] = _crowd(used[middle])
     order = np.sort(crowd)
     result[known] = 100 * np.searchsorted(order, crowd, side="right") / len(crowd)
     return result
+
+
+def _crowd(used: np.ndarray) -> np.ndarray:
+    if used.shape[1] == 2:
+        grid, across, up = density_2d(used[:, 0], used[:, 1])
+        i = np.searchsorted((across[1:] + across[:-1]) / 2, used[:, 0])
+        j = np.searchsorted((up[1:] + up[:-1]) / 2, used[:, 1])
+        return np.asarray(grid[j, i])
+    bins = 100
+    low, high = used.min(axis=0), used.max(axis=0)
+    reach = np.where(high > low, high - low, 1)
+    place = np.minimum(((used - low) / reach * bins).astype(int), bins - 1)
+    flat = np.ravel_multi_index(tuple(place.T), (bins,) * 3)
+    grid = np.bincount(flat, minlength=bins**3).reshape((bins,) * 3).astype(float)
+    return np.asarray(gaussian_filter(grid, 0.8).ravel()[flat])

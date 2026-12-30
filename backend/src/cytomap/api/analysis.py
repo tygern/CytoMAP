@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from cytomap.analyses.base import REGISTRY, Context, DataTable, Result
+from cytomap.analyses.extensions import PREFIX
 from cytomap.api.models import (
     AnalysisInfo,
     JobInfo,
@@ -66,6 +67,8 @@ def analysis_routes(
             before = {i: copy_columns(sample) for i, sample in project.samples.items()}
             with project.all_or_nothing():
                 result = chosen.run(context, options)
+                if chosen.run.__module__.startswith(PREFIX):
+                    _check_result(result)
             if result.changed or made or altered(before, project.samples):
                 project.changed()
             project.add(made)
@@ -121,6 +124,19 @@ def analysis_routes(
         )
 
     return router
+
+
+def _check_result(result: Result) -> None:
+    """Extensions can return anything, and it is easier to put right if they are told at once."""
+    if not isinstance(result, Result):
+        raise ValueError("This extension did not return a Result")
+    try:
+        job = Job(0, "", "done", result=result)
+        to_json(describe_job(job))
+    except Exception as error:
+        raise ValueError(f"This extension returned something that cannot be shown: {error}") from (
+            error
+        )
 
 
 def describe_model(model: Model) -> ModelInfo:

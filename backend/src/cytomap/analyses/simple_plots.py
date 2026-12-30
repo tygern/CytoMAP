@@ -20,7 +20,7 @@ from cytomap.analyses.base import (
     analysis,
     when,
 )
-from cytomap.analyses.common import NormalisePer, features
+from cytomap.analyses.common import NormalisePer, average_label, features, missing_types
 from cytomap.analyses.statistics import smooth_rows
 from cytomap.core.density import density_2d
 from cytomap.core.prepare import IntensityNormalisation, Normalisation
@@ -36,23 +36,29 @@ def _series(
     cell_types: list[CellType],
     names: list[str],
 ) -> list[tuple[str, np.ndarray]]:
-    """The chosen columns for each cell type in each sample, without undefined rows."""
+    """The chosen columns for each cell type in each sample, without undefined rows.
+
+    Neighbourhoods give the average of their cells, because totals mostly show how crowded they are.
+    """
     found = []
     for sample in samples:
+        own_types = [c for c in cell_types if tuple(c.path) in sample.gates]
+        if cell_types and not own_types:
+            continue
         prepared = features(
             [sample],
             data,
-            cell_types,
+            own_types,
             [Channel(name=n) for n in names],
             Normalisation.RAW,
-            IntensityNormalisation.SUM,
+            IntensityNormalisation.AVERAGE,
             context,
         )
-        values = prepared.values[:, len(cell_types) :]
+        values = prepared.values[:, len(own_types) :]
         known = np.isfinite(values).all(axis=1)
         if not cell_types:
             found.append((sample.name, values[known]))
-        for i, cell_type in enumerate(cell_types):
+        for i, cell_type in enumerate(own_types):
             member = known & (prepared.values[:, i] > 0)
             found.append((f"{sample.name}, {'/'.join(cell_type.path)}", values[member]))
     return found
@@ -77,7 +83,11 @@ def histogram(context: Context, options: HistogramOptions) -> Result:
     samples = context.choose(options.samples)
     series = _series(context, samples, options.data, options.cell_types, [options.channel])
     values = [v[:, 0] for _, v in series]
-    result = Result()
+    label = average_label(options.channel, options.data)
+    height_label: str = options.height
+    if options.data != "cells":
+        height_label = height_label.replace("cells", "neighbourhoods")
+    result = Result(notes=missing_types(samples, options.cell_types))
     if options.scale == "Log":
         if lost := sum(int((v <= 0).sum()) for v in values):
             result.notes.append(f"Left out {lost:,} values that are not above 0")
@@ -99,12 +109,12 @@ def histogram(context: Context, options: HistogramOptions) -> Result:
         heights.append(height)
         lines.append(plots.points(middle, height, name, plots.CATEGORICAL[i % 10], "lines"))
     axis = {
-        "title": {"text": options.channel},
+        "title": {"text": label},
         "type": "log" if options.scale == "Log" else "linear",
     }
-    result.figures.append(plots.figure(options.channel, lines, axis, options.height))
+    result.figures.append(plots.figure(options.channel, lines, axis, height_label))
     rows = np.column_stack([middle, *heights]).tolist()
-    table = DataTable("Histogram", [options.channel, *[name for name, _ in series]], rows)
+    table = DataTable("Histogram", [label, *[name for name, _ in series]], rows)
     result.tables.append(table)
     return result
 
@@ -135,8 +145,9 @@ def trend(context: Context, options: TrendOptions) -> Result:
         raise ValueError("Choose two different channels")
     samples = context.choose(options.samples)
     traces = []
-    result = Result()
+    result = Result(notes=missing_types(samples, options.cell_types))
     names = [options.x, options.y]
+    labels = [average_label(name, options.data) for name in names]
     for i, (name, values) in enumerate(
         _series(context, samples, options.data, options.cell_types, names)
     ):
@@ -164,8 +175,8 @@ def trend(context: Context, options: TrendOptions) -> Result:
         place = np.unique(np.linspace(0, len(x) - 1, min(len(x), 2000)).astype(int))
         traces.append(plots.points(x[place], line[place], name, colour, "lines"))
         rows = np.column_stack([x[place], line[place]]).tolist()
-        result.tables.append(DataTable(name, names, rows))
-    result.figures.append(plots.figure(options.method, traces, options.x, options.y))
+        result.tables.append(DataTable(name, labels, rows))
+    result.figures.append(plots.figure(options.method, traces, *labels))
     return result
 
 
@@ -185,25 +196,27 @@ def density(context: Context, options: DensityOptions) -> Result:
     """Show where in the tissue, or in a channel plot, cells are most crowded."""
     if options.x == options.y:
         raise ValueError("Choose two different channels")
-    result = Result()
     samples = context.choose(options.samples)
+    result = Result(notes=missing_types(samples, options.cell_types))
     names = [options.x, options.y]
+    labels = [average_label(name, options.data) for name in names]
+    rows_are = "cells" if options.data == "cells" else "neighbourhoods"
     for name, values in _series(context, samples, options.data, options.cell_types, names):
         if len(values) < 10:
-            result.notes.append(f"{name}: too few cells")
+            result.notes.append(f"{name}: too few {rows_are}")
             continue
         scale = plots.colourscale(plots.SEQUENTIAL)
         if options.style == "Number in each square":
             grid, across, up = np.histogram2d(values[:, 0], values[:, 1], 100)
             grid, across, up = grid.T, (across[1:] + across[:-1]) / 2, (up[1:] + up[:-1]) / 2
-            label = "Cells"
+            label = rows_are.capitalize()
         else:
             grid, across, up = density_2d(values[:, 0], values[:, 1])
             # Colour by the share of cells in less crowded places, so that detail shows throughout.
             order = np.argsort(grid, axis=None)
             rank = np.empty(grid.size)
             rank[order] = 100 * np.cumsum(grid.ravel()[order]) / grid.sum()
-            grid, label = rank.reshape(grid.shape), "% of cells in less crowded places"
+            grid, label = rank.reshape(grid.shape), f"% of {rows_are} in less crowded places"
         trace = {
             "type": "contour" if options.style == "Contours" else "heatmap",
             "x": across,
@@ -215,10 +228,10 @@ def density(context: Context, options: DensityOptions) -> Result:
         if options.style == "Contours":
             trace["contours"] = {"start": 10, "end": 90, "size": 10}
             trace["line"] = {"width": 0.5}
-        square: dict[str, object] = {"title": {"text": options.y}}
+        square: dict[str, object] = {"title": {"text": labels[1]}}
         if set(names) == {"X", "Y"}:
             square["scaleanchor"] = "x"
-        result.figures.append(plots.figure(name, [trace], options.x, square))
+        result.figures.append(plots.figure(name, [trace], labels[0], square))
     return result
 
 
@@ -231,7 +244,10 @@ class NormalisedMapOptions(Options):
 
 @analysis("Cells per neighbourhood", SECTION)
 def cells_per_neighbourhood(context: Context, options: NormalisedMapOptions) -> Result:
-    """Picture how many cells of each type are around each point of a raster scan."""
+    """Picture how many cells of each type are around each point of a raster scan.
+
+    Thick samples show the average of the neighbourhoods above each other.
+    """
     if not options.cell_types:
         raise ValueError("Choose at least one cell type")
     samples = context.choose(options.samples)
@@ -254,16 +270,22 @@ def cells_per_neighbourhood(context: Context, options: NormalisedMapOptions) -> 
         across, column = np.unique(table.channels["X"], return_inverse=True)
         up, row = np.unique(table.channels["Y"], return_inverse=True)
         values = data.values[data.sample_of_row == i]
+        deep = len(np.unique(table.channels["Z"])) > 1
+        label = f"{counts} (average over depth)" if deep else str(counts)
         for t, name in enumerate(data.names):
-            grid = np.zeros((len(up), len(across)))
-            np.add.at(grid, (row, column), np.nan_to_num(values[:, t]))
+            place = row * len(across) + column
+            known = np.isfinite(values[:, t])
+            total = np.bincount(place[known], values[known, t], len(up) * len(across))
+            number = np.bincount(place[known], minlength=len(total))
+            grid = np.where(number > 0, total / np.maximum(number, 1), np.nan)
+            grid = grid.reshape(len(up), len(across))
             trace = {
                 "type": "heatmap",
                 "x": across,
                 "y": up,
                 "z": grid,
                 "colorscale": plots.colourscale(plots.SEQUENTIAL),
-                "colorbar": {"title": {"text": str(counts), "side": "right"}},
+                "colorbar": {"title": {"text": label, "side": "right"}},
             }
             square = {"title": {"text": "Y"}, "scaleanchor": "x"}
             result.figures.append(plots.figure(f"{sample.name}: {name}", [trace], "X", square))

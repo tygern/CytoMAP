@@ -205,6 +205,7 @@ def test_values(app: App) -> None:
     result = app.run("spatial.ripley", samples=[2], cell_types=[random], start=2, stop=12, steps=5)
     for row in result["tables"][0]["rows"]:
         assert row[5] == pytest.approx(row[3], rel=0.1)
+        assert row[6] * 0.9 < row[5] < row[7] * 1.1
 
     result = app.run("statistics.tree", **BOTH, channels=[SIZE, CD3])
     importance = {row[0]: row[1] for row in result["tables"][0]["rows"]}
@@ -262,7 +263,6 @@ def test_surfaces(app: App) -> None:
         "other": "Zone",
         "side": "Outside",
         "name": "Rest",
-        "radius": 30,
     }
     app.run("spatial.subsurface", samples=[0], **options)
     whole, zone, rest = (sample.surfaces[n].size for n in ("Tissue", "Zone", "Rest"))
@@ -273,7 +273,10 @@ def test_surfaces(app: App) -> None:
     assert "Rest" not in sample.surfaces
 
 
-def test_edit_cell_types_channels_and_samples(app: App, tmp_path: Path) -> None:
+def test_edit_cell_types_channels_and_samples(tmp_path: Path) -> None:
+    # Adding cells clears neighbourhoods that other tests need.
+    app = App(Project([tissue(f"S{i}", 1, i + 1) for i in range(2)]))
+    app.run("neighbourhoods.neighbourhoods", samples=[1], radius=40)
     everything = {"path": ["Everything"]}
     app.run("manage.merge_types", samples=[1], cell_types=[T, B], name="Everything")
     assert app.project.samples[1].gates[("Everything",)].all()
@@ -298,6 +301,7 @@ def test_edit_cell_types_channels_and_samples(app: App, tmp_path: Path) -> None:
     assert sample.gates[("Listed",)].sum() == 3 and len(sample) == 1501
     assert not sample.gates[("Everything",)][-1] and everything
     app.run("manage.remove_unclassified", samples=[made])
+    app.run("manage.move", samples=[made], angle=90, x=5)
     for extra in (made, made + 1):
         app.client.delete(f"/api/samples/{extra}")
 
@@ -366,6 +370,7 @@ def test_gates(app: App) -> None:
     assert ("T", "West", "Low") not in sample.gates
 
     region = app.client.post("/api/gates", json=gate | {"data": "raster", "name": "Drawn"}).json()
+    assert "models" in region, region
     assert next(m for m in region["models"] if m["name"] == "Drawn")["algorithm"] == "Drawn"
     app.run("regions.interactions", samples=[0], model="Drawn", include_unassigned=True)
     app.client.delete("/api/models/Drawn")

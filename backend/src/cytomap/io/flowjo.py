@@ -1,42 +1,206 @@
-"""Import FlowJo workspaces (.wsp) and the .fcs files beside them."""
+"""Import FlowJo workspaces (.wsp) and the .fcs files that they describe."""
 
+import os
+import re
+import warnings as python_warnings
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import flowkit as fk
 import numpy as np
+from lxml import etree
 
+from cytomap.core.equations import evaluate
 from cytomap.core.sample import AXES, Sample, guess_position
 
+DEPTH = 4
+"""How many folders deep to look for .fcs files."""
+ORDINARY_GROUPS = ("All Samples", "Compensation")
 
-def load_workspace(path: Path) -> list[Sample]:
-    """Load every sample in the workspace whose .fcs file is in the same folder."""
-    # CytoMAP's own sample files report data offsets that are off by one.
-    fcs = [
-        fk.Sample(file, ignore_offset_error=True, use_flowjo_labels=True)
-        for file in sorted(path.parent.glob("*.fcs"))
-    ]
-    workspace = fk.Workspace(path, fcs_samples=fcs)
-    by_id = {sample.id: sample for sample in fcs}
+
+@dataclass
+class _Entry:
+    """What the workspace says about one sample, beyond what FlowKit reads."""
+
+    file_name: str = ""
+    stored_at: Path | None = None
+    group: str = ""
+    prefix: str = ""
+    suffix: str = ""
+    derived: list[tuple[str, str]] = field(default_factory=list)
+    """Names and formulas."""
+
+
+def load_workspace(path: Path) -> tuple[list[Sample], list[str]]:
+    """Every sample whose .fcs file can be found, and anything the user should know."""
+    entries, group_names = _read_entries(path)
+    notes: list[str] = []
+    fcs = _find_files(path, entries, notes)
+    with python_warnings.catch_warnings():
+        # Samples that were not found are reported below.
+        python_warnings.simplefilter("ignore")
+        try:
+            workspace = fk.Workspace(path, fcs_samples=fcs)
+        except (NotImplementedError, ValueError, KeyError, AttributeError) as error:
+            raise ValueError(f"{path.name} could not be read: {error}") from error
     loaded = set(workspace.get_sample_ids(loaded_only=True))
     if not loaded:
         raise ValueError(f"No .fcs files matching {path.name} were found in {path.parent}")
-    return [_load_sample(workspace, by_id[sample_id]) for sample_id in by_id if sample_id in loaded]
-
-
-def _load_sample(workspace: fk.Workspace, fcs: fk.Sample) -> Sample:
-    workspace.analyze_samples(sample_id=fcs.id, use_mp=False)
-    events = fcs.get_events(source="raw")
-    gates = {
-        (*path[1:], name): np.asarray(
-            workspace.get_gate_membership(fcs.id, name, gate_path=path), dtype=np.bool_
+    if missing := [name for name in entries if name not in loaded]:
+        notes.append(
+            f"No .fcs file was found for {', '.join(missing)}. "
+            f"Put the files beside {path.name} and import it again to include them"
         )
-        for name, path in workspace.get_gate_ids(fcs.id)
+    samples = []
+    for data in fcs:
+        if data.id not in loaded:
+            continue
+        entry = entries.get(data.id, _Entry())
+        sample = _load_sample(workspace, data, entry, notes)
+        if entry.group:
+            sample.group = group_names.index(entry.group) + 1
+        samples.append(sample)
+    if len(group_names) > 1:
+        numbers = ", ".join(f"{i} is {name}" for i, name in enumerate(group_names, 1))
+        notes.append(f"Sample groups were numbered: {numbers}")
+    return samples, list(dict.fromkeys(notes))
+
+
+def _read_entries(path: Path) -> tuple[dict[str, _Entry], list[str]]:
+    try:
+        root = etree.parse(path, etree.XMLParser(resolve_entities=False, huge_tree=True)).getroot()
+    except etree.XMLSyntaxError as error:
+        raise ValueError(f"{path.name} is damaged or is not a FlowJo workspace") from error
+    entries: dict[str, _Entry] = {}
+    by_number: dict[str, _Entry] = {}
+    for sample in root.iterfind("SampleList/Sample"):
+        node = sample.find("SampleNode")
+        if node is None:
+            continue
+        entry = _Entry()
+        data = sample.find("DataSet")
+        if data is not None and data.get("uri"):
+            stored = Path(unquote(urlparse(data.get("uri")).path))
+            entry.file_name, entry.stored_at = stored.name, stored
+        for matrix in sample.iterfind("{*}spilloverMatrix"):
+            entry.prefix, entry.suffix = matrix.get("prefix", ""), matrix.get("suffix", "")
+        for made in sample.iter("DerivedParameter"):
+            entry.derived.append((made.get("name", "Derived"), made.get("formula", "")))
+        entries[node.get("name", "")] = entry
+        by_number[node.get("sampleID", "")] = entry
+    groups = []
+    for group in root.iterfind("Groups/GroupNode"):
+        name = group.get("name", "")
+        inside = [by_number.get(ref.get("sampleID", "")) for ref in group.iter("SampleRef")]
+        found = [entry for entry in inside if entry]
+        if name in ORDINARY_GROUPS or not found:
+            continue
+        groups.append(name)
+        for entry in found:
+            entry.group = entry.group or name
+    return entries, [name for name in groups if any(e.group == name for e in entries.values())]
+
+
+def _find_files(path: Path, entries: dict[str, _Entry], notes: list[str]) -> list[fk.Sample]:
+    found: dict[str, fk.Sample] = {}
+
+    def read(file: Path, name: str | None = None) -> None:
+        try:
+            # CytoMAP's own sample files report data offsets that are off by one.
+            data = fk.Sample(file, sample_id=name, ignore_offset_error=True, use_flowjo_labels=True)
+        except Exception as error:  # FlowKit raises many kinds for damaged files.
+            notes.append(f"{file.name} could not be read: {error}")
+            return
+        found.setdefault(data.id, data)
+
+    beside = sorted(p for p in path.parent.iterdir() if p.suffix.lower() == ".fcs")
+    for file in beside:
+        read(file)
+    wanted = {
+        candidate.lower(): name
+        for name, entry in entries.items()
+        if name not in found
+        for candidate in (name, entry.file_name)
+        if candidate
     }
-    return Sample(
-        name=Path(fcs.id).stem,
-        channels=_with_positions(dict(zip(_labels(fcs), events.T, strict=True))),
-        gates=gates,
+    for file in beside + list(_deeper(path.parent)):
+        name = wanted.get(file.name.lower())
+        if name and name not in found:
+            read(file, name)
+    for name, entry in entries.items():
+        if name not in found and entry.stored_at and entry.stored_at.is_file():
+            read(entry.stored_at, name)
+    return list(found.values())
+
+
+def _deeper(folder: Path) -> Iterator[Path]:
+    for place, inner, files in os.walk(folder):
+        depth = len(Path(place).relative_to(folder).parts)
+        inner[:] = sorted(n for n in inner if not n.startswith(".")) if depth < DEPTH else []
+        if depth:
+            yield from (Path(place, f) for f in sorted(files) if f.lower().endswith(".fcs"))
+
+
+def _load_sample(
+    workspace: fk.Workspace, fcs: fk.Sample, entry: _Entry, notes: list[str]
+) -> Sample:
+    name = Path(fcs.id).stem
+    events = np.array(fcs.get_events(source="raw"), dtype=np.float64)
+    raw = {label: events[:, i] for i, label in enumerate(fcs.pnn_labels)}
+    columns = dict(raw)
+    matrix = workspace.get_comp_matrix(fcs.id)
+    if matrix is not None:
+        try:
+            compensated = np.asarray(matrix.apply(fcs), dtype=np.float64)
+        except Exception as error:  # FlowKit raises its own kinds.
+            notes.append(f"{name}: compensation could not be applied, so values are raw ({error})")
+        else:
+            for label in matrix.detectors:
+                at = fcs.pnn_labels.index(label)
+                columns[label] = compensated[:, at]
+                raw[f"{entry.prefix}{label}{entry.suffix}"] = compensated[:, at]
+            notes.append("Channels were compensated using the matrices in the FlowJo workspace")
+
+    channels = _with_positions(
+        dict(zip(_labels(fcs), (columns[label] for label in fcs.pnn_labels), strict=True))
     )
+    for title, formula in entry.derived:
+        try:
+            values = _derived(formula, raw, len(events))
+        except ValueError as error:
+            notes.append(f"{name}: left out the derived parameter {title}. {error}")
+            continue
+        raw[title] = values
+        channels[title if title not in channels else f"{title} (derived)"] = values
+
+    gates = {}
+    try:
+        workspace.analyze_samples(sample_id=fcs.id, use_mp=False)
+    except Exception as error:  # FlowKit raises many kinds for gates that it does not support.
+        notes.append(f"{name}: its cell types could not be worked out ({error})")
+    else:
+        for gate, path in workspace.get_gate_ids(fcs.id):
+            member = workspace.get_gate_membership(fcs.id, gate, gate_path=path)
+            gates[(*path[1:], gate)] = np.asarray(member, dtype=np.bool_)
+    return Sample(name=name, channels=channels, gates=gates)
+
+
+def _derived(formula: str, columns: dict[str, np.ndarray], length: int) -> np.ndarray:
+    """FlowJo writes parameters inside formulas as ``<Param name="CD3"/>``."""
+    text = re.sub(r"<Param\s+name\s*=\s*[\"'](.*?)[\"']\s*/?>(?:</Param>)?", r"[\1]", formula)
+    used = {name for name in re.findall(r"\[(.*?)\]", text) if name not in columns}
+    if used:
+        raise ValueError(f"It uses {', '.join(sorted(used))}, which the .fcs file does not have")
+    if not text.strip():
+        raise ValueError("It has no formula")
+    try:
+        # FlowJo's log and ln are base 10 and natural, and CytoMAP's log is natural.
+        text = re.sub(r"\blog\s*\(", "log10(", text)
+        return evaluate(re.sub(r"\bln\s*\(", "log(", text), columns, length)
+    except ValueError:
+        raise ValueError(f"CytoMAP cannot work out {formula!r}") from None
 
 
 def _with_positions(channels: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

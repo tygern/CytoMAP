@@ -8,35 +8,62 @@ from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.signal import fftconvolve
 from scipy.sparse import csr_array
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from cytomap.core.progress import Progress
 from cytomap.core.sample import AXES, GatePath, Neighbourhoods, Sample
+from cytomap.core.surfaces import alpha_shape, inside, usual_reach
 
 Compatibility = Literal["Corrected", "MATLAB fast", "MATLAB slow"]
 Floats = NDArray[np.float64]
 
 BATCH = 2000
+MOST_ROWS = 5_000_000
 THREADS = min(8, process_cpu_count() or 1)
 
 
+def thickness_of(sample: Sample) -> float:
+    low, high = _extent(sample)
+    return float(high[2] - low[2])
+
+
 def raster_scan(
-    sample: Sample, radius: float, progress: Progress, mode: Compatibility = "Corrected"
+    sample: Sample,
+    radius: float,
+    progress: Progress,
+    mode: Compatibility = "Corrected",
+    spheres: bool | None = None,
 ) -> Neighbourhoods:
-    """Neighbourhoods on a regular grid, half a radius apart."""
+    """Neighbourhoods on a regular grid, half a radius apart.
+
+    They are ``spheres``, or else columns through the whole thickness. By default, spheres are used
+    if the tissue is at least as thick as the radius.
+    """
     _check_radius(radius)
-    low, high = (_round(edge) for edge in _extent(sample))
+    low, high = _extent(sample)
+    if mode != "Corrected":
+        low, high = _round(low), _round(high)
     thickness = high[2] - low[2]
+    spheres = bool(thickness >= radius) if spheres is None else spheres and thickness > 0
     step = radius / 2
+    levels = (high - low) / step + 1
+    if not spheres:
+        levels[2] = 1
+    if (rows := float(np.prod(np.floor(levels)))) > MOST_ROWS:
+        raise ValueError(
+            f"A radius of {radius:g} would make {rows:,.0f} neighbourhoods in {sample.name}. "
+            "Use a larger radius, in the same units as the cell positions"
+        )
     x, y = (np.arange(low[i], high[i] + step * 1e-9, step) for i in (0, 1))
-    if thickness >= radius:
+    if spheres:
         z = np.arange(low[2], high[2] + step * 1e-9, step)
     else:
         z = np.array([low[2] + thickness / 2])
     grid = np.meshgrid(x, y, z, indexing="ij")
     centres = np.column_stack([axis.ravel() for axis in grid])
-    return _scan(sample, centres, radius, thickness, progress, mode)
+    return _scan(sample, centres, radius, thickness, progress, mode, spheres)
 
 
 def cell_centred(
@@ -45,26 +72,87 @@ def cell_centred(
     radius: float,
     progress: Progress,
     mode: Compatibility = "Corrected",
+    spheres: bool | None = None,
 ) -> Neighbourhoods:
     """One neighbourhood around every cell in any of ``gates``, or every cell if there are none."""
     _check_radius(radius)
     chosen = np.ones(len(sample), dtype=np.bool_)
     if gates:
         chosen = np.any([sample.gates[gate] for gate in gates], axis=0)
+    chosen = chosen & np.isfinite(sample.positions()).all(axis=1)
     if not chosen.any():
         raise ValueError(f"{sample.name} has no cells of the chosen types")
-    low, high = _extent(sample)
-    return _scan(sample, sample.positions()[chosen], radius, high[2] - low[2], progress, mode)
+    thickness = thickness_of(sample)
+    spheres = bool(thickness >= radius) if spheres is None else spheres and thickness > 0
+    # MATLAB had only one way to do this, which was like its slow raster scan.
+    mode = "Corrected" if mode == "Corrected" else "MATLAB slow"
+    centres = sample.positions()[chosen]
+    return _scan(sample, centres, radius, thickness, progress, mode, spheres)
 
 
 def effective_size(sample: Sample, hoods: Neighbourhoods, progress: Progress) -> Floats:
-    """Area or volume of the convex hull of each neighbourhood's cells.
+    """Area or volume of the part of each neighbourhood that is inside the tissue."""
+    if hoods.effective_size is None:
+        work = _hull_sizes if hoods.averaged else _sizes_in_tissue
+        hoods.effective_size = work(sample, hoods, progress)
+    return hoods.effective_size
 
-    This is the part of the neighbourhood inside the tissue, so it corrects for tissue edges.
-    """
-    if hoods.effective_size is not None:
-        return hoods.effective_size
+
+def _sizes_in_tissue(sample: Sample, hoods: Neighbourhoods, progress: Progress) -> Floats:
+    """Draw the tissue as a picture, then add up the pixels in each neighbourhood."""
+    cells = sample.positions()
+    cells = cells[np.isfinite(cells).all(axis=1)]
+    radius, centres = hoods.radius, hoods.positions()
+    whole = np.full(len(centres), hoods.size)
+    try:
+        outline = alpha_shape(cells[:, :2], max(usual_reach(cells[:, :2]), radius / 2))
+    except ValueError:  # Too few cells to have an outline.
+        return whole
+    low = np.minimum(cells[:, :2].min(axis=0), centres[:, :2].min(axis=0)) - radius
+    high = np.maximum(cells[:, :2].max(axis=0), centres[:, :2].max(axis=0)) + radius
+    pixel = max(radius / 16, float(np.sqrt((high - low).prod() / 6e6)))
+    across, up = (np.arange(low[i], high[i] + pixel, pixel) for i in (0, 1))
+    grid = np.column_stack([axis.ravel() for axis in np.meshgrid(across, up, indexing="ij")])
+    progress(0, f"Finding the edge of the tissue in {sample.name}")
+    tissue = inside(outline, grid).reshape(len(across), len(up)).astype(np.float64)
+    reach = np.arange(-np.ceil(radius / pixel), np.ceil(radius / pixel) + 1) * pixel
+    away = np.hypot.outer(reach, reach)
+    column = np.rint((centres[:, :2] - low) / pixel).astype(np.intp)
+
+    bottom, top = cells[:, 2].min(), cells[:, 2].max()
+    if hoods.dimensions == 2:
+        levels, level = np.array([0.0]), np.zeros(len(centres), dtype=np.intp)
+    else:
+        # Neighbourhoods at nearly the same depth are cut off by the faces of the section alike.
+        found = np.unique(centres[:, 2])
+        levels = found if len(found) <= 24 else np.linspace(bottom, top, 24)
+        level = np.abs(centres[:, 2][:, None] - levels).argmin(axis=1)
+    sizes = np.empty(len(centres))
+    for i, depth in enumerate(levels):
+        progress(i / len(levels), f"Measuring neighbourhoods inside {sample.name}")
+        if hoods.dimensions == 2:
+            height = (away < radius).astype(np.float64)
+        else:
+            half = np.sqrt(np.maximum(radius**2 - away**2, 0))
+            height = np.minimum(depth + half, top) - np.maximum(depth - half, bottom)
+            height = np.where(half > 0, np.maximum(height, 0), 0)
+        # Compare with a whole neighbourhood drawn the same way, so that pixels do not matter.
+        full = (
+            height.sum()
+            if hoods.dimensions == 2
+            else 2 * np.sqrt(np.maximum(radius**2 - away**2, 0)).sum()
+        )
+        covered = fftconvolve(tissue, height, mode="same") / full
+        rows = level == i
+        sizes[rows] = covered[column[rows, 0], column[rows, 1]]
+    # A stray cell just outside the outline still has some tissue around it.
+    return np.clip(sizes, 0.05, 1) * hoods.size
+
+
+def _hull_sizes(sample: Sample, hoods: Neighbourhoods, progress: Progress) -> Floats:
+    """The hull of the cells in each neighbourhood, as MATLAB used. Too small if they are few."""
     cells, centres = sample.positions(), hoods.positions()
+    cells = cells[np.isfinite(cells).all(axis=1)]
     tree = cKDTree(cells[:, : hoods.dimensions])
     points = cells[:, :2] if hoods.flat else cells
     scale = 1000 ** points.shape[1]
@@ -74,10 +162,9 @@ def effective_size(sample: Sample, hoods: Neighbourhoods, progress: Progress) ->
         return np.array([_hull(points[members], hoods.size * scale) for members in found]) / scale
 
     batches = np.array_split(np.arange(len(centres)), max(1, len(centres) // 500))
-    hoods.effective_size = np.concatenate(
+    return np.concatenate(
         _in_threads(measure, batches, progress, "Measuring neighbourhoods inside the tissue")
     )
-    return hoods.effective_size
 
 
 def fill_missing(
@@ -118,9 +205,9 @@ def _scan(
     thickness: float,
     progress: Progress,
     mode: Compatibility,
+    spheres: bool,
 ) -> Neighbourhoods:
-    # Neighbourhoods in thin tissue are columns through its whole thickness.
-    dimensions: Literal[2, 3] = 3 if thickness >= radius else 2
+    dimensions: Literal[2, 3] = 3 if spheres else 2
     if thickness == 0:
         size = np.pi * radius**2 / 1000**2
     elif dimensions == 2:

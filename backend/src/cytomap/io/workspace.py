@@ -7,13 +7,16 @@ columns have neutral names, and the manifest maps them to channels, gates and la
 import io
 import json
 import os
-import tempfile
+import secrets
+import shutil
+import time
 import zipfile
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field, fields
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import numpy as np
 import pyarrow as pa
@@ -21,9 +24,12 @@ import pyarrow.parquet as pq
 
 from cytomap.core.model import Model
 from cytomap.core.sample import Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
+from cytomap.io.problems import explain
 
 SUFFIX = ".cytomap"
 FORMAT_VERSION = 1
+BUSY_FILES = os.name == "nt"
+"""Virus scanners and synced folders on Windows can hold a file for a moment."""
 SURFACE_FIELDS = (
     "size",
     "edge",
@@ -51,44 +57,97 @@ def save(
     drawings: dict[str, Drawing] | None = None,
 ) -> None:
     """Write the workspace, leaving any existing file untouched if something goes wrong."""
-    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
+    if not path.parent.is_dir():
+        raise ValueError(f"The folder {path.parent.name} no longer exists")
+    # Save through a shortcut to the real file, rather than replacing the shortcut.
+    target = path.resolve()
+    temporary = target.with_name(f".{target.stem[:100]}-{secrets.token_hex(4)}.tmp")
     try:
-        # Parquet compresses its own data, so the archive does not need to.
-        with os.fdopen(handle, "wb") as file, zipfile.ZipFile(file, "w") as archive:
-            manifest = {
-                "format_version": FORMAT_VERSION,
-                "cytomap_version": version("cytomap"),
-                "samples": [
-                    _save_sample(archive, f"samples/{i}", sample)
-                    for i, sample in enumerate(samples)
-                ],
-                "models": [
-                    _save_model(archive, f"models/{i}", model)
-                    for i, model in enumerate((models or {}).values())
-                ],
-                "drawings": {name: asdict(d) for name, d in (drawings or {}).items()},
-            }
-            archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
+        # Unlike tempfile, this lets other people read the file if they can read the user's others.
+        with temporary.open("xb") as file:
+            _write(file, samples, models or {}, drawings or {})
+            file.flush()
+            # Otherwise a power cut could leave an empty file in place of the old one.
+            os.fsync(file.fileno())
+        if target.exists():
+            with suppress(OSError):
+                shutil.copymode(target, temporary)
+        _replace(temporary, target)
+    except BaseException as error:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        if isinstance(error, OSError):
+            reason = explain(error, path.parent.name)
+            raise ValueError(f"{path.name} could not be saved. {reason}") from error
         raise
 
 
+def _replace(temporary: Path, target: Path) -> None:
+    for wait in (0.1, 0.2, 0.4, 0.8, 1.6):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if not BUSY_FILES:
+                raise
+            time.sleep(wait)
+    os.replace(temporary, target)
+
+
+def _write(
+    file: IO[bytes],
+    samples: Sequence[Sample],
+    models: dict[str, Model],
+    drawings: dict[str, Drawing],
+) -> None:
+    # Parquet compresses its own data, so the archive does not need to.
+    with zipfile.ZipFile(file, "w") as archive:
+        manifest = {
+            "format_version": FORMAT_VERSION,
+            "cytomap_version": version("cytomap"),
+            "samples": [
+                _save_sample(archive, f"samples/{i}", sample) for i, sample in enumerate(samples)
+            ],
+            "models": [
+                _save_model(archive, f"models/{i}", model)
+                for i, model in enumerate(models.values())
+            ],
+            "drawings": {name: asdict(d) for name, d in drawings.items()},
+        }
+        archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+
+
 def load(path: Path) -> Contents:
+    newer = False
     try:
         with zipfile.ZipFile(path) as archive:
             manifest = json.loads(archive.read("manifest.json"))
-            if manifest["format_version"] > FORMAT_VERSION:
-                raise ValueError(f"{path.name} was saved by a newer version of CytoMAP")
+            newer = manifest["format_version"] > FORMAT_VERSION
+            if newer:
+                raise ValueError("Unknown format")
             models = [_load_model(archive, entry) for entry in manifest.get("models", [])]
             return Contents(
                 samples=[_load_sample(archive, entry) for entry in manifest["samples"]],
                 models={model.name: model for model in models},
-                drawings={k: Drawing(**d) for k, d in manifest.get("drawings", {}).items()},
+                drawings={
+                    name: Drawing(**_known(Drawing, drawing))
+                    for name, drawing in manifest.get("drawings", {}).items()
+                },
             )
-    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError, pa.ArrowException) as error:
+    except MemoryError:
+        raise
+    except Exception as error:  # Damaged files can fail in any way at all.
+        if isinstance(error, OSError) and error.errno:
+            raise
+        if newer:
+            raise ValueError(f"{path.name} was saved by a newer version of CytoMAP") from error
         raise ValueError(f"{path.name} is damaged or is not a CytoMAP workspace") from error
+
+
+def _known(kind: type, entry: dict[str, Any]) -> dict[str, Any]:
+    """Without details that this version has no use for."""
+    names = {f.name for f in fields(kind)}
+    return {key: value for key, value in entry.items() if key in names}
 
 
 def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[str, Any]:
@@ -217,10 +276,10 @@ def _save_model(archive: zipfile.ZipFile, place: str, model: Model) -> dict[str,
 
 
 def _load_model(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Model:
-    model = Model(**entry)
-    if entry["centres"] is not None:
+    model = Model(**_known(Model, entry))
+    if entry.get("centres") is not None:
         model.centres = _load_array(archive, entry["centres"])
-    if entry["mixture"] is not None:
+    if entry.get("mixture") is not None:
         model.mixture = {k: _load_array(archive, v) for k, v in entry["mixture"].items()}
     return model
 

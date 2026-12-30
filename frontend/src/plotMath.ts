@@ -53,8 +53,10 @@ export function makeScales(
 ): Scale[] {
   const ends = axes.map(({ columns, settings }) => {
     const [low, high] = range(columns, settings.log)
-    const from = scaled(settings.low ?? low, settings.log)
-    const to = scaled(settings.high ?? high, settings.log)
+    // A log scale cannot start at zero, so leave out limits that it cannot use.
+    const usable = (limit: number | null) => (limit !== null && (!settings.log || limit > 0) ? limit : null)
+    const from = scaled(usable(settings.low) ?? low, settings.log)
+    const to = scaled(usable(settings.high) ?? high, settings.log)
     return Number.isFinite(from) && Number.isFinite(to) && to > from ? [from, to] : [0, 1]
   })
   const widest = Math.max(...ends.map(([low, high]) => high - low))
@@ -64,9 +66,26 @@ export function makeScales(
   })
 }
 
-const power = (value: number) =>
-  Math.abs(value) >= 1e5 || (value !== 0 && Math.abs(value) < 1e-3)
-    ? value.toExponential(0) : String(Number(value.toPrecision(4)))
+/** Enough digits to tell a label from its neighbours, which are `step` away. */
+function label(value: number, step: number): string {
+  if (value === 0) return '0'
+  const places = Math.floor(Math.log10(step) + 1e-9)
+  const digits = Math.max(0, Math.floor(Math.log10(Math.abs(value)) + 1e-9) - places)
+  return Math.abs(value) >= 1e6 || step < 1e-4
+    ? value.toExponential(Math.min(digits, 12)) : value.toFixed(Math.max(0, -places))
+}
+
+function evenly(low: number, high: number, count: number) {
+  const rough = (high - low) / count
+  const magnitude = 10 ** Math.floor(Math.log10(rough))
+  const ratio = rough / magnitude
+  const step = (ratio < 1.5 ? 1 : ratio < 3.5 ? 2 : ratio < 7.5 ? 5 : 10) * magnitude
+  const found = []
+  for (let i = Math.ceil(low / step - 1e-6); i <= high / step + 1e-6; i++) {
+    found.push({ value: i * step, label: label(i * step, step) })
+  }
+  return found
+}
 
 /** Round values to label, between two positions on the plot. */
 export function ticks(scale: Scale, from: number, to: number, count = 6) {
@@ -76,18 +95,32 @@ export function ticks(scale: Scale, from: number, to: number, count = 6) {
     return low + (at / size) * (high - low)
   })
   const [low, high] = [Math.min(...ends), Math.max(...ends)]
-  const { log } = scale.settings
-  const rough = (high - low) / count
-  const magnitude = 10 ** Math.floor(Math.log10(rough))
-  const ratio = rough / magnitude
-  let step = (ratio < 1.5 ? 1 : ratio < 3.5 ? 2 : ratio < 7.5 ? 5 : 10) * magnitude
-  if (log) step = Math.max(1, Math.round(step))
-  const found = []
-  for (let value = Math.ceil(low / step) * step; value <= high + step * 1e-6; value += step) {
-    const real = log ? 10 ** value : Math.abs(value) < step * 1e-6 ? 0 : value
-    found.push({ at: toPlot(scale, real), label: power(real) })
+  if (!(high > low)) return []
+  let found: { value: number; label: string }[] = []
+  if (!scale.settings.log) found = evenly(low, high, count)
+  else if (high - low < 1) found = evenly(10 ** low, 10 ** high, count).filter((t) => t.value > 0)
+  else {
+    // Label 1, 2 and 5 in each power of ten, or fewer when there are many powers.
+    const step = Math.max(1, Math.ceil((high - low) / 8))
+    for (let p = Math.floor(low / step) * step; p <= high; p += step) {
+      for (const lead of high - low < 3 ? [1, 2, 5] : [1]) {
+        const value = lead * 10 ** p
+        if (value >= 10 ** low * 0.9999 && value <= 10 ** high * 1.0001) found.push({ value, label: label(value, 10 ** p) })
+      }
+    }
   }
-  return found
+  return found.map((t) => ({ at: toPlot(scale, t.value), label: t.label }))
+}
+
+/** Whether a position is inside an outline. */
+export function insideOutline(x: number, y: number, outline: [number, number][]): boolean {
+  let inside = false
+  for (let i = 0, j = outline.length - 1; i < outline.length; j = i++) {
+    const [ax, ay] = outline[i]
+    const [bx, by] = outline[j]
+    if ((ay > y) !== (by > y) && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) inside = !inside
+  }
+  return inside
 }
 
 type Rgb = [number, number, number]
@@ -100,11 +133,26 @@ export const COLOUR_MAPS: Record<string, string[]> = {
   'Blue to red': ['#053061', '#2166ac', '#92c5de', '#e8e8e8', '#f4a582', '#b2182b', '#67001f'],
   'Pale to red': ['#f1dfd6', '#f4a582', '#d6604d', '#b2182b', '#67001f'],
   Heat: ['#3b0000', '#c00000', '#ff6a00', '#ffc400', '#fff3a0'],
+  Autumn: ['#ff0000', '#ffff00'],
+  HSV: ['#ff0000', '#ffff00', '#00ff00', '#00ffff', '#0000ff', '#ff00ff', '#ff0000'],
+  Prism: ['#ff0000', '#ff8000', '#ffff00', '#00ff00', '#0000ff', '#aa00ff', '#ff0000', '#ff8000', '#ffff00', '#00ff00', '#0000ff', '#aa00ff'],
   Bone: ['#101018', '#50506c', '#8fa7a7', '#d8e8e8'],
 }
-export const SERIES = [
+const SERIES = [
   '#0072b2', '#d55e00', '#009e73', '#cc79a7', '#e69f00', '#56b4e9', '#7a5195', '#8c564b', '#5a7d2a', '#444444',
+  '#e6194b', '#3cb44b', '#4363d8', '#f032e6', '#9a6324', '#808000', '#000075', '#469990', '#fabed4', '#aaffc3',
 ]
+/** A different colour for each series. After the chosen ones, step around the colour wheel. */
+export function seriesColour(i: number): string {
+  if (i < SERIES.length) return SERIES[i]
+  const [hue, light] = [(i * 137.5) % 360, [0.35, 0.5, 0.65][i % 3]]
+  const part = (n: number) => {
+    const k = (n + hue / 30) % 12
+    const value = light - 0.7 * Math.min(light, 1 - light) * Math.max(-1, Math.min(k - 3, 9 - k, 1))
+    return Math.round(255 * value).toString(16).padStart(2, '0')
+  }
+  return `#${part(0)}${part(8)}${part(4)}`
+}
 export const gradient = (map: string) => `linear-gradient(to top, ${COLOUR_MAPS[map].join(', ')})`
 
 export function colourByValue(
@@ -138,11 +186,12 @@ export function colourByValue(
   return colours
 }
 
-export function colourByRegion(values: Float32Array, model: Model, opacity: number): Uint8Array {
+export function colourByRegion(values: Float32Array, model: Model, opacity: number, none: string): Uint8Array {
+  const outside = hex(none)
   const known = model.colours.map(hex)
   const colours = new Uint8Array(values.length * 4)
   for (let i = 0; i < values.length; i++) {
-    const [r, g, b] = known[values[i] - 1] ?? [200, 200, 200]
+    const [r, g, b] = known[values[i] - 1] ?? outside
     colours[4 * i] = r
     colours[4 * i + 1] = g
     colours[4 * i + 2] = b
@@ -153,3 +202,36 @@ export function colourByRegion(values: Float32Array, model: Model, opacity: numb
 
 export const rgba = (colour: string, opacity: number): [number, number, number, number] =>
   [...hex(colour), opacity]
+
+/** How many points fall in each of `bars` equal steps along the plot. */
+export function countAlong(places: Float32Array, size: number, bars: number): Float32Array {
+  const counts = new Float32Array(bars)
+  for (const place of places) {
+    if (place >= 0 && place <= size) counts[Math.min(bars - 1, Math.floor((place / size) * bars))]++
+  }
+  return counts
+}
+
+const STEPS = 200
+/** The average of `values` along the plot, smoothed over a `width` between 0 and 1. Blank where there are too
+ * few points nearby to say. */
+export function averageAlong(places: Float32Array, values: Float32Array, size: number, width: number): Float32Array {
+  const [sums, counts] = [new Float64Array(STEPS), new Float64Array(STEPS)]
+  for (let i = 0; i < places.length; i++) {
+    if (!(places[i] >= 0 && places[i] <= size) || !Number.isFinite(values[i])) continue
+    const step = Math.min(STEPS - 1, Math.floor((places[i] / size) * STEPS))
+    sums[step] += values[i]
+    counts[step]++
+  }
+  const spread = Math.max(width * STEPS, 0.5)
+  return Float32Array.from(sums, (_, at) => {
+    let [sum, count, near] = [0, 0, 0]
+    for (let i = Math.max(0, Math.ceil(at - 3 * spread)); i <= Math.min(STEPS - 1, at + 3 * spread); i++) {
+      const weight = Math.exp(-0.5 * ((i - at) / spread) ** 2)
+      sum += weight * sums[i]
+      count += weight * counts[i]
+      if (Math.abs(i - at) <= spread) near += counts[i]
+    }
+    return near ? sum / count : Number.NaN
+  })
+}

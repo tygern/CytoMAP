@@ -5,10 +5,11 @@ import sys
 from pathlib import Path
 
 from cytomap.api.models import FileEntry, FolderListing
+from cytomap.io.csv_import import SUFFIXES
 from cytomap.io.workspace import SUFFIX
 
 KINDS = {
-    ".csv": "csv",
+    **dict.fromkeys((*SUFFIXES, ".txt"), "csv"),
     ".wsp": "flowjo",
     SUFFIX: "workspace",
     **dict.fromkeys((".ims", ".png", ".jpg", ".jpeg", ".tif", ".tiff"), "image"),
@@ -26,7 +27,7 @@ def list_folder(path: str | None) -> FolderListing:
     entries = []
     with os.scandir(folder) as found:
         for item in found:
-            if item.name.startswith("."):
+            if item.name.startswith((".", "~$")):  # Hidden, or Excel's own.
                 continue
             try:
                 kind = "folder" if item.is_dir() else KINDS.get(Path(item.name).suffix.lower())

@@ -11,6 +11,7 @@ import joblib
 
 from cytomap.analyses.base import Result
 from cytomap.core.progress import Cancelled, Progress
+from cytomap.io.problems import explain
 
 log = logging.getLogger(__name__)
 KEPT = 50
@@ -78,7 +79,10 @@ class Jobs:
             job.message = str(error)
         except MemoryError:
             job.message = "This computer ran out of memory. Try fewer samples or a smaller radius"
-        except Exception as error:
+        except OSError as error:
+            log.exception("%s failed", job.title)
+            job.message = explain(error)
+        except BaseException as error:  # An extension may even try to quit CytoMAP.
             log.exception("%s failed", job.title)
             job.message = f"Something went wrong: {type(error).__name__}: {error}"
         finally:

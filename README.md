@@ -46,6 +46,7 @@ cd backend && uv run ruff check && uv run mypy && uv run pytest
 npm --prefix frontend run lint
 node frontend/e2e/workflow.mjs             # import, gate, analyse, save and reopen in Chrome
 node frontend/e2e/explore.mjs              # every part of the plot
+node frontend/e2e/truth.mjs                # plots show what the data says, and work is not lost
 node frontend/e2e/plot.mjs                 # speed with 1,000,000 cells
 node frontend/e2e/analyses.mjs WORKSPACE   # run every analysis from its form
 ```

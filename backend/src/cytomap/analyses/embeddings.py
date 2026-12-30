@@ -20,8 +20,11 @@ from cytomap.analyses.base import (
     when,
 )
 from cytomap.analyses.common import NormalisePer, features
+from cytomap.analyses.spatial import note_detached
 from cytomap.core import embedding
+from cytomap.core.editing import set_channel
 from cytomap.core.prepare import IntensityNormalisation, Normalisation
+from cytomap.core.sample import Sample
 
 Method = Literal[
     "UMAP",
@@ -83,9 +86,20 @@ class EmbeddingOptions(Options):
         int, Field(ge=0, le=500, title="Steps", json_schema_extra=when(method="PHATE"))
     ] = 0
     """How far to spread along the data. 0 chooses automatically."""
+    compare: Annotated[
+        Literal["Logarithm", "Square root"],
+        Field(title="Compare the spread by", json_schema_extra=when(method="PHATE")),
+    ] = "Logarithm"
+    """The square root, which is MATLAB's gamma of 0, gives distant rows less influence."""
     states: Annotated[
         int, Field(ge=1, le=50, title="States", json_schema_extra=when(method="TSCAN"))
     ] = 2
+    shape: Annotated[
+        Literal["diag", "full", "tied", "spherical"],
+        Field(title="Shape of each state", json_schema_extra=when(method="TSCAN")),
+    ] = "diag"
+    """diag: stretched along the components. full: stretched in any direction. tied: all states have
+    the same shape. spherical: round."""
     limit: Annotated[int, Field(ge=100, title="Most rows to use")] = 20_000
     """A random selection is used if there are more. The rest are left blank."""
     seed: Annotated[int, Field(ge=0, title="Random seed")] = 0
@@ -140,7 +154,12 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
             )
         case "PHATE":
             placed = embedding.phate(
-                chosen, options.neighbours, options.decay, options.steps or None, options.seed
+                chosen,
+                options.neighbours,
+                options.decay,
+                options.steps or None,
+                options.seed,
+                options.compare == "Square root",
             )
         case "Principal components":
             scores, loadings, share = embedding.pca(chosen)
@@ -156,7 +175,7 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
                 ),
             ]
         case "TSCAN":
-            placed, states = embedding.tscan(chosen, options.states, options.seed)
+            placed, states = embedding.tscan(chosen, options.states, options.seed, options.shape)
         case _:
             hessian = options.method.startswith("Hessian")
             placed = embedding.lle(chosen, options.neighbours, hessian, options.seed)
@@ -170,7 +189,11 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
         for axis in (0, 1):
             column = np.full(len(table), np.nan)
             column[data.row_in_sample[own]] = full[own, axis]
-            table.channels[f"{name} {axis + 1}"] = column
+            channel = f"{name} {axis + 1}"
+            if isinstance(table, Sample):
+                note_detached(result, table, channel, set_channel(table, channel, column))
+            else:
+                table.channels[channel] = column
     few = plots.thin(len(placed), 10_000)
     owner = data.sample_of_row[rows]
     traces: list[dict[str, object]] = []

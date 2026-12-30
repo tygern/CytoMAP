@@ -1,36 +1,15 @@
-"""Work out new channels from formulas such as ``[CD4] / ([CD8] + 1)``, without running code."""
+"""Work out new channels from formulas such as ``[CD4] / ([CD8] + 1)``, without running code.
 
-import ast
-import operator
+Operations happen in MATLAB's order: powers, signs and ``~``, ``* /``, ``+ -``, comparisons, ``&``
+and then ``|``.
+"""
+
 import re
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 
-_BINARY: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: np.divide,
-    ast.Pow: np.power,
-    ast.BitAnd: np.logical_and,
-    ast.BitOr: np.logical_or,
-}
-_COMPARE: dict[type[ast.cmpop], Callable[[Any, Any], Any]] = {
-    ast.Eq: np.equal,
-    ast.NotEq: np.not_equal,
-    ast.Lt: np.less,
-    ast.LtE: np.less_equal,
-    ast.Gt: np.greater,
-    ast.GtE: np.greater_equal,
-}
-_UNARY: dict[type[ast.unaryop], Callable[[Any], Any]] = {
-    ast.USub: operator.neg,
-    ast.UAdd: lambda value: value,
-    ast.Invert: np.logical_not,
-    ast.Not: np.logical_not,
-}
 _EACH: dict[str, Callable[..., Any]] = {
     "abs": np.abs,
     "sqrt": np.sqrt,
@@ -38,7 +17,7 @@ _EACH: dict[str, Callable[..., Any]] = {
     "log": np.log,
     "log2": np.log2,
     "log10": np.log10,
-    "round": np.round,
+    "round": lambda values: np.copysign(np.floor(np.abs(values) + 0.5), values),
     "floor": np.floor,
     "ceil": np.ceil,
 }
@@ -50,60 +29,174 @@ _SUMMARY: dict[str, Callable[..., Any]] = {
     "std": lambda values: np.nanstd(values, ddof=1),
     "sum": np.nansum,
 }
-_PAIR = {"min": np.minimum, "max": np.maximum}
+_PAIR: dict[str, Callable[..., Any]] = {"min": np.minimum, "max": np.maximum}
 FUNCTIONS = [*_EACH, *_SUMMARY]
+
+_LEVELS: list[dict[str, Callable[[Any, Any], Any]]] = [
+    {"|": np.logical_or},
+    {"&": np.logical_and},
+    {
+        "==": np.equal,
+        "!=": np.not_equal,
+        "<": np.less,
+        "<=": np.less_equal,
+        ">": np.greater,
+        ">=": np.greater_equal,
+    },
+    {"+": np.add, "-": np.subtract},
+    {"*": np.multiply, "/": np.divide},
+]
+"""Loosest first. Each level works from left to right."""
+_COMPARISONS = 2
+_SPELLINGS = {
+    "||": "|",
+    "&&": "&",
+    "~=": "!=",
+    ".*": "*",
+    "./": "/",
+    ".^": "^",
+    "**": "^",
+    "!": "~",
+}
+_TOKEN = re.compile(
+    r"\s*(?:(?P<number>(?:\d+(?:\.(?![*/^])\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|(?P<word>[A-Za-z_]\w*)"
+    r"|(?P<sign>\|\||&&|~=|!=|==|<=|>=|\*\*|\.\*|\./|\.\^|[-+*/^<>&|~!(),]))"
+)
+UNREADABLE = (
+    "The equation could not be read. Put channel names in square brackets, such as [CD4] / 2"
+)
 
 
 def names_in(equation: str) -> list[str]:
-    return list(dict.fromkeys(re.findall(r"\[([^\]]+)\]", equation)))
+    """Names in square brackets. They may hold brackets themselves, such as [Area [µm²]]."""
+    return list(dict.fromkeys(value for kind, value in _pieces(equation) if kind == "name"))
 
 
 def evaluate(equation: str, columns: dict[str, np.ndarray], length: int) -> np.ndarray:
     """``columns`` must hold everything in ``names_in(equation)``."""
-    names = names_in(equation)
-    text = equation
-    for i, name in enumerate(names):
-        text = text.replace(f"[{name}]", f" column_{i} ")
-    # MATLAB's spellings are accepted too.
-    for old, new in ((".*", "*"), ("./", "/"), (".^", "^"), ("^", "**"), ("~=", "!=")):
-        text = text.replace(old, new)
-    if len(text) > 2000:
+    if len(equation) > 2000:
         raise ValueError("The equation is too long")
     try:
-        tree = ast.parse(text.strip(), mode="eval")
         with np.errstate(all="ignore"):
-            result = _value(tree.body, {f"column_{i}": columns[n] for i, n in enumerate(names)})
-    except (SyntaxError, RecursionError):
-        raise ValueError(
-            "The equation could not be read. Put channel names in square brackets, such as "
-            "[CD4] / 2"
-        ) from None
-    except (OverflowError, ZeroDivisionError) as error:
-        raise ValueError(f"The equation could not be worked out: {error}") from None
+            result = _Reader(_pieces(equation), columns).read()
+    except RecursionError:
+        raise ValueError(UNREADABLE) from None
     return np.broadcast_to(np.asarray(result, dtype=np.float64), length).copy()
 
 
-def _value(node: ast.expr, columns: dict[str, np.ndarray]) -> Any:
-    match node:
-        case ast.Constant(value=bool() | int() | float() as value):
-            return float(value)
-        case ast.Name(id=name) if name in columns:
-            return columns[name]
-        case ast.Name(id=name):
-            raise ValueError(f"Put channel names in square brackets: [{name}]")
-        case ast.UnaryOp(op=op, operand=operand) if type(op) in _UNARY:
-            return _UNARY[type(op)](_value(operand, columns))
-        case ast.BinOp(left=left, op=op, right=right) if type(op) in _BINARY:
-            return _BINARY[type(op)](_value(left, columns), _value(right, columns))
-        case ast.Compare(left=left, ops=[op], comparators=[right]) if type(op) in _COMPARE:
-            return _COMPARE[type(op)](_value(left, columns), _value(right, columns))
-        case ast.Call(func=ast.Name(id=name), args=args, keywords=[]):
-            values = [_value(argument, columns) for argument in args]
-            if len(values) == 1 and name in _EACH:
-                return _EACH[name](values[0])
-            if len(values) == 1 and name in _SUMMARY:
-                return _SUMMARY[name](values[0])
-            if len(values) == 2 and name in _PAIR:
-                return _PAIR[name](*values)
-            raise ValueError(f"{name}(…) is not available. Use {', '.join(FUNCTIONS)}")
-    raise ValueError("The equation can only use numbers, channels, + - * / ^ and comparisons")
+def _pieces(equation: str) -> list[tuple[str, str]]:
+    pieces = []
+    at = 0
+    text = equation.rstrip()
+    while at < len(text):
+        if text[at].isspace():
+            at += 1
+            continue
+        if text[at] == "[":
+            depth, end = 0, at
+            while end < len(text):
+                depth += {"[": 1, "]": -1}.get(text[end], 0)
+                end += 1
+                if depth == 0:
+                    break
+            if depth:
+                raise ValueError("A square bracket is not closed")
+            pieces.append(("name", text[at + 1 : end - 1]))
+            at = end
+            continue
+        found = _TOKEN.match(text, at)
+        if not found:
+            raise ValueError(UNREADABLE)
+        kind = str(found.lastgroup)
+        value = found[kind]
+        pieces.append((kind, _SPELLINGS.get(value, value) if kind == "sign" else value))
+        at = found.end()
+    return pieces
+
+
+class _Reader:
+    def __init__(self, pieces: list[tuple[str, str]], columns: dict[str, np.ndarray]) -> None:
+        self.pieces, self.columns, self.at = pieces, columns, 0
+
+    def read(self) -> Any:
+        value = self.level(0)
+        if self.at < len(self.pieces):
+            raise ValueError(UNREADABLE)
+        return value
+
+    def sign(self) -> str:
+        kind, value = self.pieces[self.at] if self.at < len(self.pieces) else ("", "")
+        return value if kind == "sign" else ""
+
+    def expect(self, sign: str) -> None:
+        if self.sign() != sign:
+            raise ValueError(UNREADABLE)
+        self.at += 1
+
+    def level(self, number: int) -> Any:
+        if number == len(_LEVELS):
+            return self.signed()
+        value = self.level(number + 1)
+        used = 0
+        while (sign := self.sign()) in _LEVELS[number]:
+            used += 1
+            if number == _COMPARISONS and used > 1:
+                raise ValueError("Join comparisons with &, such as [CD3] > 1 & [CD3] < 5")
+            self.at += 1
+            value = _LEVELS[number][sign](value, self.level(number + 1))
+        return value
+
+    def signed(self) -> Any:
+        sign = self.sign()
+        if sign and sign in "-+~":
+            self.at += 1
+            value = self.signed()
+            return np.logical_not(value) if sign == "~" else value * (-1.0 if sign == "-" else 1.0)
+        return self.power()
+
+    def power(self) -> Any:
+        value = self.atom()
+        while self.sign() == "^":
+            self.at += 1
+            direction = 1.0
+            while (sign := self.sign()) and sign in "-+":
+                direction = -direction if sign == "-" else direction
+                self.at += 1
+            value = np.power(np.asarray(value, dtype=np.float64), direction * self.atom())
+        return value
+
+    def atom(self) -> Any:
+        if self.at >= len(self.pieces):
+            raise ValueError(UNREADABLE)
+        kind, text = self.pieces[self.at]
+        self.at += 1
+        if kind == "number":
+            return np.float64(text)
+        if kind == "name":
+            return np.asarray(self.columns[text], dtype=np.float64)
+        if kind == "word":
+            if self.sign() != "(":
+                raise ValueError(f"Put channel names in square brackets: [{text}]")
+            return self.call(text)
+        if text != "(":
+            raise ValueError(UNREADABLE)
+        value = self.level(0)
+        self.expect(")")
+        return value
+
+    def call(self, name: str) -> Any:
+        self.expect("(")
+        values = [self.level(0)]
+        while self.sign() == ",":
+            self.at += 1
+            values.append(self.level(0))
+        self.expect(")")
+        if len(values) == 1 and name in _EACH:
+            return _EACH[name](values[0])
+        if len(values) == 1 and name in _SUMMARY:
+            if np.isnan(values[0]).all():
+                return np.float64("nan")
+            return _SUMMARY[name](values[0])
+        if len(values) == 2 and name in _PAIR:
+            return _PAIR[name](*values)
+        raise ValueError(f"{name}(…) is not available. Use {', '.join(FUNCTIONS)}")

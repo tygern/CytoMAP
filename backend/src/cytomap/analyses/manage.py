@@ -1,8 +1,9 @@
 """Edit cell types, channels and samples, and export tables."""
 
+import os
 import re
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -25,17 +26,19 @@ from cytomap.analyses.base import (
     analysis,
     widget,
 )
-from cytomap.analyses.common import members, new_name, numbers_in
+from cytomap.analyses.common import chosen_regions, members, new_name
 from cytomap.analyses.spatial import OptionalModel, add_cells
-from cytomap.core.editing import merge, subset
+from cytomap.core.editing import merge, set_channel, set_gate, subset
 from cytomap.core.equations import evaluate, names_in
 from cytomap.core.neighbourhoods import fill_missing
-from cytomap.core.sample import CELL_COUNT, Neighbourhoods, Sample
+from cytomap.core.sample import AXES, CELL_COUNT, GatePath, GateShape, Neighbourhoods, Sample, Table
 from cytomap.io.csv_import import read_cells
 
 TYPES = "Cell types and channels"
 SAMPLES = "Samples"
 EXPORT = "Export"
+TYPE_MARK, CHANNEL_MARK = " (cell type)", " (channel)"
+"""Added to names that a cell type and a channel share."""
 
 
 class MergeTypesOptions(Options):
@@ -68,7 +71,7 @@ def merge_types(context: Context, options: MergeTypesOptions) -> Result:
             if parent not in sample.gates:
                 raise ValueError(f"{sample.name} has no cell type called {options.inside}")
             found &= sample.gates[parent].astype(np.bool_)
-        sample.gates[path] = found
+        set_gate(sample, path, found)
         rows.append([sample.name, "/".join(path), int(found.sum())])
     return Result(
         tables=[DataTable("Cell types", ["Sample", "Cell type", "Cells"], rows)], changed=True
@@ -89,39 +92,84 @@ def equation(context: Context, options: EquationOptions) -> Result:
     """Work out a new channel from others. A cell type is 1 for its cells and 0 for the rest.
 
     Available functions are abs, sqrt, exp, log, log2, log10, round, floor, ceil, min, max, mean,
-    median, std and sum. In neighbourhoods, a cell type is its number of cells.
+    median, std and sum. If a cell type and a channel are both called CD3, write [CD3 (cell type)]
+    or [CD3 (channel)]. In neighbourhoods, a cell type is its number of cells and a channel is its
+    total, which [Cells per neighbourhood] turns into an average.
     """
     name = new_name(options.name, ())
+    if name in (*AXES, CELL_COUNT):
+        raise ValueError(f"{name} cannot be replaced, so choose another name")
     wanted = names_in(options.equation)
     made = []
+    notes = []
     for sample in context.choose(options.samples):
         table = sample.table(options.data)
         if name in table.channels and not options.replace:
-            raise ValueError(f"{sample.name} already has a channel called {name}")
-        if isinstance(table, Neighbourhoods):
-            paths = [p for p in sample.gates if "/".join(p) in wanted]
-            fill_missing(sample, table, paths, wanted, context.progress)
-        columns = {"/".join(p): v.astype(np.float64) for p, v in table.gates.items()}
-        columns |= {c: table.column(c) for c in table.column_names()}
-        if missing := [w for w in wanted if w not in columns]:
-            raise ValueError(f"{sample.name} has no channel or cell type called {missing[0]}")
+            raise ValueError(
+                f"{sample.name} already has a channel called {name}. "
+                "Choose another name, or tick Replace"
+            )
+        if name in table.labels or (table is not sample and name in sample.channels):
+            raise ValueError(f"{sample.name} already uses the name {name}. Choose another")
+        columns = {}
+        for item in wanted:
+            found = find_column(sample, table, item)
+            if isinstance(table, Neighbourhoods):
+                paths, names = ([found], []) if isinstance(found, tuple) else ([], [found])
+                fill_missing(sample, table, paths, names, context.progress)
+            columns[item] = (
+                table.gates[found].astype(np.float64)
+                if isinstance(found, tuple)
+                else table.column(found)
+            )
         made.append((sample, table, evaluate(options.equation, columns, len(table))))
     rows = []
     for sample, table, values in made:
-        table.channels[name] = values
-        if options.data == "cells":
-            for hoods in sample.neighbourhoods.values():
-                hoods.channels.pop(name, None)
+        if isinstance(table, Neighbourhoods):
+            table.channels[name] = values
+            # This is not a total, so it must not be divided by the number of cells.
+            table.measured[name] = np.ones(len(table), dtype=np.int64)
+        else:
+            notes += lost_outlines(sample, set_channel(sample, name, values))
         known = values[np.isfinite(values)]
         summary = [known.min(), np.median(known), known.max()] if len(known) else [None] * 3
         rows.append([sample.name, name, *summary, len(values) - len(known)])
     columns_shown = ["Sample", "Channel", "Lowest", "Median", "Highest", "Undefined"]
-    return Result(tables=[DataTable("New channel", columns_shown, rows)], changed=True)
+    return Result(tables=[DataTable("New channel", columns_shown, rows)], notes=notes, changed=True)
+
+
+def find_column(sample: Sample, table: Table, name: str) -> str | GatePath:
+    """The channel or cell type meant by a name in an equation."""
+    channels = {*sample.channels, *table.column_names()}
+    types = {"/".join(path): path for path in sample.gates}
+    if name in channels and name in types:
+        raise ValueError(
+            f"{sample.name} has both a channel and a cell type called {name}. "
+            f"Write [{name}{CHANNEL_MARK}] or [{name}{TYPE_MARK}]"
+        )
+    if name in channels:
+        return name
+    if name in types:
+        return types[name]
+    if (plain := name.removesuffix(TYPE_MARK)) != name and plain in types:
+        return types[plain]
+    if (plain := name.removesuffix(CHANNEL_MARK)) != name and plain in channels:
+        return plain
+    raise ValueError(f"{sample.name} has no channel or cell type called {name}")
+
+
+def lost_outlines(sample: Sample, gates: list[str]) -> list[str]:
+    if not gates:
+        return []
+    return [
+        f"{sample.name}: {', '.join(gates)} kept the same cells, but can no longer be adjusted, "
+        "because the values it was drawn on have changed"
+    ]
 
 
 class AddTypeOptions(Options):
     samples: SampleIds
-    file: Annotated[str, Field(title="CSV file", json_schema_extra=widget("csv_file"))]
+    file: Annotated[str, Field(title="CSV or Excel file", json_schema_extra=widget("csv_file"))]
     name: Annotated[str, Field(title="Name for the cell type")]
 
 
@@ -129,6 +177,7 @@ class AddTypeOptions(Options):
 def add_type(context: Context, options: AddTypeOptions) -> Result:
     """Mark the cells listed in a file as a cell type. Cells not already in the sample are added.
 
+    Adding cells clears the sample's neighbourhoods, which would no longer match.
     The file needs a column for every channel the sample was imported with, in the same units.
     """
     name = new_name(options.name, ())
@@ -146,18 +195,35 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     place = known.reset_index().merge(given, on=shared, how="inner")["index"].to_numpy()
     fresh = given.merge(known.drop_duplicates(), on=shared, how="left", indicator=True)
     fresh = fresh[fresh["_merge"] == "left_only"]
+    if unplaced := int(given[["X", "Y"]].isna().any(axis=1).sum()):
+        raise ValueError(f"{unplaced:,} cells in the file have no position")
     flags = np.zeros(len(sample), dtype=np.bool_)
     flags[place] = True
-    sample.gates[(name,)] = flags
-    if len(fresh):
-        add_cells(sample, {c: fresh[c].to_numpy(np.float64) for c in shared}, (name,))
+    set_gate(sample, (name,), flags)
+    cleared = bool(len(fresh) and sample.neighbourhoods)
     missing = [c for c in sample.channels if c not in shared]
+    if len(fresh):
+        added = {c: fresh[c].to_numpy(np.float64) for c in shared}
+        if "Z" in missing:
+            depths = np.unique(sample.channels["Z"])
+            if len(depths) != 1:
+                raise ValueError("The file has no Z positions, which this sample needs")
+            added["Z"] = np.full(len(fresh), depths[0])
+            missing.remove("Z")
+        add_cells(sample, added, (name,))
     result = Result(
         notes=[f"Marked {len(place):,} existing cells and added {len(fresh):,} new ones"],
         changed=True,
     )
     if len(fresh) and missing:
-        result.notes.append(f"New cells have 0 for {', '.join(missing)}, not found in the file")
+        result.notes.append(
+            f"New cells have no value for {', '.join(missing)}, not found in the file"
+        )
+    if cleared:
+        result.notes.append(
+            f"The neighbourhoods of {sample.name} were cleared, because it has new cells. "
+            "Make them again to use them"
+        )
     return result
 
 
@@ -177,13 +243,11 @@ def new_sample(context: Context, options: NewSampleOptions) -> Result:
     parts = [
         subset(s, members(s, options.cell_types), name) for s in context.choose(options.samples)
     ]
-    made, dropped = merge(parts, name) if len(parts) > 1 else (parts[0], [])
+    made, notes = merge(parts, name) if len(parts) > 1 else (parts[0], [])
     if not len(made):
         raise ValueError("There are no cells of these types")
     context.add_samples([made])
-    return Result(
-        notes=[f"Made {made.name} with {len(made):,} cells", *_left_out(dropped)], changed=True
-    )
+    return Result(notes=[f"Made {made.name} with {len(made):,} cells", *notes], changed=True)
 
 
 class MergeSamplesOptions(Options):
@@ -200,17 +264,76 @@ def merge_samples(context: Context, options: MergeSamplesOptions) -> Result:
     samples = context.choose(options.samples)
     if len(samples) < 2:
         raise ValueError("Choose at least two samples")
-    merged, dropped = merge(samples, new_name(options.name, ()))
+    merged, notes = merge(samples, new_name(options.name, ()))
     context.add_samples([merged])
-    return Result(
-        notes=[f"Made {merged.name} with {len(merged):,} cells", *_left_out(dropped)], changed=True
-    )
+    return Result(notes=[f"Made {merged.name} with {len(merged):,} cells", *notes], changed=True)
 
 
-def _left_out(channels: list[str]) -> list[str]:
-    if not channels:
-        return []
-    return [f"Left out channels that some samples do not have: {', '.join(channels)}"]
+class MoveOptions(Options):
+    samples: SampleIds
+    angle: Annotated[float, Field(ge=-360, le=360, title="Turn anticlockwise by")] = 0
+    """In degrees, about the centre of each sample."""
+    x: Annotated[float, Field(title="Then add to X")] = 0
+    y: Annotated[float, Field(title="Then add to Y")] = 0
+    z: Annotated[float, Field(title="Then add to Z")] = 0
+
+
+@analysis("Rotate or move positions", SAMPLES)
+def move(context: Context, options: MoveOptions) -> Result:
+    """Turn or shift samples, such as to line them up before merging.
+
+    Neighbourhoods and surfaces are cleared, since they would no longer match. Spots, outlines and
+    microscope images are not moved.
+    """
+    if not any((options.angle, options.x, options.y, options.z)):
+        raise ValueError("Enter an angle or a distance")
+    angle = np.deg2rad(options.angle)
+    result = Result(changed=True)
+    for sample in context.choose(options.samples):
+        x, y = sample.channels["X"], sample.channels["Y"]
+        if not (np.isfinite(x) & np.isfinite(y)).any():
+            raise ValueError(f"{sample.name} has no cells with a position")
+        middle = [(np.nanmin(v) + np.nanmax(v)) / 2 for v in (x, y)]
+
+        def moved(
+            x: np.ndarray, y: np.ndarray, middle: list[Any] = middle
+        ) -> tuple[np.ndarray, np.ndarray]:
+            across, up = x - middle[0], y - middle[1]
+            return (
+                middle[0] + across * np.cos(angle) - up * np.sin(angle) + options.x,
+                middle[1] + across * np.sin(angle) + up * np.cos(angle) + options.y,
+            )
+
+        # Gates drawn on the tissue turn with it.
+        shapes = {}
+        for path, shape in sample.shapes.items():
+            if set(shape.axes) != {"X", "Y"} or any(shape.log):
+                continue
+            order = 1 if shape.axes == ("X", "Y") else -1
+            corners = np.array(shape.points, dtype=np.float64)[:, ::order].T
+            points = np.column_stack(moved(*corners))[:, ::order]
+            shapes[path] = GateShape(shape.axes, [(float(a), float(b)) for a, b in points])
+        new = dict(zip("XY", moved(x, y), strict=True)) | {"Z": sample.channels["Z"] + options.z}
+        lost = []
+        for axis, values in new.items():
+            if not np.array_equal(values, sample.channels[axis], equal_nan=True):
+                lost += set_channel(sample, axis, values)
+        sample.shapes |= shapes
+        result.notes += lost_outlines(
+            sample, [n for n in lost if tuple(n.split("/")) not in shapes]
+        )
+        gone = [
+            kind
+            for kind, held in (
+                ("neighbourhoods", sample.neighbourhoods),
+                ("surfaces", sample.surfaces),
+            )
+            if held
+        ]
+        if gone:
+            result.notes.append(f"The {' and '.join(gone)} of {sample.name} were cleared")
+        sample.neighbourhoods, sample.surfaces = {}, {}
+    return result
 
 
 class RemoveCellsOptions(Options):
@@ -254,11 +377,15 @@ class ExportOptions(Options):
 
 @analysis("Export tables as CSV", EXPORT)
 def export(context: Context, options: ExportOptions) -> Result:
-    """Save cells or neighbourhoods for use in other software."""
+    """Save cells or neighbourhoods for use in other software.
+
+    For neighbourhoods, channels are totals over the cells inside.
+    """
+    folder = checked_folder(options.folder)
     if not options.channels and not options.cell_types:
         raise ValueError("Choose something to export")
     samples = context.choose(options.samples)
-    files: dict[str, tuple[pa.Table, np.ndarray]] = {}
+    files: list[tuple[str, pa.Table, np.ndarray]] = []
     for i, sample in enumerate(samples):
         context.progress(i / len(samples), f"Preparing {sample.name}")
         table = sample.table(options.data)
@@ -278,27 +405,33 @@ def export(context: Context, options: ExportOptions) -> Result:
         if options.model:
             if options.model not in table.labels:
                 raise ValueError(f"{sample.name} has not been divided using {options.model}")
-            columns[options.model] = table.labels[options.model]
+            name = options.model
+            name = f"{name} (regions)" if name in columns else name
+            columns[name] = table.labels[options.model]
             if options.regions.strip():
-                rows &= np.isin(table.labels[options.model], numbers_in(options.regions))
+                model = context.model(options.model)
+                wanted = chosen_regions(options.regions, model, allow_outside=True)
+                rows &= np.isin(table.labels[model.name], wanted)
         for path in paths:
             if path not in table.gates:
                 raise ValueError(f"{sample.name} has no cell type called {'/'.join(path)}")
         if options.include_types or options.data != "cells":
-            columns |= {"/".join(p): table.gates[p].astype(np.int64) for p in paths}
+            for path in paths:
+                name = "/".join(path)
+                name = f"{name}{TYPE_MARK}" if name in columns else name
+                columns[name] = table.gates[path].astype(np.int64)
         whole = pa.table(columns)
         if options.layout == "One file per cell type" and paths:
             for path in paths:
                 name = f"{sample.name} {'_'.join(path)}"
-                files[name] = whole, rows & (table.gates[path] > 0)
+                files.append((name, whole, rows & (table.gates[path] > 0)))
         else:
             if paths and options.data == "cells":
                 rows &= members(sample, options.cell_types)
             kind = {"cells": "", "raster": " raster", "cell": " cell centred"}[options.data]
-            files[sample.name + kind] = whole, rows
-    folder = Path(options.folder)
+            files.append((sample.name + kind, whole, rows))
     done = []
-    for i, (name, (whole, rows)) in enumerate(files.items()):
+    for i, (name, whole, rows) in enumerate(files):
         context.progress(i / len(files), f"Saving {name}")
         file = free_path(folder, name)
         pa_csv.write_csv(whole.filter(pa.array(rows)), file)
@@ -306,11 +439,19 @@ def export(context: Context, options: ExportOptions) -> Result:
     return Result(tables=[DataTable("Saved files", ["File", "Rows"], done)])
 
 
+def checked_folder(folder: str) -> Path:
+    if not folder.strip() or not Path(folder).is_dir():
+        raise ValueError("Choose a folder to save in")
+    if not os.access(folder, os.W_OK):
+        raise ValueError(f"CytoMAP is not allowed to save files in {Path(folder).name}")
+    return Path(folder)
+
+
 def free_path(folder: Path, name: str) -> Path:
     """A file name that works on every computer and never replaces an existing file."""
-    if not folder.is_dir():
-        raise ValueError("Choose a folder to save in")
-    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "Sample"
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")[:150] or "Sample"
+    if re.fullmatch(r"(?i)con|prn|aux|nul|(com|lpt)\d", stem):
+        stem += "_"  # Windows keeps these names for itself.
     path, number = folder / f"{stem}.csv", 2
     while path.exists():
         path, number = folder / f"{stem} ({number}).csv", number + 1
@@ -329,6 +470,7 @@ def export_prism(context: Context, options: PrismOptions) -> Result:
     """Save channel values side by side for each cell type, ready to paste into GraphPad Prism."""
     if not options.cell_types or not options.channels:
         raise ValueError("Choose at least one cell type and one channel")
+    folder = checked_folder(options.folder)
     done = []
     for sample in context.choose(options.samples):
         blocks, top, second = [], [], []
@@ -340,7 +482,7 @@ def export_prism(context: Context, options: PrismOptions) -> Result:
                 blocks.append(pd.Series(sample.column(channel.name)[rows]))
                 top.append("/".join(cell_type.path) if i == 0 else "")
                 second.append(channel.name)
-        path = free_path(Path(options.folder), f"{sample.name} for Prism")
+        path = free_path(folder, f"{sample.name} for Prism")
         frame = pd.concat(blocks, axis=1)
         with path.open("w", encoding="utf-8", newline="") as file:
             pd.DataFrame([top, second]).to_csv(file, header=False, index=False)

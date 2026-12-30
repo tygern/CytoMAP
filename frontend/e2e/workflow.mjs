@@ -151,7 +151,7 @@ try {
     await page.getByRole('tab', { name: 'Plot 1' }).click()
     await expectPoints()
     const picture = page.waitForEvent('download')
-    await button('Save picture').click()
+    await page.locator('.pane:visible').getByLabel('Save picture').selectOption('PNG')
     await (await picture).saveAs(join(screenshots ?? temporary, 'saved-picture.png'))
 
     // Save
@@ -171,6 +171,7 @@ try {
     assert.equal(await countSamples(), imported - 1)
     await page.getByRole('button', { name: 'Open…' }).click()
     await page.getByRole('button', { name: /^study\.cytomap/ }).click()
+    await page.getByRole('button', { name: 'Open instead' }).click()
     await page.getByRole('dialog').waitFor({ state: 'detached' })
     assert.equal(await countSamples(), imported)
     await button(/^Middle/).waitFor()

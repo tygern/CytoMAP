@@ -54,28 +54,83 @@ def umap(
 
 
 def lle(values: np.ndarray, neighbours: int, hessian: bool, seed: int) -> np.ndarray:
-    # The Hessian method needs more than d(d+3)/2 neighbours for d dimensions.
-    k = max(neighbours, 6) if hessian else neighbours
+    if hessian:
+        return _hessian(values, neighbours, seed)
     return LocallyLinearEmbedding(
-        n_neighbors=int(_fewer_than(k, len(values))),
+        n_neighbors=int(_fewer_than(neighbours, len(values))),
         n_components=2,
-        method="hessian" if hessian else "standard",
         random_state=seed,
         eigen_solver="dense" if len(values) < 500 else "arpack",
         n_jobs=-1,
     ).fit_transform(values)
 
 
+def _hessian(values: np.ndarray, neighbours: int, seed: int) -> np.ndarray:
+    """Hessian eigenmaps, which cannot use identical rows or rows with too few neighbours.
+
+    A little noise separates identical rows, as in MATLAB. The exact calculation is steadier than
+    the quick one but needs a square table of rows, so large data are placed around some of them.
+    """
+    n = len(values)
+    if n < 7:
+        raise ValueError("Hessian locally linear embedding needs at least 7 rows")
+    random = np.random.default_rng(seed)
+    noisy = values + random.normal(0, 0.01, values.shape) * values.std(axis=0)
+    marks = np.arange(n)
+    if n > LANDMARKS:
+        marks = np.sort(random.choice(n, LANDMARKS, replace=False))
+    k = int(_fewer_than(max(neighbours, 6, min(60, len(marks) // 10)), len(marks)))
+    try:
+        placed = LocallyLinearEmbedding(
+            n_neighbors=k,
+            n_components=2,
+            method="hessian",
+            random_state=seed,
+            eigen_solver="dense",
+            n_jobs=-1,
+        ).fit_transform(noisy[marks])
+    except (RuntimeError, ValueError, np.linalg.LinAlgError):
+        placed = np.full((len(marks), 2), np.nan)
+    if not np.isfinite(placed).all():
+        raise ValueError(
+            "These rows are too alike for the Hessian method. Try more neighbours, more channels "
+            "or cell types, or another method"
+        )
+    if len(marks) == n:
+        return placed
+    # Rebuild each other row from its nearest landmarks, then use the same mixture of positions.
+    result = np.empty((n, 2))
+    result[marks] = placed
+    others = np.setdiff1d(np.arange(n), marks)
+    near = NearestNeighbors(n_neighbors=min(15, len(marks)), n_jobs=-1).fit(noisy[marks])
+    column = near.kneighbors(noisy[others], return_distance=False)
+    apart = noisy[marks][column] - noisy[others][:, None]
+    gram = apart @ apart.transpose(0, 2, 1)
+    size = np.trace(gram, axis1=1, axis2=2)[:, None, None]
+    gram += (1e-3 * size + 1e-12) * np.eye(column.shape[1])
+    share = np.linalg.solve(gram, np.ones((*column.shape, 1)))[..., 0]
+    share /= share.sum(axis=1, keepdims=True)
+    result[others] = (share[..., None] * placed[column]).sum(axis=1)
+    return result
+
+
 def phate(
-    values: np.ndarray, neighbours: int, decay: float, steps: int | None, seed: int
+    values: np.ndarray,
+    neighbours: int,
+    decay: float,
+    steps: int | None,
+    seed: int,
+    square_root: bool = False,
 ) -> np.ndarray:
     """Potential of heat diffusion, written from Moon et al., Nature Biotechnology 2019.
 
     Rows pass "heat" to their neighbours for a number of steps, and rows that end up spreading heat
-    in the same way are drawn close together.
+    in the same way are drawn close together. ``square_root`` compares the square root of the heat,
+    not its logarithm, which gives distant rows less influence (MATLAB's gamma of 0).
     """
     n = len(values)
-    k = int(_fewer_than(neighbours, n))
+    # With few rows, everything would otherwise be a neighbour of everything else.
+    k = int(_fewer_than(min(neighbours, max(2, (n - 1) // 3)), n))
     search = NearestNeighbors(n_jobs=-1).fit(values)
     # Far neighbours have almost no weight, so a limited number is enough.
     distance, column = search.kneighbors(values, min(n, max(5 * k, 30)))
@@ -104,7 +159,7 @@ def phate(
 
     time = steps or _diffusion_time(operator)
     spread = np.linalg.matrix_power(operator, time)
-    potential = -np.log(spread + 1e-7)
+    potential = 2 * np.sqrt(np.maximum(spread, 0)) if square_root else -np.log(spread + 1e-7)
     apart = squareform(pdist(potential))
     placed = np.asarray(
         MDS(
@@ -119,13 +174,20 @@ def phate(
     return placed if to_landmarks is None else to_landmarks @ placed
 
 
-def tscan(values: np.ndarray, states: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
-    """Principal components of log values, and a state for each row, as TSCAN prepares them."""
+def tscan(
+    values: np.ndarray, states: int, seed: int, covariance: str = "diag", scale: float = 100
+) -> tuple[np.ndarray, np.ndarray]:
+    """Principal components of log values, and a state for each row, as TSCAN prepares them.
+
+    Columns with a range below ``scale`` are first multiplied by it, as in MATLAB. ``covariance`` is
+    one of scikit-learn's kinds: "tied" makes every state the same shape.
+    """
+    values = values * np.where(np.ptp(values, axis=0) < scale, scale, 1)
     logged = np.log2(values - np.minimum(values.min(axis=0), 0) + 1)
     spread = logged.std(axis=0, ddof=1)
     scores, _, _ = pca((logged - logged.mean(axis=0)) / np.where(spread == 0, 1, spread))
     used = _elbow(scores.std(axis=0, ddof=1)[:20])
-    mixture = GaussianMixture(states, covariance_type="diag", max_iter=1000, random_state=seed)
+    mixture = GaussianMixture(states, covariance_type=covariance, max_iter=1000, random_state=seed)
     return scores[:, :2], mixture.fit_predict(scores[:, :used])
 
 
@@ -152,7 +214,11 @@ def _diffusion_time(operator: np.ndarray, longest: int = 100) -> int:
     # The bend is the point furthest from a straight line between the two ends.
     curve = np.array(entropy)
     line = np.linspace(curve[0], curve[-1], longest)
-    return int(np.argmax(np.abs(line - curve))) + 1
+    bend = int(np.argmax(np.abs(line - curve))) + 1
+    # Stop before the heat has spread evenly, after which only rounding errors would be left.
+    below = values[values < 1 - 1e-9].max(initial=0)
+    even = np.log(0.01) / np.log(below) if below > 0 else 1
+    return int(max(1, min(bend, even)))
 
 
 def _fewer_than(wanted: float, n: int) -> float:

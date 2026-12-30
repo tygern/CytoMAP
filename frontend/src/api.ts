@@ -17,6 +17,7 @@ export type Job = Schemas['JobInfo']
 export type Result = Schemas['ResultInfo']
 export type ImageDetails = Schemas['ImageInfo']
 export type DataType = Schemas['PointsRequest']['data'] & string
+export type Column = Schemas['ColumnRef']
 export type Point = [number, number]
 
 export class ApiError extends Error {
@@ -29,6 +30,13 @@ export class ApiError extends Error {
 
 export const describeError = (error: unknown) =>
   error instanceof Error ? error.message : String(error)
+
+/** Turn a rejected value, such as body.samples.0.group, into words. */
+function explain(problem: { loc?: (string | number)[]; msg?: string }): string {
+  const name = (problem.loc ?? []).filter((part) => typeof part === 'string' && part !== 'body').at(-1)
+  const words = (problem.msg ?? 'Not a usable value').replace(/^Input should be/, 'should be').replace(/^Value error, /, '')
+  return name ? `${String(name).replaceAll('_', ' ')}: ${words}` : words
+}
 
 async function request(url: string, init?: RequestInit): Promise<Response> {
   let response: Response
@@ -44,6 +52,7 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   try {
     const detail: unknown = JSON.parse(text).detail
     if (typeof detail === 'string') message = detail
+    else if (Array.isArray(detail)) message = detail.map(explain).join('; ')
   } catch {
     // Not JSON: show the text as it is.
   }
@@ -65,8 +74,11 @@ async function arrowColumn(response: Response, ...names: string[]) {
 export const fetchProject = async (signal?: AbortSignal): Promise<Project> =>
   (await request('/api/project', { signal })).json()
 
-export const openProject = async (path: string): Promise<Project> =>
-  (await post('/api/project/open', { path })).json()
+export const openProject = async (path: string, discard = false): Promise<Project> =>
+  (await post('/api/project/open', { path, discard })).json()
+
+export const addProject = async (path: string): Promise<Project> =>
+  (await post('/api/project/add', { path })).json()
 
 export const saveProject = async (body: Schemas['SaveRequest']): Promise<Project> =>
   (await post('/api/project/save', body)).json()
@@ -100,6 +112,8 @@ export const editSample = (id: number, change: Schemas['SampleChange']) =>
 export const orderSamples = (ids: number[]) => project(post('/api/samples/order', ids))
 export const removeSurface = (id: number, name: string) =>
   project(send('DELETE', `/api/samples/${id}/surfaces/${encode(name)}`))
+export const editSurface = (id: number, name: string, change: Schemas['SurfaceChange']) =>
+  project(send('PATCH', `/api/samples/${id}/surfaces/${encode(name)}`, change))
 export const saveGate = (gate: NewGate) => project(post('/api/gates', gate))
 export const renameGate = (samples: number[], path: string[], name: string) =>
   project(post('/api/gates/rename', { samples, path, name }))

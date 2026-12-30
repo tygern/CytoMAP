@@ -69,7 +69,7 @@ export function ImportDialog({ found, onClose, onImported }: {
   onImported: (project: Project) => void
 }) {
   const [samples, setSamples] = useState(() =>
-    found.samples.map((s) => ({ ...s, include: true, group: '1', annotation: '0' })))
+    found.samples.map((s) => ({ ...s, include: true, group: '1', annotation: '' })))
   const [positions, setPositions] = useState(found.positions)
   const [cellTypes, setCellTypes] = useState(() => choices(found.cell_types))
   const [channels, setChannels] = useState(() => choices(found.channels))
@@ -81,13 +81,15 @@ export function ImportDialog({ found, onClose, onImported }: {
   const included = samples.filter((s) => s.include)
 
   const submit = async () => {
+    const odd = included.find((s) => !s.group.trim() || !Number.isInteger(Number(s.group)))
+    if (odd) return setError(`The group of ${odd.name} should be a whole number`)
     setBusy(true)
     setError(null)
     try {
       onImported(await importCsv({
         path: found.path,
         samples: included.map(({ path, name, group, annotation }) => ({
-          path, name, group: Number(group), annotation: Number(annotation),
+          path, name, group: Number(group), annotation: annotation.trim() ? Number(annotation) : null,
         })),
         cell_types: chosen(cellTypes),
         channels: chosen(channels.filter((c) => !used.includes(c.original))),
@@ -105,7 +107,7 @@ export function ImportDialog({ found, onClose, onImported }: {
       <div className="import">
         {found.warnings.length > 0 && (
           <details className="warnings" open>
-            <summary>{found.warnings.length} things to check</summary>
+            <summary>{found.warnings.length === 1 ? '1 thing' : `${found.warnings.length} things`} to check</summary>
             <ul>{found.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
           </details>
         )}
@@ -113,7 +115,7 @@ export function ImportDialog({ found, onClose, onImported }: {
           <legend>Samples</legend>
           <table>
             <thead>
-              <tr><th /><th>Name</th><th>Group</th><th>Annotation</th><th>Files</th></tr>
+              <tr><th /><th>Name</th><th>Group</th><th>Value</th><th>Files</th></tr>
             </thead>
             <tbody>
               {samples.map((sample, i) => {
@@ -143,7 +145,7 @@ export function ImportDialog({ found, onClose, onImported }: {
                     <td>
                       <input
                         type="number" step="any"
-                        aria-label={`Annotation of ${found.samples[i].name}`}
+                        placeholder="Not entered" aria-label={`Value of ${found.samples[i].name}`}
                         value={sample.annotation}
                         onChange={(e) => change({ annotation: e.target.value })}
                       />
@@ -154,6 +156,7 @@ export function ImportDialog({ found, onClose, onImported }: {
               })}
             </tbody>
           </table>
+          <p className="hint">A value can be anything you measured for the whole sample. Leave it blank if you have none.</p>
         </fieldset>
         <fieldset>
           <legend>Position in the tissue</legend>

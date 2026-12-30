@@ -31,6 +31,7 @@ from cytomap.api.models import (
 from cytomap.api.plotting import plotting_routes
 from cytomap.core.sample import GatePath, Neighbourhoods, Sample
 from cytomap.io import csv_import, flowjo
+from cytomap.io.problems import explain
 from cytomap.io.workspace import SUFFIX
 from cytomap.jobs import Busy, Jobs
 from cytomap.project import Project
@@ -46,13 +47,13 @@ def create_app(
 ) -> FastAPI:
     """`notes` are shown whenever the interface opens."""
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
-    jobs = Jobs()
+    jobs = app.state.jobs = Jobs()
 
     @app.middleware("http")
     async def require_token(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        supplied = request.cookies.get(COOKIE, "")
+        supplied = request.cookies.get(cookie_name(request), "")
         if request.url.path.startswith("/api/") and not secrets.compare_digest(
             supplied.encode(), token.encode()
         ):
@@ -68,12 +69,14 @@ def create_app(
 
     @app.exception_handler(OSError)
     def file_problem(_: Request, error: OSError) -> Response:
-        name = Path(error.filename).name if isinstance(error.filename, str) else "the file"
-        if isinstance(error, PermissionError):
-            return JSONResponse({"detail": f"CytoMAP is not allowed to open {name}"}, 403)
-        if isinstance(error, FileNotFoundError):
-            return JSONResponse({"detail": f"{name} no longer exists"}, 404)
-        return JSONResponse({"detail": f"{name}: {error.strerror or error}"}, 500)
+        kinds = {PermissionError: 403, FileNotFoundError: 404}
+        return JSONResponse({"detail": explain(error)}, kinds.get(type(error), 500))
+
+    @app.exception_handler(Exception)
+    def unexpected(_: Request, error: Exception) -> Response:
+        return JSONResponse(
+            {"detail": f"Something went wrong: {type(error).__name__}: {error}"}, 500
+        )
 
     @app.exception_handler(Busy)
     def busy(_: Request, error: Busy) -> Response:
@@ -101,11 +104,11 @@ def create_app(
             )
 
     @app.get("/launch", include_in_schema=False)
-    def launch(key: str) -> Response:
+    def launch(key: str, request: Request) -> Response:
         if not secrets.compare_digest(key.encode(), token.encode()):
             raise HTTPException(401, "This launch link has expired")
         response = RedirectResponse("/", status_code=303)
-        response.set_cookie(COOKIE, token, httponly=True, samesite="strict")
+        response.set_cookie(cookie_name(request), token, httponly=True, samesite="strict")
         return response
 
     @app.get("/api/files")
@@ -183,14 +186,17 @@ def create_app(
 
     @app.post("/api/import/flowjo")
     def import_flowjo(request: PathRequest) -> ProjectInfo:
-        samples = flowjo.load_workspace(Path(request.path))
+        samples, notes = flowjo.load_workspace(Path(request.path))
         jobs.exclusively(lambda: project.add(samples))
-        return describe()
+        return describe(notes)
 
     @app.delete("/api/samples/{sample_id}")
     def remove_sample(sample_id: int) -> ProjectInfo:
-        find(sample_id)
-        jobs.exclusively(lambda: project.remove(sample_id))
+        def work() -> None:
+            find(sample_id)
+            project.remove(sample_id)
+
+        jobs.exclusively(work)
         return describe()
 
     app.include_router(analysis_routes(project, jobs, describe))
@@ -200,6 +206,11 @@ def create_app(
     if static_dir is not None:
         app.mount("/", StaticFiles(directory=static_dir, html=True))
     return app
+
+
+def cookie_name(request: Request) -> str:
+    """Browsers share cookies between ports, so each running copy of CytoMAP needs its own name."""
+    return f"{COOKIE}_{request.url.port or 80}"
 
 
 def as_tree(paths: list[GatePath], parent: GatePath = ()) -> list[GatePath]:

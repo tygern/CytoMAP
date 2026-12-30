@@ -2,12 +2,20 @@
 
 import tkinter as tk
 import webbrowser
+from collections.abc import Callable
 from tkinter import messagebox
 
 from cytomap.project import Project
 
 
-def show_window(url: str, project: Project) -> None:
+def reason_to_stay(unsaved: bool, busy: bool) -> str:
+    """What to ask before quitting, or blank if nothing would be lost."""
+    lost = ["An analysis is still running, and will be stopped."] if busy else []
+    lost += ["Your unsaved changes will be lost."] if unsaved else []
+    return " ".join([*lost, "Quit anyway?"]) if lost else ""
+
+
+def show_window(url: str, project: Project, busy: Callable[[], bool]) -> None:
     window = tk.Tk()
     window.title("CytoMAP")
     window.resizable(False, False)
@@ -16,8 +24,8 @@ def show_window(url: str, project: Project) -> None:
         webbrowser.open(url)
 
     def leave() -> None:
-        question = "Your unsaved changes will be lost. Quit anyway?"
-        if not project.unsaved or messagebox.askokcancel("Quit CytoMAP", question):
+        question = reason_to_stay(project.unsaved, busy())
+        if not question or messagebox.askokcancel("Quit CytoMAP", question):
             window.destroy()
 
     tk.Label(window, text="CytoMAP is running", font=("", 16, "bold")).pack(padx=40, pady=(20, 4))

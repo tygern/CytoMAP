@@ -21,6 +21,8 @@ const SHOWN: Record<Mode, FileEntry['kind'][]> = {
 
 interface Props {
   mode: Mode
+  /** Where to start, instead of the last folder used. */
+  folder?: string
   initialName?: string
   onClose: () => void
   /** Resolves once the file is dealt with; a rejection is shown to the user. */
@@ -28,9 +30,9 @@ interface Props {
   onSave?: (folder: string, name: string, overwrite: boolean) => Promise<void>
 }
 
-export function FileBrowser({ mode, initialName = '', onClose, onOpen, onSave }: Props) {
+export function FileBrowser({ mode, folder, initialName = '', onClose, onOpen, onSave }: Props) {
   const [path, setPath] = useState<string | undefined>(
-    () => localStorage.getItem(LAST_FOLDER) ?? undefined,
+    () => folder ?? localStorage.getItem(LAST_FOLDER) ?? undefined,
   )
   const [listing, setListing] = useState<FolderListing | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -99,7 +101,7 @@ export function FileBrowser({ mode, initialName = '', onClose, onOpen, onSave }:
                 else void run(() => onOpen!(entry))
               }}
             >
-              <span>{entry.name}</span><small>{LABELS[entry.kind]}</small>
+              <span>{entry.name}</span><small>{entry.kind === 'csv' && /\.xls[xm]?$/i.test(entry.name) ? 'Excel' : LABELS[entry.kind]}</small>
             </button>
           </li>
         ))}
@@ -109,7 +111,7 @@ export function FileBrowser({ mode, initialName = '', onClose, onOpen, onSave }:
       <footer>
         {mode === 'open' ? (
           <>
-            <small>Choose a workspace or FlowJo file, or import a folder of CSV files.</small>
+            <small>Choose a workspace or FlowJo file, or import a folder of CSV or Excel files.</small>
             <button
               className="primary"
               disabled={!importable || busy}

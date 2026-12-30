@@ -185,15 +185,18 @@ dependencies = [
     { name = "flowkit" },
     { name = "h5py" },
     { name = "joblib" },
+    { name = "lxml" },
     { name = "numba" },
     { name = "numpy" },
     { name = "orjson" },
     { name = "pandas" },
     { name = "pillow" },
     { name = "pyarrow" },
+    { name = "python-calamine" },
     { name = "scikit-learn" },
     { name = "scipy" },
     { name = "shapely" },
+    { name = "tifffile" },
     { name = "umap-learn" },
     { name = "uvicorn" },
 ]
@@ -202,6 +205,7 @@ dependencies = [
 dev = [
     { name = "httpx" },
     { name = "mypy" },
+    { name = "openpyxl" },
     { name = "pytest" },
     { name = "pytest-xdist" },
     { name = "ruff" },
@@ -216,15 +220,18 @@ requires-dist = [
     { name = "flowkit", specifier = ">=1.3" },
     { name = "h5py", specifier = ">=3.16.0" },
     { name = "joblib" },
+    { name = "lxml", specifier = ">=6.2.1" },
     { name = "numba", specifier = ">=0.61" },
     { name = "numpy" },
     { name = "orjson", specifier = ">=3.13.0" },
     { name = "pandas" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "pyarrow" },
+    { name = "python-calamine", specifier = ">=0.12.0" },
     { name = "scikit-learn", specifier = ">=1.10.0" },
     { name = "scipy" },
     { name = "shapely", specifier = ">=2" },
+    { name = "tifffile", specifier = ">=2026.12.12" },
     { name = "umap-learn", specifier = ">=0.6.1" },
     { name = "uvicorn" },
 ]
@@ -233,11 +240,21 @@ requires-dist = [
 dev = [
     { name = "httpx" },
     { name = "mypy" },
+    { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pytest" },
     { name = "pytest-xdist", specifier = ">=3.9.0" },
     { name = "ruff" },
 ]
 package = [{ name = "pyinstaller" }]
+
+[[package]]
+name = "et-xmlfile"
+version = "2.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d3/38/af70d7ab1ae9d4da450eeec1fa3918940a5fafb9055e934af8d6eb0c2313/et_xmlfile-2.0.0.tar.gz", hash = "sha256:dab3f4764309081ce75662649be815c4c9081e88f0837825f90fd28317d4da54", size = 17234, upload-time = "2024-10-25T17:25:40.039Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl", hash = "sha256:7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa", size = 18059, upload-time = "2024-10-25T17:25:39.051Z" },
+]
 
 [[package]]
 name = "execnet"
@@ -604,6 +621,18 @@ wheels = [
 ]
 
 [[package]]
+name = "openpyxl"
+version = "3.1.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "et-xmlfile" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/3d/f9/88d94a75de065ea32619465d2f77b29a0469500e99012523b91cc4141cd1/openpyxl-3.1.5.tar.gz", hash = "sha256:cf0e3cf56142039133628b5acffe8ef0c12bc902d2aadd3e0fe5878dc08d1050", size = 186464, upload-time = "2024-06-28T14:03:44.161Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl", hash = "sha256:5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2", size = 250910, upload-time = "2024-06-28T14:03:41.161Z" },
+]
+
+[[package]]
 name = "opentelemetry-api"
 version = "1.46.2"
 source = { registry = "https://pypi.org/simple" }
@@ -895,6 +924,30 @@ wheels = [
 ]
 
 [[package]]
+name = "python-calamine"
+version = "0.12.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/5d/2bdcaa8ad763ae887cf9ce68dcca0c0e642af4837360c738a2e67a3985e5/python_calamine-0.12.0.tar.gz", hash = "sha256:e08e660bfced641be9a49cf8c4e87f5a523b7ef8f0fad11ea7d683d6e8439ea3", size = 262112, upload-time = "2026-12-29T09:34:14.291Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c6/18/6a7062a3ce83efe361a8d148fe70bc1086564b4309da874dbd2280538a9b/python_calamine-0.12.0-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:a9cb02db1bcfe1906aa0418e8e2baeefb5a6d6de515a4e464e7361c4044ad180", size = 1111516, upload-time = "2026-12-29T09:32:13.353Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/8f/9dfe5c88f761856a6d29b5f24f713a1952a63288e58607923d5fbe325dfb/python_calamine-0.12.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:1690a5a88cd4680cee1d55ebb015b50520a3c379a4d0a5257fe655ccbbe3ec53", size = 1102917, upload-time = "2026-12-29T09:32:14.795Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/b5/27b3721212da328b2adf9000eab4253049a27eb58b98aa6ef3e46b9ee589/python_calamine-0.12.0-cp313-cp313-manylinux1_i686.manylinux_2_5_i686.whl", hash = "sha256:0b4efa77a3f574aae9e5622dfb87177393fa693d2c362eb8f5be37a1c77a8911", size = 1273229, upload-time = "2026-12-29T09:32:16.194Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/ac/cb5488bb6d1879d3a32c327aea7e189e6249747f905a9675251ea0b7b9b2/python_calamine-0.12.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:318060cd6a7ed79c0ecad72ecb1c89745821311ab5c721a747831d2a8784f49d", size = 1182854, upload-time = "2026-12-29T09:32:17.44Z" },
+    { url = "https://files.pythonhosted.org/packages/03/74/5c35720d6358f120e9f80e23c987b0dd85a1ed2b31c7c6ee9fb4a71da681/python_calamine-0.12.0-cp313-cp313-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:e6c70e6921e76c717a1a4cbfb67630a396f2bb39f62c85658014adc933b168fe", size = 1176182, upload-time = "2026-12-29T09:32:18.644Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/af/db7a15315976b653b64d92ddfb6b9520e8015d1f7b9bea7e3637d4a56dae/python_calamine-0.12.0-cp313-cp313-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:cd42f3367a237f899c8cf6c7d58f6ad6719cddaab1c70b687d28bc779197280a", size = 1457753, upload-time = "2026-12-29T09:32:19.935Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/f3/fddb06c2fb0f7eca7e4ddae071d863245a9232a16f7a81caa48ed57d7628/python_calamine-0.12.0-cp313-cp313-manylinux2014_s390x.manylinux_2_17_s390x.whl", hash = "sha256:14ae6ad9f27daa74f473e0fbd69fa3b9101ffc1e1be864904d52fbeb01d7809f", size = 1277326, upload-time = "2026-12-29T09:32:21.228Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/69/0e17fcf4d47e456d07649c0a839f5fb643c24395ba1d9e4a975ae0041d7c/python_calamine-0.12.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:607c3b060a6c4245dcda1f558dfe894ace8689e31ad28ab650623e717212d3cd", size = 1189051, upload-time = "2026-12-29T09:32:22.505Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/1d/8dcbbc510641f9b4268114abc29bef234e8053e262642d54bd8049e53e58/python_calamine-0.12.0-cp313-cp313-manylinux_2_31_riscv64.whl", hash = "sha256:ded74ce8c2796f28600466deceb38a925020068b8cc9406b7f9486c2375ca78e", size = 1206373, upload-time = "2026-12-29T09:32:23.937Z" },
+    { url = "https://files.pythonhosted.org/packages/49/4d/ca618e6b8252b0fcdd0def48e7146f0cbe38ffd737c43f28b0457d047757/python_calamine-0.12.0-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:dfee5b22c165155e841bd610b980a1bba42b90b3024f8eef76c3da0ef3cf798e", size = 1362259, upload-time = "2026-12-29T09:32:25.461Z" },
+    { url = "https://files.pythonhosted.org/packages/de/c0/25d270b267b8e6b7d9cad665920fd2c7bd0e6192989050a734335a07c54a/python_calamine-0.12.0-cp313-cp313-musllinux_1_2_armv7l.whl", hash = "sha256:f53401a9cf530fae526a3068aa249eda05b4a14dbc167ae1df32299f66f24b5f", size = 1449844, upload-time = "2026-12-29T09:32:26.79Z" },
+    { url = "https://files.pythonhosted.org/packages/82/75/35b2872dae3ca8101ef6842d89fc5fc498f5e1a838f1f08c6241adf866e5/python_calamine-0.12.0-cp313-cp313-musllinux_1_2_riscv64.whl", hash = "sha256:25f7fd0482d29c54a32eadccb390126b515aabc53b3497e731fb7e5a11fa490c", size = 1368521, upload-time = "2026-12-29T09:32:28.186Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/1e/7d2bbcd3d12357524b7cfbfd41d63669208014da3ab936ac053c338f1183/python_calamine-0.12.0-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:905fe767a9370611e78db1a1eac3361c73edbba8ecb136b9f5fde7eef5273245", size = 1405357, upload-time = "2026-12-29T09:32:29.439Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/36/a1dba5b0388a3f177adc784820a087d397aae4a2bb055f13fd3bec3f4213/python_calamine-0.12.0-cp313-cp313-win32.whl", hash = "sha256:459bfff2d5b3c0e61b63a8bd5a07f0dceadd36774d8a6c107b70ca91fbb469a9", size = 960291, upload-time = "2026-12-29T09:32:30.629Z" },
+    { url = "https://files.pythonhosted.org/packages/56/f0/d1011b83cbdb2b15143cc0d0ed35bf9bac77d8cf1ea56b0ef60da7e9e1b0/python_calamine-0.12.0-cp313-cp313-win_amd64.whl", hash = "sha256:2ba91fbb0ee0edfbfd2d0f60014e950830a876c5794e8d5b3165bf29be48d4cb", size = 1012927, upload-time = "2026-12-29T09:32:31.843Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/2a/c5f01c04170c72b75ae7d0d3efe82d50e5d82b5a256806c2695adcfc1834/python_calamine-0.12.0-cp313-cp313-win_arm64.whl", hash = "sha256:5030987c62e1af4e6ae4d4b4470a28bdf35357971763b40652c0ae326c47c8a8", size = 983732, upload-time = "2026-12-29T09:32:33.105Z" },
+]
+
+[[package]]
 name = "python-dateutil"
 version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1057,6 +1110,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/56/97/b4748951a683e369513691c8eea33d100298d556308dcb0ab66b132a67f0/threadpoolctl-3.8.0.tar.gz", hash = "sha256:01080674ad7ac6182429c918a79de92da789bb448acc02fc0b620b1abd6b6137", size = 39424, upload-time = "2026-11-05T11:08:51.112Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/54/1b/831f2de4840a25db1dd7b1afea433ccafe6bb10aca07e13264f2079462d0/threadpoolctl-3.8.0-py3-none-any.whl", hash = "sha256:f1b49c82704d50f13ffae019c727b0fa4f6791a58f48f06a09c45face1be66da", size = 32091, upload-time = "2026-11-05T11:08:49.773Z" },
+]
+
+[[package]]
+name = "tifffile"
+version = "2026.12.12"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e1/35/16a25011299b138daee1d38c244cdd95ed1e3f3542c8e1deaab3de0144d7/tifffile-2026.12.12.tar.gz", hash = "sha256:6a1aa48dafab2a1308d81a7ae87b4a8ba5a72fea38aa49dfdc7c92a3a6e7c85d", size = 465087, upload-time = "2026-12-13T04:49:04.457Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/c5/fbf5566b31a24cda6c28bf8c9f6daf27f55db9d3b8dfb1877ad06df58861/tifffile-2026.12.12-py3-none-any.whl", hash = "sha256:3330e1fcafb4ac7f00f0519195fde10943bd2f35615b6ef3985a79e6ddbb5fb2", size = 283049, upload-time = "2026-12-13T04:49:03.293Z" },
 ]
 
 [[package]]

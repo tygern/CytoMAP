@@ -53,6 +53,7 @@ try {
       if (title === 'Find regions or clusters') {
         await form.getByRole('combobox', { name: 'How many regions' }).selectOption('Choose myself')
       }
+      if (title === 'Rotate or move positions') await form.getByRole('textbox', { name: 'Turn anticlockwise by' }).fill('90')
       if (await form.getByRole('button', { name: 'Choose…' }).count()) {
         await form.getByRole('button', { name: 'Choose…' }).click()
         await page.getByRole('button', { name: 'Use this folder' }).click()

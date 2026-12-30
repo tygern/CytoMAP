@@ -35,8 +35,8 @@ class Project:
 
     def remove(self, sample_id: int) -> None:
         with self.lock:
-            del self.samples[sample_id]
-            self.changed()
+            if self.samples.pop(sample_id, None) is not None:
+                self.changed()
 
     def changed(self) -> None:
         self.unsaved = True

@@ -38,6 +38,11 @@ function fieldsOf(analysis: Analysis): [string, Field][] {
 /** Settings are remembered while CytoMAP is open, so that an analysis is easy to repeat. */
 const remembered = new Map<string, Values>()
 
+/** Another workspace has other samples, so start with all of them. */
+export function forgetSamples() {
+  for (const values of remembered.values()) delete values.samples
+}
+
 export function AnalysisForm({ analysis, project, onStarted }: {
   analysis: Analysis
   project: Project
@@ -51,7 +56,9 @@ export function AnalysisForm({ analysis, project, onStarted }: {
       const ready = ['raster', 'cell'].find((d) => shared(project.samples, d).ready)
       if (start.data !== 'cells' && start.data !== ready) start.data = ready ?? 'cells'
     }
-    return { ...start, ...remembered.get(analysis.id) }
+    const last = { ...remembered.get(analysis.id) }
+    if (!chosenSamples(project, (last.samples ?? []) as number[]).length) delete last.samples
+    return { ...start, ...last }
   })
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
@@ -81,7 +88,7 @@ export function AnalysisForm({ analysis, project, onStarted }: {
     try {
       const body = Object.fromEntries(visible.map(([name, field]) =>
         [name, clean(field, chosen[name], available, project, model)]).filter(([, value]) => value !== undefined))
-      remembered.set(analysis.id, values)
+      remembered.set(analysis.id, { ...values })
       onStarted(await runAnalysis(analysis.id, body))
     } catch (reason) {
       setError(describeError(reason))
@@ -200,7 +207,14 @@ export function AnalysisForm({ analysis, project, onStarted }: {
               onChange={(e) => change(name, `${String(value ?? '')}[${e.target.value}]`)}
             >
               <option value="">Insert…</option>
-              {[...available.channels, ...available.gates.map(key)].map((c) => <option key={c}>{c}</option>)}
+              {available.channels.map((c) => {
+                const both = available.gates.some((g) => key(g) === c)
+                return <option key={`channel:${c}`}>{both ? `${c} (channel)` : c}</option>
+              })}
+              {available.gates.map((g) => {
+                const both = available.channels.includes(key(g))
+                return <option key={`gate:${key(g)}`}>{both ? `${key(g)} (cell type)` : key(g)}</option>
+              })}
             </select>
           </>
         )
