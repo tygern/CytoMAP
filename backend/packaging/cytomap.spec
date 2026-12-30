@@ -19,6 +19,8 @@ a = Analysis(
     # Extensions may use parts of CytoMAP that nothing else does.
     hiddenimports=collect_submodules("cytomap"),
 )
+# This file records the folder that the app was built in, which is nobody else's business.
+a.datas = [item for item in a.datas if not item[0].endswith("direct_url.json")]
 exe = EXE(PYZ(a.pure), a.scripts, exclude_binaries=True, name="CytoMAP", console=False, icon=icon)
 coll = COLLECT(exe, a.binaries, a.datas, name="CytoMAP")
 app = BUNDLE(
