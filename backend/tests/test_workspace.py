@@ -3,18 +3,23 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
-from cytomap.core.sample import Sample
+from cytomap.core.model import Model
+from cytomap.core.neighbourhoods import cell_centred, effective_size
+from cytomap.core.progress import silent
+from cytomap.core.sample import GateShape, Sample, Surface
 from cytomap.io import workspace
 from cytomap.project import Project
 
 
 def example() -> Sample:
     return Sample(
-        "Tissue é/1",
-        {"X": np.array([1.0, np.nan]), "c0": np.array([0.1, 2])},
-        {("T",): np.array([True, False]), ("T", "Ki67+"): np.array([False, False])},
+        name="Tissue é/1",
+        channels={"X": np.array([1.0, np.nan]), "c0": np.array([0.1, 2])},
+        gates={("T",): np.array([True, False]), ("T", "Ki67+"): np.array([False, False])},
         group=2,
         annotation=1.5,
     )
@@ -22,8 +27,8 @@ def example() -> Sample:
 
 def test_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "a.cytomap"
-    workspace.save(path, [example(), Sample("Empty", {"X": np.array([])})])
-    loaded, empty = workspace.load(path)
+    workspace.save(path, [example(), Sample(name="Empty", channels={"X": np.array([])})])
+    loaded, empty = workspace.load(path).samples
     original = example()
     assert (loaded.name, loaded.group, loaded.annotation) == ("Tissue é/1", 2, 1.5)
     assert list(loaded.channels) == ["X", "c0"]
@@ -32,6 +37,39 @@ def test_round_trip(tmp_path: Path) -> None:
     for gate, members in original.gates.items():
         np.testing.assert_array_equal(loaded.gates[gate], members)
     assert empty.n_cells == 0
+
+
+def test_keeps_analysis_results(tmp_path: Path) -> None:
+    sample = Sample(
+        name="s",
+        channels={axis: np.arange(6.0) for axis in "XYZ"},
+        gates={("T",): np.ones(6, dtype=bool)},
+        labels={"Regions": np.arange(6, dtype=np.int32)},
+        shapes={("T",): GateShape(("X", "Y"), [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)])},
+        surfaces={"S": Surface(np.eye(3), np.array([[0, 1, 2]], np.int32), 1.5, 20, "T")},
+    )
+    hoods = sample.neighbourhoods["cell"] = cell_centred(sample, [], 2, silent)
+    effective_size(sample, hoods, silent)
+    model = Model("Regions", "k-means", "cell", {"a": [1]}, 2, centres=np.eye(2), names=["x", "y"])
+    path = tmp_path / "a.cytomap"
+    workspace.save(path, [sample], {"Regions": model})
+    contents = workspace.load(path)
+    # Saving what was loaded gives the same thing, so nothing was dropped.
+    again = tmp_path / "b.cytomap"
+    workspace.save(again, contents.samples, contents.models)
+    with zipfile.ZipFile(path) as a, zipfile.ZipFile(again) as b:
+        assert a.namelist() == b.namelist()
+        for name in a.namelist():
+            if name.endswith(".parquet"):
+                one, two = (pq.read_table(pa.BufferReader(z.read(name))) for z in (a, b))
+                assert one.equals(two), name
+            else:
+                assert a.read(name) == b.read(name), name
+    [loaded] = contents.samples
+    assert loaded.shapes == sample.shapes and loaded.surfaces["S"].size == 1.5
+    np.testing.assert_array_equal(loaded.neighbourhoods["cell"].counts, hoods.counts)
+    assert loaded.neighbourhoods["cell"].effective_size is not None
+    loaded.labels["Regions"][0] = 5
 
 
 def test_failed_save_keeps_the_previous_file(tmp_path: Path) -> None:

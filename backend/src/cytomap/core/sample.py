@@ -3,37 +3,121 @@
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 GatePath = tuple[str, ...]
+Scan = Literal["raster", "cell"]
+DataType = Literal["cells", "raster", "cell"]
+SCAN_NAMES = {"raster": "raster scanned neighbourhoods", "cell": "cell centred neighbourhoods"}
 AXES = ("X", "Y", "Z")
+
+CELL_COUNT = "Cells per neighbourhood"
 
 _POSITION_WORD = "(position|pos|centroid|center|centre)?"
 
 
 @dataclass
-class Sample:
-    """Cells are rows; ``channels`` maps a display name to one value per cell.
+class Table:
+    """Rows are cells or neighbourhoods."""
 
-    Tissue position is always in the channels named X, Y and Z.
-    """
-
-    name: str
     channels: dict[str, NDArray[np.float64]]
-    gates: dict[GatePath, NDArray[np.bool_]] = field(default_factory=dict)
-    group: int = 1
-    annotation: float = 0
+    """For neighbourhoods, the sum over the cells inside. Includes X, Y and Z."""
+    gates: dict[GatePath, NDArray[Any]] = field(default_factory=dict)
+    """Membership for cells; number of cells for neighbourhoods."""
+    labels: dict[str, NDArray[np.int32]] = field(default_factory=dict)
+    """Cluster or region number given by each model; 0 means none."""
 
     def __post_init__(self) -> None:
-        columns = [*self.channels.values(), *self.gates.values()]
+        columns = [*self.channels.values(), *self.gates.values(), *self.labels.values()]
         if len({len(column) for column in columns}) > 1:
-            raise ValueError(f"Columns of sample {self.name!r} have different lengths")
+            raise ValueError("Columns have different lengths")
+
+    def __len__(self) -> int:
+        return len(next(iter(self.channels.values()), ()))
+
+    def column(self, name: str) -> NDArray[np.float64]:
+        """A channel, a model's labels, or something known about every neighbourhood."""
+        if name in self.channels:
+            return self.channels[name]
+        if name in self.labels:
+            return self.labels[name].astype(np.float64)
+        raise KeyError(name)
+
+    def column_names(self) -> list[str]:
+        return [*self.channels, *self.labels]
+
+    def positions(self) -> NDArray[np.float64]:
+        return np.column_stack([self.channels[axis] for axis in AXES])
+
+
+@dataclass
+class Neighbourhoods(Table):
+    counts: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
+    """All cells in each neighbourhood, whatever their type."""
+    size: float = 1
+    """Area in mm2 if ``flat``, otherwise volume in mm3."""
+    flat: bool = True
+    radius: float = 0
+    dimensions: Literal[2, 3] = 2
+    """2 if each neighbourhood is a circle through the whole thickness of the tissue."""
+    averaged: bool = False
+    """Channels hold averages rather than sums, as MATLAB's slow scan did."""
+    effective_size: NDArray[np.float64] | None = None
+    """Size of the part inside the tissue. Slow to work out, so filled in when first needed."""
+
+    def column(self, name: str) -> NDArray[np.float64]:
+        if name == CELL_COUNT:
+            return self.counts.astype(np.float64)
+        return super().column(name)
+
+    def column_names(self) -> list[str]:
+        return [*super().column_names(), CELL_COUNT]
+
+
+@dataclass
+class GateShape:
+    """How a gate was drawn. ``points`` are polygon corners in the units of ``axes``."""
+
+    axes: tuple[str, str]
+    points: list[tuple[float, float]]
+
+
+@dataclass
+class Surface:
+    """A tissue boundary: triangles in 3D, or line segments in 2D, joining ``points``."""
+
+    points: NDArray[np.float64]
+    faces: NDArray[np.int32]
+    size: float
+    alpha: float
+    source: str
+
+
+@dataclass
+class Sample(Table):
+    """One tissue sample. Tissue position is always in the channels X, Y and Z."""
+
+    name: str = ""
+    group: int = 1
+    annotation: float = 0
+    shapes: dict[GatePath, GateShape] = field(default_factory=dict)
+    """Drawn gates only: others came from the imported files."""
+    neighbourhoods: dict[Scan, Neighbourhoods] = field(default_factory=dict)
+    surfaces: dict[str, Surface] = field(default_factory=dict)
 
     @property
     def n_cells(self) -> int:
-        return len(next(iter(self.channels.values()), ()))
+        return len(self)
+
+    def table(self, data: DataType) -> Table:
+        if data == "cells":
+            return self
+        if data not in self.neighbourhoods:
+            raise ValueError(f"{self.name} has no {SCAN_NAMES[data]}. Make them first")
+        return self.neighbourhoods[data]
 
 
 def guess_position(columns: Iterable[str], axis: str) -> str | None:

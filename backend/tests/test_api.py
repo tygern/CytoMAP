@@ -12,7 +12,7 @@ from cytomap.project import Project
 
 @pytest.fixture
 def client() -> TestClient:
-    sample = Sample("s", {"X": np.array([1.0, 5, 20]), "Y": np.array([1.0, 5, 20])})
+    sample = Sample(name="s", channels={"X": np.array([1.0, 5, 20]), "Y": np.array([1.0, 5, 20])})
     sample.gates[("T",)] = np.array([True, False, True])
     return TestClient(create_app(Project([sample]), "secret"), base_url="http://127.0.0.1")
 

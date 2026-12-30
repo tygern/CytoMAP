@@ -134,7 +134,7 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
         members = np.zeros(n_cells, dtype=np.bool_)
         members[cell_of_row[file_of_row == index]] = True
         gates[(options.cell_types[file.cell_type],)] = members
-    return Sample(source.name, columns, gates), warnings
+    return Sample(name=source.name, channels=columns, gates=gates), warnings
 
 
 def _check_names(options: CsvOptions) -> None:

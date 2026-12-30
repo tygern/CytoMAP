@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from threading import RLock
 
+from cytomap.core.model import Model
 from cytomap.core.sample import Sample
 from cytomap.io import workspace
 
@@ -12,6 +13,7 @@ class Project:
     def __init__(self, samples: Iterable[Sample] = ()) -> None:
         self.lock = RLock()
         self.samples: dict[int, Sample] = {}
+        self.models: dict[str, Model] = {}
         self.path: Path | None = None
         self.unsaved = False
         self._next_id = 0
@@ -32,15 +34,16 @@ class Project:
 
     def save(self, path: Path) -> None:
         with self.lock:
-            workspace.save(path, list(self.samples.values()))
+            workspace.save(path, list(self.samples.values()), self.models)
             self.path = path
             self.unsaved = False
 
     def open(self, path: Path) -> None:
-        samples = workspace.load(path)
+        contents = workspace.load(path)
         with self.lock:
             self.samples.clear()
-            self.add(samples)
+            self.add(contents.samples)
+            self.models = contents.models
             self.path = path
             self.unsaved = False
 

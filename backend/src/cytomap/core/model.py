@@ -1,0 +1,49 @@
+"""A trained clustering."""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from cytomap.core.sample import DataType
+
+
+@dataclass
+class Model:
+    """A trained clustering, kept so that it can be applied to other samples."""
+
+    name: str
+    algorithm: str
+    data: DataType
+    """The kind of rows it was trained on."""
+    options: dict[str, Any]
+    n_clusters: int
+    centres: np.ndarray | None = None
+    """For algorithms that assign rows to the nearest centre."""
+    mixture: dict[str, np.ndarray] | None = None
+    colours: list[str] = field(default_factory=list)
+    """One for each region, starting from region 1."""
+    names: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.colours = self.colours or region_colours(self.n_clusters)
+        self.names = self.names or [f"Region {i + 1}" for i in range(self.n_clusters)]
+
+
+def region_colours(n: int) -> list[str]:
+    """Spread evenly from blue through green and yellow to red."""
+    stops = np.array(
+        [
+            [48, 18, 59],
+            [65, 105, 225],
+            [27, 200, 220],
+            [100, 220, 90],
+            [240, 200, 40],
+            [225, 90, 25],
+        ]
+        + [[122, 4, 3]],
+        dtype=float,
+    )
+    at = np.linspace(0, len(stops) - 1, max(n, 2))[:n] if n > 1 else np.array([1.0])
+    rgb = np.column_stack([np.interp(at, range(len(stops)), channel) for channel in stops.T])
+    return [f"#{int(r):02x}{int(g):02x}{int(b):02x}" for r, g, b in rgb]
