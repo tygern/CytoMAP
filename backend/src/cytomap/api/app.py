@@ -179,6 +179,7 @@ def create_app(
             sample, notes = csv_import.load_sample(sources[choice.path], options)
             sample.name = choice.name.strip() or sample.name
             sample.group, sample.annotation = choice.group, choice.annotation
+            sample.microns = choice.microns or 1
             samples.append(sample)
             warnings += notes
         jobs.exclusively(lambda: project.add(samples))
@@ -232,6 +233,7 @@ def _describe(sample_id: int, sample: Sample) -> SampleInfo:
         name=sample.name,
         group=sample.group,
         annotation=sample.annotation,
+        microns=sample.microns,
         n_cells=sample.n_cells,
         channels=list(sample.channels),
         gates=[

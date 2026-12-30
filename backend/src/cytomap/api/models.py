@@ -1,6 +1,6 @@
 """Shapes of the JSON exchanged with the interface."""
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -65,6 +65,7 @@ class SampleInfo(BaseModel):
     name: str
     group: int
     annotation: float | None
+    microns: float
     n_cells: int
     channels: list[str]
     gates: list[GateInfo]
@@ -140,6 +141,8 @@ class CsvSampleChoice(BaseModel):
     name: str
     group: int = 1
     annotation: float | None = None
+    microns: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+    """Micrometres in one unit of the positions."""
 
 
 class CsvImportRequest(BaseModel):
@@ -202,6 +205,8 @@ class SampleChange(BaseModel):
     name: str | None = None
     group: int | None = None
     annotation: float | None = None
+    microns: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+    """Micrometres in one unit of the positions."""
 
 
 class SurfaceChange(BaseModel):

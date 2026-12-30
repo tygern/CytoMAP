@@ -558,6 +558,8 @@ export interface components {
             group: number;
             /** Annotation */
             annotation?: number | null;
+            /** Microns */
+            microns?: number | null;
         };
         /** CsvSampleInfo */
         CsvSampleInfo: {
@@ -896,6 +898,8 @@ export interface components {
             group?: number | null;
             /** Annotation */
             annotation?: number | null;
+            /** Microns */
+            microns?: number | null;
         };
         /** SampleInfo */
         SampleInfo: {
@@ -907,6 +911,8 @@ export interface components {
             group: number;
             /** Annotation */
             annotation: number | null;
+            /** Microns */
+            microns: number;
             /** N Cells */
             n_cells: number;
             /** Channels */

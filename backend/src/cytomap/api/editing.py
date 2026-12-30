@@ -27,6 +27,7 @@ from cytomap.core.editing import (
     rename_channel,
     rename_gate,
     set_gate,
+    set_microns,
 )
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
@@ -151,6 +152,8 @@ def editing_routes(
                 sample.group = request.group
             if "annotation" in request.model_fields_set:
                 sample.annotation = request.annotation
+            if request.microns is not None:
+                set_microns(sample, request.microns)
 
         return change(work)
 

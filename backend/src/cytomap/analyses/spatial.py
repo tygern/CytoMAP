@@ -34,7 +34,7 @@ from cytomap.analyses.common import (
 )
 from cytomap.core import distances as measure
 from cytomap.core import surfaces
-from cytomap.core.editing import set_channel, set_gate
+from cytomap.core.editing import set_channel, set_gate, set_neighbourhoods
 from cytomap.core.sample import GatePath, Sample, Surface
 
 SECTION = "Distances and patterns"
@@ -432,7 +432,8 @@ def add_cells(sample: Sample, channels: dict[str, np.ndarray], gate: tuple[str, 
     if gate in sample.gates:
         new |= sample.gates[gate].astype(np.bool_)
     sample.gates[gate] = new
-    sample.neighbourhoods = {}
+    for scan in list(sample.neighbourhoods):
+        set_neighbourhoods(sample, scan, None)
 
 
 def make_cell_type(sample: Sample, path: GatePath, member: np.ndarray, replace: bool) -> None:

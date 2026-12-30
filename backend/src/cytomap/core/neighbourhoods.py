@@ -155,7 +155,7 @@ def _hull_sizes(sample: Sample, hoods: Neighbourhoods, progress: Progress) -> Fl
     cells = cells[np.isfinite(cells).all(axis=1)]
     tree = cKDTree(cells[:, : hoods.dimensions])
     points = cells[:, :2] if hoods.flat else cells
-    scale = 1000 ** points.shape[1]
+    scale = (1000 / sample.microns) ** points.shape[1]
 
     def measure(rows: NDArray[np.intp]) -> Floats:
         found = tree.query_ball_point(centres[rows][:, : hoods.dimensions], _inside(hoods.radius))
@@ -208,12 +208,13 @@ def _scan(
     spheres: bool,
 ) -> Neighbourhoods:
     dimensions: Literal[2, 3] = 3 if spheres else 2
+    unit = sample.microns / 1000  # millimetres
     if thickness == 0:
-        size = np.pi * radius**2 / 1000**2
+        size = np.pi * radius**2 * unit**2
     elif dimensions == 2:
-        size = np.pi * radius**2 * thickness / 1000**3
+        size = np.pi * radius**2 * thickness * unit**3
     else:
-        size = 4 / 3 * np.pi * radius**3 / 1000**3
+        size = 4 / 3 * np.pi * radius**3 * unit**3
     everything = [np.ones(len(sample))]
     counts = _totals(sample, centres, radius, dimensions, everything, progress)[:, 0]
     hoods = Neighbourhoods(

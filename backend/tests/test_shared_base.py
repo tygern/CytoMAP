@@ -3,10 +3,18 @@
 import numpy as np
 import pytest
 
-from cytomap.core.editing import inside_shape, rename_channel, set_channel, set_gate
+from cytomap.core.editing import (
+    inside_shape,
+    remove_channel,
+    rename_channel,
+    set_channel,
+    set_gate,
+    set_microns,
+    set_neighbourhoods,
+)
 from cytomap.core.neighbourhoods import fill_missing, raster_scan
 from cytomap.core.progress import silent
-from cytomap.core.sample import GateShape, Sample
+from cytomap.core.sample import GateShape, Neighbourhoods, Sample, Surface
 from cytomap.project import Project
 
 
@@ -84,3 +92,71 @@ def test_failed_work_changes_nothing() -> None:
         s.channels["Bad"] = np.zeros(3)
         project.samples[0] = s
     assert (s.gates, s.channels) == before and project.samples[0] is s
+
+
+def hoods_of(sample: Sample, averaged: bool = False) -> Neighbourhoods:
+    hoods = Neighbourhoods(
+        channels={a: np.zeros(2) for a in "XYZ"} | {"CD3": np.array([12.0, 0])},
+        counts=np.array([4, 2]),
+        measured={"CD3": np.array([3, 0])},
+        averaged=averaged,
+        flat=True,
+        size=2.0,
+    )
+    sample.neighbourhoods["raster"] = hoods
+    return hoods
+
+
+def plain() -> Sample:
+    return Sample(name="S", channels={a: np.arange(3.0) for a in ("X", "Y", "Z", "CD3")})
+
+
+def test_averages_and_totals_use_only_cells_with_a_value() -> None:
+    hoods = hoods_of(plain())
+    np.testing.assert_array_equal(hoods.average("CD3"), [4, np.nan])
+    np.testing.assert_array_equal(hoods.total("CD3"), [12, np.nan])
+    hoods = hoods_of(plain(), averaged=True)
+    np.testing.assert_array_equal(hoods.average("CD3"), [12, np.nan])
+    np.testing.assert_array_equal(hoods.total("CD3"), [36, np.nan])
+
+
+def test_a_cell_channel_cannot_erase_a_neighbourhood_result() -> None:
+    sample = plain()
+    hoods = hoods_of(sample)
+    hoods.set_own("Score", np.array([5, np.inf]))
+    np.testing.assert_array_equal(hoods.average("Score"), [5, np.nan])
+    with pytest.raises(ValueError, match="already uses the name Score"):
+        set_channel(sample, "Score", np.zeros(3))
+    remove_channel(sample, "Score")
+    assert "Score" in hoods.channels
+
+
+def test_undefined_values_become_blank() -> None:
+    sample = plain()
+    set_channel(sample, "Ratio", np.array([1, np.inf, -np.inf]))
+    np.testing.assert_array_equal(sample.channels["Ratio"], [1, np.nan, np.nan])
+
+
+def test_replacing_a_scan_clears_the_regions_cells_got_from_it() -> None:
+    sample = plain()
+    hoods_of(sample).labels["R"] = np.array([1, 2], np.int32)
+    sample.labels |= {"R": np.ones(3, np.int32), "Other": np.ones(3, np.int32)}
+    assert set_neighbourhoods(sample, "raster", None)
+    assert list(sample.labels) == ["Other"] and not sample.neighbourhoods
+
+
+def test_surfaces_follow_their_channel() -> None:
+    sample = plain()
+    faces = np.array([[0, 1], [1, 2], [2, 0]], np.int32)
+    sample.surfaces["W"] = Surface(np.eye(3)[:, :2], faces, 1, 1, 1, axes=("CD3", "Y"))
+    rename_channel(sample, "CD3", "Marker")
+    assert sample.surfaces["W"].axes == ("Marker", "Y")
+    set_channel(sample, "Marker", np.zeros(3))
+    assert sample.surfaces["W"].axes == ("Marker (earlier)", "Y")
+
+
+def test_sizes_follow_the_unit_of_the_positions() -> None:
+    sample = plain()
+    hoods = hoods_of(sample)
+    set_microns(sample, 1000)
+    assert hoods.size == 2e6

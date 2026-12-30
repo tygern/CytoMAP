@@ -126,9 +126,7 @@ def equation(context: Context, options: EquationOptions) -> Result:
     rows = []
     for sample, table, values in made:
         if isinstance(table, Neighbourhoods):
-            table.channels[name] = values
-            # This is not a total, so it must not be divided by the number of cells.
-            table.measured[name] = np.ones(len(table), dtype=np.int64)
+            table.set_own(name, values)
         else:
             notes += lost_outlines(sample, set_channel(sample, name, values))
         known = values[np.isfinite(values)]

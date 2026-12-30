@@ -24,7 +24,7 @@ class Table:
     """Rows are cells or neighbourhoods."""
 
     channels: dict[str, NDArray[np.float64]]
-    """For neighbourhoods, the sum over the cells inside. Includes X, Y and Z."""
+    """Includes X, Y and Z. For neighbourhoods, use ``average`` or ``total`` to read these."""
     gates: dict[GatePath, NDArray[Any]] = field(default_factory=dict)
     """Membership for cells; number of cells for neighbourhoods."""
     labels: dict[str, NDArray[np.int32]] = field(default_factory=dict)
@@ -65,6 +65,9 @@ class Neighbourhoods(Table):
     """2 if each neighbourhood is a circle through the whole thickness of the tissue."""
     measured: dict[str, NDArray[np.int64]] = field(default_factory=dict)
     """Cells that have a value, for channels where some do not."""
+    own: set[str] = field(default_factory=set)
+    """Channels worked out for the neighbourhoods themselves, such as from an equation. They are
+    neither totals nor averages of a channel that the cells have."""
     averaged: bool = False
     """Channels hold averages rather than sums, as MATLAB's slow scan did."""
     effective_size: NDArray[np.float64] | None = None
@@ -79,16 +82,41 @@ class Neighbourhoods(Table):
         return [*super().column_names(), CELL_COUNT]
 
     def average(self, name: str) -> NDArray[np.float64]:
-        """A channel's average over the cells that have a value. Blank where there are none."""
-        if self.averaged or name in AXES or name not in self.channels:
+        """A channel's average over the cells that have a value. Blank where there are none.
+
+        Use this unless a total was asked for. Anything else is given as it is.
+        """
+        if name in AXES or name in self.own or name not in self.channels:
             return self.column(name)
-        cells = self.measured.get(name, self.counts)
+        cells = self.known(name)
+        if self.averaged:
+            return np.where(cells > 0, self.channels[name], np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(cells > 0, self.channels[name] / cells, np.nan)
 
+    def total(self, name: str) -> NDArray[np.float64]:
+        """A channel added up over the cells. Blank where none has a value."""
+        if name in AXES or name in self.own or name not in self.channels:
+            return self.column(name)
+        cells = self.known(name)
+        values = self.channels[name] * cells if self.averaged else self.channels[name]
+        return np.where(cells > 0, values, np.nan)
+
+    def known(self, name: str) -> NDArray[np.int64]:
+        """How many cells in each neighbourhood have a value for a channel."""
+        return self.measured.get(name, self.counts)
+
+    def set_own(self, name: str, values: NDArray[np.float64]) -> None:
+        """Make or replace a channel that belongs to the neighbourhoods, not to their cells."""
+        if len(values) != len(self):
+            raise ValueError("A channel needs one value for every neighbourhood")
+        self.channels[name] = np.where(np.isfinite(values), values, np.nan)
+        self.measured.pop(name, None)
+        self.own.add(name)
+
     def forget(self, *, channel: str | None = None, gate: GatePath | None = None) -> None:
         """Work something out again when it is next needed, because the cells have changed."""
-        if channel is not None:
+        if channel is not None and channel not in self.own:
             self.channels.pop(channel, None)
             self.measured.pop(channel, None)
         if gate is not None:
@@ -143,6 +171,8 @@ class Sample(Table):
     group: int = 1
     annotation: float | None = None
     """A value to correlate with, or None if nobody has entered one."""
+    microns: float = 1.0
+    """Micrometres in one unit of X, Y and Z. Only areas, volumes and densities need it."""
     shapes: dict[GatePath, GateShape] = field(default_factory=dict)
     """Drawn gates only: others came from the imported files."""
     neighbourhoods: dict[Scan, Neighbourhoods] = field(default_factory=dict)

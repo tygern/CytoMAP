@@ -117,7 +117,10 @@ def columns(sample: Sample, table: Table, wanted: list[ColumnRef]) -> list[np.nd
             column.name in table.channels or column.name == CELL_COUNT
         ):
             try:
-                found.append(table.column(column.name))
+                if isinstance(table, Neighbourhoods):
+                    found.append(table.average(column.name))
+                else:
+                    found.append(table.column(column.name))
             except KeyError:
                 raise HTTPException(404, f"{sample.name} has no {column.name}") from None
         else:

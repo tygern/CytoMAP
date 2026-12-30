@@ -3,11 +3,21 @@
 Always change cell types and channels here, so that everything worked out from them follows.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 
 from cytomap.core.gating import cells_in_shape
-from cytomap.core.sample import GatePath, GateShape, Sample, Table
+from cytomap.core.sample import (
+    AXES,
+    GatePath,
+    GateShape,
+    Neighbourhoods,
+    Sample,
+    Scan,
+    Table,
+)
 
 
 def members_of(sample: Sample, path: GatePath) -> np.ndarray:
@@ -57,15 +67,47 @@ def set_gate(
 def set_channel(sample: Sample, name: str, values: np.ndarray) -> list[str]:
     """Make or replace a channel. Returns gates that were drawn on the old values.
 
-    Those keep their cells but lose their outline, which would no longer fit.
+    Those keep their cells but lose their outline, which would no longer fit. Undefined values, such
+    as from dividing by zero, become blank.
     """
     if len(values) != len(sample):
         raise ValueError("A channel needs one value for every cell")
+    if name in sample.labels or any(name in t.own for t in sample.neighbourhoods.values()):
+        raise ValueError(
+            f"{sample.name} already uses the name {name} for regions or for neighbourhoods. "
+            "Choose another"
+        )
     replaced = name in sample.channels
-    sample.channels[name] = np.asarray(values, dtype=np.float64)
+    values = np.asarray(values, dtype=np.float64)
+    sample.channels[name] = np.where(np.isfinite(values), values, np.nan)
     for table in sample.neighbourhoods.values():
         table.forget(channel=name)
     return _detach(sample, name) if replaced else []
+
+
+def set_neighbourhoods(sample: Sample, scan: Scan, table: Neighbourhoods | None) -> bool:
+    """Replace or remove one kind of neighbourhoods, with the regions that cells got from them.
+
+    Returns whether there were any before.
+    """
+    old = sample.neighbourhoods.pop(scan, None)
+    if old is not None:
+        for name in old.labels:
+            sample.labels.pop(name, None)
+    if table is not None:
+        sample.neighbourhoods[scan] = table
+    return old is not None
+
+
+def set_microns(sample: Sample, microns: float) -> None:
+    """Say how long one unit of the positions is, and correct the sizes of neighbourhoods."""
+    ratio = microns / sample.microns
+    sample.microns = microns
+    for table in sample.neighbourhoods.values():
+        scale = ratio ** (2 if table.flat else 3)
+        table.size *= scale
+        if table.effective_size is not None:
+            table.effective_size = table.effective_size * scale
 
 
 def rename_channel(sample: Sample, old: str, new: str) -> None:
@@ -74,8 +116,11 @@ def rename_channel(sample: Sample, old: str, new: str) -> None:
             raise ValueError(f"{sample.name} already has a channel called {new}")
     sample.channels = {new if k == old else k: v for k, v in sample.channels.items()}
     for table in sample.neighbourhoods.values():
+        if old in table.own:
+            continue
         table.channels = {new if k == old else k: v for k, v in table.channels.items()}
         table.measured = {new if k == old else k: v for k, v in table.measured.items()}
+    _rename_axis(sample, old, new)
     for path, shape in sample.shapes.items():
         if old in shape.axes:
             x, y = (new if axis == old else axis for axis in shape.axes)
@@ -90,7 +135,17 @@ def remove_channel(sample: Sample, name: str) -> list[str]:
     return _detach(sample, name)
 
 
+def _rename_axis(sample: Sample, old: str, new: str) -> None:
+    for name, surface in sample.surfaces.items():
+        if old in surface.axes:
+            axes = tuple(new if axis == old else axis for axis in surface.axes)
+            sample.surfaces[name] = replace(surface, axes=axes)
+
+
 def _detach(sample: Sample, channel: str) -> list[str]:
+    # A surface keeps its shape, but must not be used with values that it was not drawn on.
+    if channel not in AXES:
+        _rename_axis(sample, channel, f"{channel} (earlier)")
     gone = [path for path, shape in sample.shapes.items() if channel in shape.axes]
     for path in gone:
         del sample.shapes[path]
@@ -133,6 +188,7 @@ def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
         shapes=dict(sample.shapes),
         group=sample.group,
         annotation=sample.annotation,
+        microns=sample.microns,
     )
 
 
@@ -171,6 +227,7 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         labels={m: np.concatenate([s.labels[m] for s in samples]) for m in labels},
         group=samples[0].group,
         annotation=samples[0].annotation,
+        microns=samples[0].microns,
     )
     # A cell in two overlapping samples counts once, with the cell types it has in either. Cells
     # that look alike within one sample are different cells.

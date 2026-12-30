@@ -36,6 +36,7 @@ from cytomap.analyses.common import (
 from cytomap.analyses.spatial import make_cell_type
 from cytomap.core import clustering
 from cytomap.core.clustering import Algorithm, Criterion
+from cytomap.core.editing import set_neighbourhoods
 from cytomap.core.equations import evaluate, names_in
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import Compatibility, cell_centred, raster_scan, thickness_of
@@ -122,8 +123,7 @@ def neighbourhoods(context: Context, options: NeighbourhoodOptions) -> Result:
         rows.append([sample.name, len(table), int(used.sum()), float(average)])
     replaced = False
     for sample, table in made:
-        replaced |= bool(sample.neighbourhoods.get("raster" if raster else "cell"))
-        sample.neighbourhoods["raster" if raster else "cell"] = table
+        replaced |= set_neighbourhoods(sample, "raster" if raster else "cell", table)
     columns = ["Sample", "Neighbourhoods", "Containing cells", "Average cells in each"]
     result.tables.append(DataTable("Neighbourhoods", columns, rows))
     if replaced:

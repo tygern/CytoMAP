@@ -161,7 +161,7 @@ def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[s
         hoods[scan] = _save_table(archive, f"{place}/{scan}", table, extra) | {
             key: getattr(table, key) for key in ("size", "flat", "radius", "dimensions", "averaged")
         }
-        hoods[scan]["measured"] = measured
+        hoods[scan] |= {"measured": measured, "own": sorted(table.own)}
     surfaces = {}
     for i, (name, surface) in enumerate(sample.surfaces.items()):
         surfaces[name] = {
@@ -173,6 +173,7 @@ def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[s
         "name": sample.name,
         "group": sample.group,
         "annotation": sample.annotation,
+        "microns": sample.microns,
         "shapes": [
             {
                 "gate": list(gate),
@@ -192,6 +193,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
         name=entry["name"],
         group=entry["group"],
         annotation=entry["annotation"],
+        microns=float(entry.get("microns", 1)),
         **_load_table(archive, entry)[0],
     )
     for shape in entry.get("shapes", []):
@@ -206,6 +208,8 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             **columns,
             counts=extra["counts"],
             effective_size=extra.get("effective"),
+            # Older files did not say, but such channels have no counterpart in the cells.
+            own=set(saved.get("own", set(columns["channels"]) - set(sample.channels))),
             measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
             **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
         )

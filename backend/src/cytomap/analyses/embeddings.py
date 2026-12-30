@@ -24,7 +24,7 @@ from cytomap.analyses.spatial import note_detached
 from cytomap.core import embedding
 from cytomap.core.editing import set_channel
 from cytomap.core.prepare import IntensityNormalisation, Normalisation
-from cytomap.core.sample import Sample
+from cytomap.core.sample import Neighbourhoods
 
 Method = Literal[
     "UMAP",
@@ -190,10 +190,10 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
             column = np.full(len(table), np.nan)
             column[data.row_in_sample[own]] = full[own, axis]
             channel = f"{name} {axis + 1}"
-            if isinstance(table, Sample):
-                note_detached(result, table, channel, set_channel(table, channel, column))
+            if isinstance(table, Neighbourhoods):
+                table.set_own(channel, column)
             else:
-                table.channels[channel] = column
+                note_detached(result, sample, channel, set_channel(sample, channel, column))
     few = plots.thin(len(placed), 10_000)
     owner = data.sample_of_row[rows]
     traces: list[dict[str, object]] = []

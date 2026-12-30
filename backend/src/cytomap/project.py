@@ -117,7 +117,11 @@ def copy_columns(sample: Sample) -> Sample:
     """The same columns in new dictionaries, so that changing one does not change the other."""
 
     def own[T: Table](table: T) -> T:
-        extra = {"measured": dict(table.measured)} if isinstance(table, Neighbourhoods) else {}
+        extra = (
+            {"measured": dict(table.measured), "own": set(table.own)}
+            if isinstance(table, Neighbourhoods)
+            else {}
+        )
         return replace(
             table,
             channels=dict(table.channels),
