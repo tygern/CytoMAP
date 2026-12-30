@@ -47,6 +47,29 @@ try {
       if (await problem.count()) throw new Error(`${title}: ${await problem.innerText()}`)
       return pane
     }
+    /** Wait until the plot is not blank. */
+    const expectPoints = async () => {
+      const plot = page.locator('.pane:visible .canvas > div').first()
+      for (let tries = 0; tries < 20; tries++) {
+        await page.waitForTimeout(400)
+        const bytes = [...await plot.screenshot()]
+        const coloured = await page.evaluate(async (data) => {
+          const bitmap = await createImageBitmap(new Blob([new Uint8Array(data)]))
+          const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')
+          context.drawImage(bitmap, 0, 0)
+          // Leave out the top, where the legend is, and the frame at the edges.
+          const [w, h] = [bitmap.width - 40, Math.floor(bitmap.height * 0.6)]
+          const found = context.getImageData(20, Math.floor(bitmap.height * 0.3), w, h).data
+          let count = 0
+          for (let i = 0; i < found.length; i += 4) {
+            if (Math.max(found[i], found[i + 1], found[i + 2]) - Math.min(found[i], found[i + 1], found[i + 2]) > 60) count++
+          }
+          return count
+        }, bytes)
+        if (coloured > 50) return
+      }
+      throw new Error('The plot is blank')
+    }
     const tickAll = (form, group) =>
       form.getByRole('group', { name: group, exact: true }).getByRole('checkbox', { name: 'All', exact: true }).check()
 
@@ -115,10 +138,18 @@ try {
     await page.locator('.pane:visible .legend button').first().waitFor()
     await page.waitForTimeout(500)
     await shot('9-regions')
+    const canvas = await page.locator('.pane:visible canvas').elementHandle()
     await page.getByRole('checkbox', { name: '3D' }).check()
     await page.waitForTimeout(800)
     await shot('10-3d')
     await page.getByRole('checkbox', { name: '3D' }).uncheck()
+    assert.ok(await canvas.evaluate((c) => c.isConnected), 'changing to 3D should keep the same canvas')
+
+    // A second plot needs graphics of its own, while the first is still open
+    await page.getByRole('button', { name: '+ New plot' }).click()
+    await expectPoints()
+    await page.getByRole('tab', { name: 'Plot 1' }).click()
+    await expectPoints()
     const picture = page.waitForEvent('download')
     await button('Save picture').click()
     await (await picture).saveAs(join(screenshots ?? temporary, 'saved-picture.png'))

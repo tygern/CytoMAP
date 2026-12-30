@@ -48,7 +48,7 @@ export function Explorer({ project, onProject, onError }: Props) {
     samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [],
     x: 'X', y: 'Y', z: 'Z', in3d: false, colour: '', filterBy: '',
   }))
-  const [loaded, setLoaded] = useState<Loaded[] | null>(null)
+  const [loaded, setLoaded] = useState<{ axes: number; items: Loaded[] } | null>(null)
   const [axisSettings, setAxisSettings] = useState<AxisSettings[]>([plainAxis, plainAxis, plainAxis, plainAxis])
   const [square, setSquare] = useState(true)
   const [dark, setDark] = useState(false)
@@ -138,7 +138,7 @@ export function Explorer({ project, onProject, onError }: Props) {
         return { id: r.id, name: r.id, sample: r.sample, columns: list, background: 'background' in r }
       }))
       if (!abort.signal.aborted) {
-        setLoaded(found)
+        setLoaded({ axes: wanted.base, items: found })
         setPicked(null)
       }
     }
@@ -146,9 +146,13 @@ export function Explorer({ project, onProject, onError }: Props) {
     return () => abort.abort()
   }, [request, grey]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const filterAt = wanted.base
-  const colourAt = wanted.base + (names.filterBy ? 1 : 0)
-  const complete = loaded?.every((l) => l.columns.length >= wanted.base) ? loaded : null
+  // Keep showing the old points until new ones arrive. Taking the plot away in between would make the
+  // browser start its graphics again, which is slow and does not work on every computer.
+  const complete = loaded?.items ?? null
+  const shownAxes = loaded?.axes ?? wanted.base
+  const in3d = shownAxes === 3
+  const filterAt = shownAxes
+  const colourAt = shownAxes + (names.filterBy ? 1 : 0)
   const filterRange = useMemo(
     () => (names.filterBy && complete ? range(complete.map((l) => l.columns[filterAt]).filter(Boolean)) : [0, 1]),
     [complete, names.filterBy, filterAt],
@@ -156,14 +160,14 @@ export function Explorer({ project, onProject, onError }: Props) {
 
   const scales = useMemo(() => {
     const shown = complete ?? []
-    const use = settings.in3d ? [0, 1, 2] : [0, 1]
-    const shape = settings.in3d ? [1, 1, 0.6]
+    const use = in3d ? [0, 1, 2] : [0, 1]
+    const shape = in3d ? [1, 1, 0.6]
       : [1, box.width > 100 ? (box.height - 56) / (box.width - 72) : 0.7]
     return makeScales(
       use.map((i) => ({ columns: shown.map((l) => l.columns[i]).filter(Boolean), settings: axisSettings[i] })),
       square, shape,
     )
-  }, [complete, axisSettings, square, settings.in3d, square ? 0 : box.width, square ? 0 : box.height]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [complete, axisSettings, square, in3d, square ? 0 : box.width, square ? 0 : box.height]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const colourRange = useMemo((): [number, number] => {
     if (!names.colour || !complete) return [0, 1]
@@ -234,7 +238,7 @@ export function Explorer({ project, onProject, onError }: Props) {
     return () => { current = false }
   }, [missing.map((m) => m.id).join('\n')]) // eslint-disable-line react-hooks/exhaustive-deps
   const drawnShapes: Shape[] = useMemo(() => {
-    const own = [names.x, names.y, ...(settings.in3d ? [names.z] : [])]
+    const own = [names.x, names.y, ...(in3d ? [names.z] : [])]
     return wantedSurfaces.flatMap(({ id, name }, i) => {
       const shape = shapes[id]
       if (!shape || shape.axes.length > own.length || shape.axes.some((a, j) => a !== own[j])) return []
@@ -242,7 +246,7 @@ export function Explorer({ project, onProject, onError }: Props) {
       if (own.length === 3) corners.forEach((c) => c.length < 3 && c.push(0))
       return [{ id: `surface-${id}`, corners, faces: shape.faces, colour: SERIES[(surfaces.indexOf(name) + 1 + i) % SERIES.length] }]
     })
-  }, [wantedSurfaces.map((s) => s.id).join('\n'), shapes, scales, names.x, names.y, names.z, settings.in3d]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [wantedSurfaces.map((s) => s.id).join('\n'), shapes, scales, names.x, names.y, names.z, in3d]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Gates and drawings are kept in the units of the data, so that they survive a change of scale.
   const show = (points: Point[]): Point[] => points.map(([x, y]) => [toPlot(scales[0], x), toPlot(scales[1], y)])
@@ -593,8 +597,8 @@ export function Explorer({ project, onProject, onError }: Props) {
           {complete && box.width > 0 && (
             <PlotCanvas
               series={series} scales={scales} labels={axisNames.slice(0, scales.length)} shapes={drawnShapes}
-              outlines={outlines} vertices={show(corners)} closed={closed} drawing={tool !== null} dark={dark}
-              size={box} deck={deck} axes={axes} onClick={click}
+              outlines={outlines} vertices={show(corners)} closed={closed} drawing={tool !== null && !in3d} dark={dark}
+              size={box} deck={deck} axes={axes} onClick={click} onFailure={onError}
               picture={image && names.x === 'X' && names.y === 'Y' && !axisSettings[0].log && !axisSettings[1].log ? {
                 url: image.url, opacity: image.opacity,
                 bounds: [
