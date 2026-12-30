@@ -1,8 +1,99 @@
-"""Change the cell types and rows of samples."""
+"""Change the cell types, channels and rows of samples.
+
+Always change cell types and channels here, so that everything worked out from them follows.
+"""
 
 import numpy as np
 
-from cytomap.core.sample import GatePath, Sample, Table
+from cytomap.core.gating import cells_in_shape
+from cytomap.core.sample import GatePath, GateShape, Sample, Table
+
+
+def members_of(sample: Sample, path: GatePath) -> np.ndarray:
+    """Cells of one type, or every cell for the empty path."""
+    if not path:
+        return np.ones(len(sample), dtype=np.bool_)
+    if path not in sample.gates:
+        raise ValueError(f"{sample.name} has no cell type called {'/'.join(path)}")
+    return sample.gates[path].astype(np.bool_)
+
+
+def inside_shape(sample: Sample, shape: GateShape) -> np.ndarray:
+    for axis in shape.axes:
+        if axis not in sample.channels:
+            raise ValueError(f"{sample.name} has no channel called {axis}")
+    x, y = (sample.channels[axis] for axis in shape.axes)
+    return cells_in_shape(x, y, shape)
+
+
+def set_gate(
+    sample: Sample, path: GatePath, member: np.ndarray, shape: GateShape | None = None
+) -> None:
+    """Make or replace a cell type. Cell types inside it lose any cells that it has lost."""
+    # Work everything out first, so that a problem leaves the sample as it was.
+    found = {path: np.asarray(member, dtype=np.bool_)}
+    if len(found[path]) != len(sample):
+        raise ValueError("A cell type needs one value for every cell")
+    for child in sorted(sample.gates, key=len):
+        if len(child) > len(path) and child[: len(path)] == path:
+            parent = child[:-1]
+            while parent not in found and parent not in sample.gates:
+                parent = parent[:-1]
+            within = found.get(parent, sample.gates.get(parent))
+            drawn = sample.shapes.get(child)
+            own = sample.gates[child] if drawn is None else inside_shape(sample, drawn)
+            found[child] = own.astype(np.bool_) & np.asarray(within, dtype=np.bool_)
+    sample.gates.update(found)
+    if shape is None:
+        sample.shapes.pop(path, None)
+    else:
+        sample.shapes[path] = shape
+    for table in sample.neighbourhoods.values():
+        for changed in found:
+            table.forget(gate=changed)
+
+
+def set_channel(sample: Sample, name: str, values: np.ndarray) -> list[str]:
+    """Make or replace a channel. Returns gates that were drawn on the old values.
+
+    Those keep their cells but lose their outline, which would no longer fit.
+    """
+    if len(values) != len(sample):
+        raise ValueError("A channel needs one value for every cell")
+    replaced = name in sample.channels
+    sample.channels[name] = np.asarray(values, dtype=np.float64)
+    for table in sample.neighbourhoods.values():
+        table.forget(channel=name)
+    return _detach(sample, name) if replaced else []
+
+
+def rename_channel(sample: Sample, old: str, new: str) -> None:
+    for table in (sample, *sample.neighbourhoods.values()):
+        if new in table.channels:
+            raise ValueError(f"{sample.name} already has a channel called {new}")
+    sample.channels = {new if k == old else k: v for k, v in sample.channels.items()}
+    for table in sample.neighbourhoods.values():
+        table.channels = {new if k == old else k: v for k, v in table.channels.items()}
+        table.measured = {new if k == old else k: v for k, v in table.measured.items()}
+    for path, shape in sample.shapes.items():
+        if old in shape.axes:
+            x, y = (new if axis == old else axis for axis in shape.axes)
+            sample.shapes[path] = GateShape((x, y), shape.points, shape.log)
+
+
+def remove_channel(sample: Sample, name: str) -> list[str]:
+    """Returns gates that were drawn on it. They keep their cells but lose their outline."""
+    sample.channels.pop(name, None)
+    for table in sample.neighbourhoods.values():
+        table.forget(channel=name)
+    return _detach(sample, name)
+
+
+def _detach(sample: Sample, channel: str) -> list[str]:
+    gone = [path for path, shape in sample.shapes.items() if channel in shape.axes]
+    for path in gone:
+        del sample.shapes[path]
+    return ["/".join(path) for path in gone]
 
 
 def rename_gate(sample: Sample, old: GatePath, new: GatePath) -> None:

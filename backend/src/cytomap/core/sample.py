@@ -63,6 +63,8 @@ class Neighbourhoods(Table):
     radius: float = 0
     dimensions: Literal[2, 3] = 2
     """2 if each neighbourhood is a circle through the whole thickness of the tissue."""
+    measured: dict[str, NDArray[np.int64]] = field(default_factory=dict)
+    """Cells that have a value, for channels where some do not."""
     averaged: bool = False
     """Channels hold averages rather than sums, as MATLAB's slow scan did."""
     effective_size: NDArray[np.float64] | None = None
@@ -76,6 +78,22 @@ class Neighbourhoods(Table):
     def column_names(self) -> list[str]:
         return [*super().column_names(), CELL_COUNT]
 
+    def average(self, name: str) -> NDArray[np.float64]:
+        """A channel's average over the cells that have a value. Blank where there are none."""
+        if self.averaged or name in AXES or name not in self.channels:
+            return self.column(name)
+        cells = self.measured.get(name, self.counts)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(cells > 0, self.channels[name] / cells, np.nan)
+
+    def forget(self, *, channel: str | None = None, gate: GatePath | None = None) -> None:
+        """Work something out again when it is next needed, because the cells have changed."""
+        if channel is not None:
+            self.channels.pop(channel, None)
+            self.measured.pop(channel, None)
+        if gate is not None:
+            self.gates.pop(gate, None)
+
 
 @dataclass
 class GateShape:
@@ -83,6 +101,8 @@ class GateShape:
 
     axes: tuple[str, str]
     points: list[tuple[float, float]]
+    log: tuple[bool, bool] = (False, False)
+    """Whether each axis was logarithmic. Edges are straight on the plot they were drawn on."""
 
 
 @dataclass(eq=False)
@@ -100,6 +120,9 @@ class Surface:
     largest_hole: float = 0
     axes: tuple[str, ...] = ("X", "Y")
     source: str = ""
+    colour: str = ""
+    """Blank to choose one automatically."""
+    opacity: float = 0.3
 
 
 @dataclass
@@ -109,6 +132,7 @@ class Drawing:
     kind: Literal["spots", "outlines"]
     parts: list[list[list[float]]]
     """Each outline's corners. Spots are all in the first part, and may have a Z."""
+    colour: str = ""
 
 
 @dataclass(eq=False)
@@ -117,7 +141,8 @@ class Sample(Table):
 
     name: str = ""
     group: int = 1
-    annotation: float = 0
+    annotation: float | None = None
+    """A value to correlate with, or None if nobody has entered one."""
     shapes: dict[GatePath, GateShape] = field(default_factory=dict)
     """Drawn gates only: others came from the imported files."""
     neighbourhoods: dict[Scan, Neighbourhoods] = field(default_factory=dict)

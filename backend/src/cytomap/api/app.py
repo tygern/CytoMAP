@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from cytomap.api.analysis import analysis_routes, describe_model
+from cytomap.api.analysis import analysis_routes, describe_job, describe_model
 from cytomap.api.editing import editing_routes
 from cytomap.api.files import list_folder
 from cytomap.api.models import (
@@ -19,6 +19,7 @@ from cytomap.api.models import (
     DrawingInfo,
     FolderListing,
     GateInfo,
+    OpenRequest,
     PathRequest,
     PositionColumns,
     ProjectInfo,
@@ -92,9 +93,11 @@ def create_app(
                 warnings=warnings or [],
                 models=[describe_model(model) for model in list(project.models.values())],
                 drawings={
-                    name: DrawingInfo(kind=drawing.kind, parts=drawing.parts)
+                    name: DrawingInfo(kind=drawing.kind, parts=drawing.parts, colour=drawing.colour)
                     for name, drawing in list(project.drawings.items())
                 },
+                revision=project.revision,
+                job=describe_job(job, with_result=False) if (job := jobs.running()) else None,
             )
 
     @app.get("/launch", include_in_schema=False)
@@ -114,9 +117,20 @@ def create_app(
         return describe(notes)
 
     @app.post("/api/project/open")
-    def open_project(request: PathRequest) -> ProjectInfo:
-        jobs.exclusively(lambda: project.open(Path(request.path)))
+    def open_project(request: OpenRequest) -> ProjectInfo:
+        def work() -> None:
+            if project.unsaved and not request.discard:
+                raise HTTPException(409, "There are unsaved changes. Save them first")
+            project.open(Path(request.path))
+
+        jobs.exclusively(work)
         return describe()
+
+    @app.post("/api/project/add")
+    def add_workspace(request: PathRequest) -> ProjectInfo:
+        """Add another workspace's samples, regions and drawings to the ones that are open."""
+        notes = jobs.exclusively(lambda: project.combine(Path(request.path)))
+        return describe(notes)
 
     @app.post("/api/project/save")
     def save_project(request: SaveRequest) -> ProjectInfo:
@@ -215,6 +229,7 @@ def _describe(sample_id: int, sample: Sample) -> SampleInfo:
                 count=int(sample.gates[path].sum()),
                 axes=list(shapes[path].axes) if path in shapes else None,
                 points=shapes[path].points if path in shapes else [],
+                log=shapes[path].log if path in shapes else (False, False),
             )
             for path in as_tree(list(sample.gates))
         ],
@@ -222,7 +237,13 @@ def _describe(sample_id: int, sample: Sample) -> SampleInfo:
         raster=_scan(sample, sample.neighbourhoods.get("raster")),
         cell=_scan(sample, sample.neighbourhoods.get("cell")),
         surfaces=[
-            SurfaceInfo(name=name, size=surface.size, axes=list(surface.axes))
+            SurfaceInfo(
+                name=name,
+                size=surface.size,
+                axes=list(surface.axes),
+                colour=surface.colour,
+                opacity=surface.opacity,
+            )
             for name, surface in list(sample.surfaces.items())
         ],
     )

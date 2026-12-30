@@ -26,7 +26,7 @@ from cytomap.api.models import (
 from cytomap.core.model import Model
 from cytomap.core.progress import Progress
 from cytomap.jobs import Job, Jobs
-from cytomap.project import Project
+from cytomap.project import Project, altered, copy_columns
 
 SHOWN_ROWS = 500
 
@@ -63,15 +63,15 @@ def analysis_routes(
             context = Context(
                 project.samples, project.models, progress, project.drawings, made.extend
             )
-            try:
+            before = {i: copy_columns(sample) for i, sample in project.samples.items()}
+            with project.all_or_nothing():
                 result = chosen.run(context, options)
-            finally:
-                # Even a stopped analysis may have changed the first few samples.
+            if result.changed or made or altered(before, project.samples):
                 project.changed()
             project.add(made)
             return result
 
-        started = _describe(jobs.start(chosen.title, work), with_result=False)
+        started = describe_job(jobs.start(chosen.title, work), with_result=False)
         # It may have finished already. Say it is running, so that the result is asked for.
         return started.model_copy(update={"status": "running"})
 
@@ -83,13 +83,13 @@ def analysis_routes(
     @router.get("/jobs/{job_id}", response_model=JobInfo)
     def get_job(job_id: int) -> Response:
         # Figures can be large and are already plain data, so skip checking them again.
-        return Response(to_json(_describe(find(job_id))), media_type="application/json")
+        return Response(to_json(describe_job(find(job_id))), media_type="application/json")
 
     @router.delete("/jobs/{job_id}")
     def cancel(job_id: int) -> JobInfo:
         job = find(job_id)
         job.stop.set()
-        return _describe(job, with_result=False)
+        return describe_job(job, with_result=False)
 
     @router.get("/jobs/{job_id}/tables/{index}", response_class=Response)
     def download(job_id: int, index: int) -> Response:
@@ -136,7 +136,7 @@ def describe_model(model: Model) -> ModelInfo:
     )
 
 
-def _describe(job: Job, with_result: bool = True) -> JobInfo:
+def describe_job(job: Job, with_result: bool = True) -> JobInfo:
     result = None
     if with_result and job.status == "done" and job.result is not None:
         result = ResultInfo(

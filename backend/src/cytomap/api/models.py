@@ -7,12 +7,23 @@ from pydantic import BaseModel, Field
 from cytomap.core.sample import DataType
 
 
+class ColumnRef(BaseModel):
+    """Channels, results and cell types can share a name, so say which is meant."""
+
+    kind: Literal["channel", "label", "gate", "density"] = "channel"
+    name: str = ""
+    path: list[str] = []
+    """For cell types."""
+
+
 class GateInfo(BaseModel):
     path: list[str]
     count: int
     axes: list[str] | None
     """Set, along with the corners, for gates drawn in CytoMAP."""
     points: list[tuple[float, float]]
+    log: tuple[bool, bool] = (False, False)
+    """Whether each axis was logarithmic."""
 
 
 class ScanInfo(BaseModel):
@@ -26,6 +37,9 @@ class SurfaceInfo(BaseModel):
     name: str
     size: float
     axes: list[str]
+    colour: str
+    """Blank to choose one automatically."""
+    opacity: float
 
 
 class ModelInfo(BaseModel):
@@ -43,13 +57,14 @@ class ModelInfo(BaseModel):
 class DrawingInfo(BaseModel):
     kind: Literal["spots", "outlines"]
     parts: list[list[list[float]]]
+    colour: str = ""
 
 
 class SampleInfo(BaseModel):
     id: int
     name: str
     group: int
-    annotation: float
+    annotation: float | None
     n_cells: int
     channels: list[str]
     gates: list[GateInfo]
@@ -66,6 +81,10 @@ class ProjectInfo(BaseModel):
     warnings: list[str]
     models: list[ModelInfo]
     drawings: dict[str, DrawingInfo]
+    revision: int
+    """Goes up whenever anything changes, so that plots know to load again."""
+    job: "JobInfo | None"
+    """The analysis that is running, without its result."""
 
 
 class FileEntry(BaseModel):
@@ -82,6 +101,11 @@ class FolderListing(BaseModel):
 
 class PathRequest(BaseModel):
     path: str
+
+
+class OpenRequest(PathRequest):
+    discard: bool = False
+    """Open it even though there are unsaved changes."""
 
 
 class SaveRequest(BaseModel):
@@ -115,7 +139,7 @@ class CsvSampleChoice(BaseModel):
     path: str
     name: str
     group: int = 1
-    annotation: float = 0
+    annotation: float | None = None
 
 
 class CsvImportRequest(BaseModel):
@@ -129,13 +153,21 @@ class CsvImportRequest(BaseModel):
     missing_value: float | None = None
 
 
+class RegionFilter(BaseModel):
+    model: str
+    regions: list[int]
+
+
 class PolygonGate(BaseModel):
-    x: str
-    y: str
+    x: ColumnRef
+    y: ColumnRef
+    log: tuple[bool, bool] = (False, False)
     vertices: list[tuple[float, float]]
     data: DataType = "cells"
     parents: list[list[str]] = []
     """Cell types to split. Leave empty to use every row."""
+    region: RegionFilter | None = None
+    """For neighbourhoods, only use those in these regions."""
 
 
 class GateCount(BaseModel):
@@ -172,15 +204,14 @@ class SampleChange(BaseModel):
     annotation: float | None = None
 
 
-class RegionFilter(BaseModel):
-    model: str
-    regions: list[int]
+class SurfaceChange(BaseModel):
+    colour: str = Field(pattern="^(#[0-9a-fA-F]{6})?$")
+    opacity: float = Field(ge=0, le=1)
 
 
 class PointsRequest(BaseModel):
     data: DataType = "cells"
-    columns: list[str]
-    """Channels, or cell types written as "Parent/Child"."""
+    columns: list[ColumnRef]
     gate: list[str] | None = None
     region: RegionFilter | None = None
 

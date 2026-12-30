@@ -55,6 +55,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/project/add": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add Workspace
+         * @description Add another workspace's samples, regions and drawings to the ones that are open.
+         */
+        post: operations["add_workspace_api_project_add_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/project/save": {
         parameters: {
             query?: never;
@@ -344,7 +364,8 @@ export interface paths {
         delete: operations["remove_surface_api_samples__sample_id__surfaces__name__delete"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Edit Surface */
+        patch: operations["edit_surface_api_samples__sample_id__surfaces__name__patch"];
         trace?: never;
     };
     "/api/drawings/{name}": {
@@ -468,6 +489,28 @@ export interface components {
             new_name?: string | null;
         };
         /**
+         * ColumnRef
+         * @description Channels, results and cell types can share a name, so say which is meant.
+         */
+        ColumnRef: {
+            /**
+             * Kind
+             * @default channel
+             * @enum {string}
+             */
+            kind: "channel" | "label" | "gate" | "density";
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Path
+             * @default []
+             */
+            path: string[];
+        };
+        /**
          * CsvImportRequest
          * @description Names map original to imported; anything left out is not imported.
          */
@@ -513,11 +556,8 @@ export interface components {
              * @default 1
              */
             group: number;
-            /**
-             * Annotation
-             * @default 0
-             */
-            annotation: number;
+            /** Annotation */
+            annotation?: number | null;
         };
         /** CsvSampleInfo */
         CsvSampleInfo: {
@@ -537,6 +577,11 @@ export interface components {
             kind: "spots" | "outlines";
             /** Parts */
             parts: number[][][];
+            /**
+             * Colour
+             * @default
+             */
+            colour: string;
         };
         /** FileEntry */
         FileEntry: {
@@ -579,6 +624,17 @@ export interface components {
                 number,
                 number
             ][];
+            /**
+             * Log
+             * @default [
+             *       false,
+             *       false
+             *     ]
+             */
+            log: [
+                boolean,
+                boolean
+            ];
         };
         /** GateRequest */
         GateRequest: {
@@ -665,10 +721,19 @@ export interface components {
         };
         /** NewGate */
         NewGate: {
-            /** X */
-            x: string;
-            /** Y */
-            y: string;
+            x: components["schemas"]["ColumnRef"];
+            y: components["schemas"]["ColumnRef"];
+            /**
+             * Log
+             * @default [
+             *       false,
+             *       false
+             *     ]
+             */
+            log: [
+                boolean,
+                boolean
+            ];
             /** Vertices */
             vertices: [
                 number,
@@ -685,6 +750,7 @@ export interface components {
              * @default []
              */
             parents: string[][];
+            region?: components["schemas"]["RegionFilter"] | null;
             /** Samples */
             samples: number[];
             /** Name */
@@ -694,6 +760,16 @@ export interface components {
              * @default false
              */
             replace: boolean;
+        };
+        /** OpenRequest */
+        OpenRequest: {
+            /** Path */
+            path: string;
+            /**
+             * Discard
+             * @default false
+             */
+            discard: boolean;
         };
         /** PathRequest */
         PathRequest: {
@@ -709,17 +785,26 @@ export interface components {
              */
             data: "cells" | "raster" | "cell";
             /** Columns */
-            columns: string[];
+            columns: components["schemas"]["ColumnRef"][];
             /** Gate */
             gate?: string[] | null;
             region?: components["schemas"]["RegionFilter"] | null;
         };
         /** PolygonGate */
         PolygonGate: {
-            /** X */
-            x: string;
-            /** Y */
-            y: string;
+            x: components["schemas"]["ColumnRef"];
+            y: components["schemas"]["ColumnRef"];
+            /**
+             * Log
+             * @default [
+             *       false,
+             *       false
+             *     ]
+             */
+            log: [
+                boolean,
+                boolean
+            ];
             /** Vertices */
             vertices: [
                 number,
@@ -736,6 +821,7 @@ export interface components {
              * @default []
              */
             parents: string[][];
+            region?: components["schemas"]["RegionFilter"] | null;
         };
         /** PositionColumns */
         PositionColumns: {
@@ -762,6 +848,9 @@ export interface components {
             drawings: {
                 [key: string]: components["schemas"]["DrawingInfo"];
             };
+            /** Revision */
+            revision: number;
+            job: components["schemas"]["JobInfo"] | null;
         };
         /** RegionFilter */
         RegionFilter: {
@@ -817,7 +906,7 @@ export interface components {
             /** Group */
             group: number;
             /** Annotation */
-            annotation: number;
+            annotation: number | null;
             /** N Cells */
             n_cells: number;
             /** Channels */
@@ -865,6 +954,13 @@ export interface components {
             /** High */
             high: number;
         };
+        /** SurfaceChange */
+        SurfaceChange: {
+            /** Colour */
+            colour: string;
+            /** Opacity */
+            opacity: number;
+        };
         /** SurfaceInfo */
         SurfaceInfo: {
             /** Name */
@@ -873,6 +969,10 @@ export interface components {
             size: number;
             /** Axes */
             axes: string[];
+            /** Colour */
+            colour: string;
+            /** Opacity */
+            opacity: number;
         };
         /** SurfaceShape */
         SurfaceShape: {
@@ -968,6 +1068,39 @@ export interface operations {
         };
     };
     open_project_api_project_open_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_workspace_api_project_add_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -1617,6 +1750,42 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    edit_surface_api_samples__sample_id__surfaces__name__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: number;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SurfaceChange"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

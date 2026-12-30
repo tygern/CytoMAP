@@ -1,6 +1,7 @@
 """Change samples, cell types, channels, surfaces and drawings."""
 
 from collections.abc import Callable
+from dataclasses import replace
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
@@ -8,15 +9,26 @@ from fastapi import APIRouter, HTTPException
 from cytomap.analyses.neighbourhoods import labels_for_cells
 from cytomap.api.models import (
     ChannelRequest,
+    ColumnRef,
     DrawingInfo,
     GateRequest,
     NewGate,
     ProjectInfo,
     RenameGate,
     SampleChange,
+    SurfaceChange,
 )
-from cytomap.core.editing import remove_gate, rename_gate
-from cytomap.core.gating import cells_in_polygon
+from cytomap.api.plotting import columns
+from cytomap.core.editing import (
+    inside_shape,
+    members_of,
+    remove_channel,
+    remove_gate,
+    rename_channel,
+    rename_gate,
+    set_gate,
+)
+from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
 from cytomap.core.sample import AXES, Drawing, GatePath, GateShape, Neighbourhoods, Sample
 from cytomap.jobs import Jobs
@@ -32,8 +44,12 @@ def editing_routes(
     router = APIRouter(prefix="/api")
 
     def change(action: Callable[[], object]) -> ProjectInfo:
-        jobs.exclusively(action)
-        project.changed()
+        def work() -> None:
+            with project.all_or_nothing():
+                action()
+            project.changed()
+
+        jobs.exclusively(work)
         return describe()
 
     def find_all(ids: list[int]) -> list[Sample]:
@@ -81,17 +97,31 @@ def editing_routes(
         new = checked_name(request.new_name) if request.new_name is not None else None
 
         def work() -> None:
-            tables = [s.table(request.data) for s in find_all(request.samples)]
-            if new and any(new in t.channels for t in tables):
-                raise ValueError(f"There is already a channel called {new}")
-            if request.data == "cells":
-                tables += [h for i in request.samples for h in find(i).neighbourhoods.values()]
-            for table in tables:
-                table.channels = {
-                    (new or k) if k == request.name else k: v
-                    for k, v in table.channels.items()
-                    if new or k != request.name
-                }
+            samples = find_all(request.samples)
+            if request.data != "cells":
+                for table in (sample.table(request.data) for sample in samples):
+                    if new and new in table.column_names():
+                        raise ValueError(f"There is already a channel called {new}")
+                    table.channels = {
+                        (new or k) if k == request.name else k: v
+                        for k, v in table.channels.items()
+                        if new or k != request.name
+                    }
+                return
+            for sample in samples:
+                if request.name not in sample.channels:
+                    continue
+                if new:
+                    rename_channel(sample, request.name, new)
+                else:
+                    remove_channel(sample, request.name)
+            # Saved regions remember channels by name, so that they can be used on other samples.
+            everywhere = not any(request.name in s.channels for s in project.samples.values())
+            if new and everywhere:
+                for model in project.models.values():
+                    for chosen in model.options.get("channels", []):
+                        if chosen["name"] == request.name:
+                            chosen["name"] = new
 
         return change(work)
 
@@ -107,7 +137,7 @@ def editing_routes(
                 sample.name = name
             if request.group is not None:
                 sample.group = request.group
-            if request.annotation is not None:
+            if "annotation" in request.model_fields_set:
                 sample.annotation = request.annotation
 
         return change(work)
@@ -125,6 +155,18 @@ def editing_routes(
     def remove_surface(sample_id: int, name: str) -> ProjectInfo:
         return change(lambda: find(sample_id).surfaces.pop(name, None))
 
+    @router.patch("/samples/{sample_id}/surfaces/{name}")
+    def edit_surface(sample_id: int, name: str, request: SurfaceChange) -> ProjectInfo:
+        def work() -> None:
+            sample = find(sample_id)
+            if name not in sample.surfaces:
+                raise HTTPException(404, "That surface no longer exists")
+            sample.surfaces[name] = replace(
+                sample.surfaces[name], colour=request.colour, opacity=request.opacity
+            )
+
+        return change(work)
+
     @router.put("/drawings/{name}")
     def save_drawing(name: str, drawing: DrawingInfo) -> ProjectInfo:
         name = checked_name(name)
@@ -137,7 +179,7 @@ def editing_routes(
             nothing = np.zeros(1)
             for part in drawing.parts:
                 cells_in_polygon(nothing, nothing, np.array(part)[:, :2])
-        made = Drawing(drawing.kind, drawing.parts)
+        made = Drawing(drawing.kind, drawing.parts, drawing.colour)
         return change(lambda: project.drawings.update({name: made}))
 
     @router.delete("/drawings/{name}")
@@ -160,65 +202,50 @@ def checked_name(name: str) -> str:
 
 def draw_gate(samples: list[Sample], gate: NewGate, name: str) -> None:
     """Make a cell type inside each chosen parent, in every sample."""
+    if gate.x.kind != "channel" or gate.y.kind != "channel":
+        raise ValueError("Gates on cells need a channel on each axis")
     parents: list[GatePath] = [tuple(p) for p in gate.parents] or [()]
+    shape = GateShape((gate.x.name, gate.y.name), gate.vertices, gate.log)
     for sample in samples:
-        for channel in (gate.x, gate.y):
-            if channel not in sample.channels:
-                raise ValueError(f"{sample.name} has no channel called {channel}")
+        inside = inside_shape(sample, shape)
         for parent in parents:
             path = (*parent, name)
-            if parent and parent not in sample.gates:
-                raise ValueError(f"{sample.name} has no cell type called {'/'.join(parent)}")
             if path in sample.gates and not gate.replace:
                 raise ValueError(f"There is already a cell type called {'/'.join(path)}")
-    shape = GateShape((gate.x, gate.y), gate.vertices)
-    found = [_inside(sample, shape) for sample in samples]
-    for sample, inside in zip(samples, found, strict=True):
-        for parent in parents:
-            path = (*parent, name)
-            sample.gates[path] = inside & _members(sample, parent)
-            sample.shapes[path] = shape
-            _forget_counts(sample, path)
-            # Gates drawn inside this one depend on it.
-            for child in sorted(sample.shapes, key=len):
-                if len(child) > len(path) and child[: len(path)] == path:
-                    within = _members(sample, child[:-1])
-                    sample.gates[child] = _inside(sample, sample.shapes[child]) & within
-                    _forget_counts(sample, child)
+            set_gate(sample, path, inside & members_of(sample, parent), shape)
 
 
 def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: str) -> None:
     """Neighbourhoods inside a gate become a set of regions with one member."""
     if name in project.models and not gate.replace:
         raise ValueError(f"There are already regions called {name}")
-    tables = [sample.table(gate.data) for sample in samples]
-    for table in tables:
-        shape = GateShape((gate.x, gate.y), gate.vertices)
-        try:
-            x, y = (table.column(axis) for axis in shape.axes)
-        except KeyError as error:
-            raise ValueError(f"These neighbourhoods have no {error.args[0]}") from None
-        inside = cells_in_polygon(x, y, np.array(gate.vertices))
-        table.labels[name] = inside.astype(np.int32)
-    for sample, table in zip(samples, tables, strict=True):
+    shape = GateShape((gate.x.name, gate.y.name), gate.vertices, gate.log)
+    options: dict[str, object] = {
+        "axes": [_title(gate.x), _title(gate.y)],
+        "corners": [list(v) for v in gate.vertices],
+        "log": list(gate.log),
+    }
+    if gate.region:
+        options |= {"within": gate.region.model, "regions": gate.region.regions}
+    found = []
+    for sample in samples:
+        table = sample.table(gate.data)
+        x, y = columns(sample, table, [gate.x, gate.y])
+        inside = cells_in_shape(x, y, shape)
+        if gate.region:
+            if gate.region.model not in table.labels:
+                raise ValueError(f"{sample.name} has not been divided using {gate.region.model}")
+            inside &= np.isin(table.labels[gate.region.model], gate.region.regions)
+        found.append((sample, table, inside.astype(np.int32)))
+    for sample in project.samples.values():
+        for table in (sample, *sample.neighbourhoods.values()):
+            table.labels.pop(name, None)
+    for sample, table, labels in found:
+        table.labels[name] = labels
         if isinstance(table, Neighbourhoods):
-            sample.labels[name] = labels_for_cells(sample, table, table.labels[name])
-    options = {"axes": [gate.x, gate.y], "corners": [list(v) for v in gate.vertices]}
+            sample.labels[name] = labels_for_cells(sample, table, labels)
     project.models[name] = Model(name, "Drawn", gate.data, options, 1, names=[name])
 
 
-def _inside(sample: Sample, shape: GateShape) -> np.ndarray:
-    x, y = (sample.channels[axis] for axis in shape.axes)
-    return cells_in_polygon(x, y, np.array(shape.points))
-
-
-def _members(sample: Sample, path: GatePath) -> np.ndarray:
-    if not path:
-        return np.ones(len(sample), dtype=np.bool_)
-    return sample.gates[path].astype(np.bool_)
-
-
-def _forget_counts(sample: Sample, path: GatePath) -> None:
-    """Neighbourhoods count a cell type again when it is next needed."""
-    for table in sample.neighbourhoods.values():
-        table.gates.pop(path, None)
+def _title(column: ColumnRef) -> str:
+    return "/".join(column.path) if column.kind == "gate" else column.name

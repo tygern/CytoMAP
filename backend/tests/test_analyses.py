@@ -83,7 +83,13 @@ def app() -> App:
         saved = app.client.put(f"/api/drawings/{name}", json={"kind": kind, "parts": parts})
         assert saved.status_code == 200, saved.text
     left = [[0, 0], [200, 0], [200, 200], [0, 200]]
-    gate = {"x": "X", "y": "Y", "vertices": left, "name": "Left half", "data": "raster"}
+    gate = {
+        "x": {"name": "X"},
+        "y": {"name": "Y"},
+        "vertices": left,
+        "name": "Left half",
+        "data": "raster",
+    }
     assert app.client.post("/api/gates", json=gate | {"samples": SAMPLES}).status_code == 200
     return app
 
@@ -328,7 +334,13 @@ def test_download_a_table(app: App) -> None:
 
 def test_gates(app: App) -> None:
     corners = [[0, 0], [200, 0], [200, 200], [0, 200]]
-    gate = {"samples": [0, 1], "x": "X", "y": "Y", "vertices": corners, "name": "Left side"}
+    gate = {
+        "samples": [0, 1],
+        "x": {"name": "X"},
+        "y": {"name": "Y"},
+        "vertices": corners,
+        "name": "Left side",
+    }
     made = app.client.post("/api/gates", json=gate | {"parents": [["T"], ["B"]]})
     assert made.status_code == 200, made.text
     sample = app.project.samples[0]
@@ -363,13 +375,22 @@ def test_gates(app: App) -> None:
 def test_points(app: App) -> None:
     import pyarrow as pa
 
-    request = {"data": "raster", "columns": ["X", "Y", "T/Active", "Point density"], "gate": ["B"]}
+    request = {
+        "data": "raster",
+        "columns": [
+            {"name": "X"},
+            {"name": "Y"},
+            {"kind": "gate", "path": ["T", "Active"]},
+            {"kind": "density"},
+        ],
+        "gate": ["B"],
+    }
     response = app.client.post("/api/samples/0/points", json=request)
     assert response.status_code == 200, response.text
     table = pa.ipc.open_stream(response.content).read_all()
     hoods = app.project.samples[0].neighbourhoods["raster"]
     assert table.num_rows == (hoods.gates[("B",)] > 0).sum() and table.num_columns == 4
-    regions = {"columns": ["X"], "region": {"model": "Regions", "regions": [1]}}
+    regions = {"columns": [{"name": "X"}], "region": {"model": "Regions", "regions": [1]}}
     response = app.client.post("/api/samples/0/points", json=regions)
     count = pa.ipc.open_stream(response.content).read_all().num_rows
     assert count == (app.project.samples[0].labels["Regions"] == 1).sum()
@@ -408,7 +429,7 @@ def test_saves_and_reuses_regions(app: App, tmp_path: Path) -> None:
     assert {"Regions", "Clusters"} <= {m["name"] for m in models}
     other.run("neighbourhoods.neighbourhoods", samples=[0], radius=40)
     other.run("neighbourhoods.apply_model", samples=[0], model="Regions")
-    opened = other.client.post("/api/project/open", json=path).json()
+    opened = other.client.post("/api/project/open", json=path | {"discard": True}).json()
     assert [s | {"id": 0} for s in opened["samples"]] == [
         s | {"id": 0} for s in saved.json()["samples"]
     ]

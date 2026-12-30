@@ -24,7 +24,17 @@ from cytomap.core.sample import Drawing, GateShape, Neighbourhoods, Sample, Surf
 
 SUFFIX = ".cytomap"
 FORMAT_VERSION = 1
-SURFACE_FIELDS = ("size", "edge", "alpha", "smallest_region", "largest_hole", "axes", "source")
+SURFACE_FIELDS = (
+    "size",
+    "edge",
+    "alpha",
+    "smallest_region",
+    "largest_hole",
+    "axes",
+    "source",
+    "colour",
+    "opacity",
+)
 
 
 @dataclass
@@ -87,9 +97,12 @@ def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[s
         extra: dict[str, np.ndarray] = {"counts": table.counts}
         if table.effective_size is not None:
             extra["effective"] = table.effective_size
+        measured = list(table.measured)
+        extra |= {f"m{i}": table.measured[name] for i, name in enumerate(measured)}
         hoods[scan] = _save_table(archive, f"{place}/{scan}", table, extra) | {
             key: getattr(table, key) for key in ("size", "flat", "radius", "dimensions", "averaged")
         }
+        hoods[scan]["measured"] = measured
     surfaces = {}
     for i, (name, surface) in enumerate(sample.surfaces.items()):
         surfaces[name] = {
@@ -102,7 +115,12 @@ def _save_sample(archive: zipfile.ZipFile, place: str, sample: Sample) -> dict[s
         "group": sample.group,
         "annotation": sample.annotation,
         "shapes": [
-            {"gate": list(gate), "axes": list(shape.axes), "points": shape.points}
+            {
+                "gate": list(gate),
+                "axes": list(shape.axes),
+                "points": shape.points,
+                "log": list(shape.log),
+            }
             for gate, shape in sample.shapes.items()
         ],
         "neighbourhoods": hoods,
@@ -120,13 +138,16 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
     for shape in entry.get("shapes", []):
         x, y = shape["axes"]
         points = [(float(px), float(py)) for px, py in shape["points"]]
-        sample.shapes[tuple(shape["gate"])] = GateShape((x, y), points)
+        sample.shapes[tuple(shape["gate"])] = GateShape(
+            (x, y), points, tuple(shape.get("log", (False, False)))
+        )
     for scan, saved in entry.get("neighbourhoods", {}).items():
         columns, extra = _load_table(archive, saved)
         sample.neighbourhoods[scan] = Neighbourhoods(
             **columns,
             counts=extra["counts"],
             effective_size=extra.get("effective"),
+            measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
             **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
         )
     for name, saved in entry.get("surfaces", {}).items():
@@ -134,7 +155,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             points=_load_array(archive, saved["points"]),
             faces=_load_array(archive, saved["faces"]),
             axes=tuple(saved["axes"]),
-            **{key: saved[key] for key in SURFACE_FIELDS if key != "axes"},
+            **{key: saved[key] for key in SURFACE_FIELDS if key != "axes" and key in saved},
         )
     return sample
 
@@ -175,7 +196,11 @@ def _load_table(
             "gates": {tuple(gate): column(f"g{i}") for i, gate in enumerate(entry["gates"])},
             "labels": {name: column(f"l{i}") for i, name in enumerate(entry.get("labels", []))},
         },
-        {name: column(name) for name in table.column_names if name in ("counts", "effective")},
+        {
+            name: column(name)
+            for name in table.column_names
+            if name[0] not in "cgl" or name == "counts"
+        },
     )
 
 

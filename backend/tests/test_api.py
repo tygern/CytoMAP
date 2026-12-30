@@ -34,14 +34,20 @@ def test_rejects_other_hosts(signed_in: TestClient) -> None:
 
 
 def test_points_are_arrow_float32(signed_in: TestClient) -> None:
-    response = signed_in.post("/api/samples/0/points", json={"columns": ["X", "Y"]})
+    response = signed_in.post(
+        "/api/samples/0/points", json={"columns": [{"name": "X"}, {"name": "Y"}]}
+    )
     table = pa.ipc.open_stream(response.content).read_all()
     assert table.schema.types == [pa.float32(), pa.float32()]
     assert table["c0"].to_pylist() == [1, 5, 20]
 
 
 def test_gate_preview(signed_in: TestClient) -> None:
-    gate = {"x": "X", "y": "Y", "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]]}
+    gate = {
+        "x": {"name": "X"},
+        "y": {"name": "Y"},
+        "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]],
+    }
     response = signed_in.post("/api/samples/0/gate-preview", json=gate)
     assert response.json() == {"inside": 2, "total": 3}
     # Only the first and last cells are T cells.
@@ -50,14 +56,20 @@ def test_gate_preview(signed_in: TestClient) -> None:
 
 
 def test_bad_requests(signed_in: TestClient) -> None:
-    assert signed_in.post("/api/samples/9/points", json={"columns": ["X"]}).status_code == 404
-    assert signed_in.post("/api/samples/0/points", json={"columns": ["nope"]}).status_code == 404
-    line = {"x": "X", "y": "Y", "vertices": [[0, 0], [10, 0]]}
+    assert (
+        signed_in.post("/api/samples/9/points", json={"columns": [{"name": "X"}]}).status_code
+        == 404
+    )
+    assert (
+        signed_in.post("/api/samples/0/points", json={"columns": [{"name": "nope"}]}).status_code
+        == 404
+    )
+    line = {"x": {"name": "X"}, "y": {"name": "Y"}, "vertices": [[0, 0], [10, 0]]}
     assert signed_in.post("/api/samples/0/gate-preview", json=line).status_code == 422
 
 
 def test_points_in_a_gate(signed_in: TestClient) -> None:
-    request = {"columns": ["X"], "gate": ["T"]}
+    request = {"columns": [{"name": "X"}], "gate": ["T"]}
     response = signed_in.post("/api/samples/0/points", json=request)
     assert pa.ipc.open_stream(response.content).read_all()["c0"].to_pylist() == [1, 20]
     request["gate"] = ["nope"]
@@ -104,13 +116,15 @@ def test_save_does_not_silently_replace_files(signed_in: TestClient, tmp_path: P
 
 def test_file_problems_are_explained(signed_in: TestClient, tmp_path: Path) -> None:
     missing = {"path": str(tmp_path / "gone.cytomap")}
-    response = signed_in.post("/api/project/open", json=missing)
+    response = signed_in.post("/api/project/open", json=missing | {"discard": True})
     assert (response.status_code, response.json()["detail"]) == (
         404,
         "gone.cytomap no longer exists",
     )
     (tmp_path / "bad.cytomap").write_text("x")
-    response = signed_in.post("/api/project/open", json={"path": str(tmp_path / "bad.cytomap")})
+    response = signed_in.post(
+        "/api/project/open", json={"path": str(tmp_path / "bad.cytomap"), "discard": True}
+    )
     assert response.status_code == 422
     assert len(signed_in.get("/api/project").json()["samples"]) == 1
 

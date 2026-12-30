@@ -42,6 +42,9 @@ class Jobs:
         self._ids = itertools.count(1)
         self._working = Lock()
 
+    def running(self) -> Job | None:
+        return next((j for j in reversed(list(self.jobs.values())) if j.status == "running"), None)
+
     def exclusively[T](self, action: Callable[[], T]) -> T:
         """Do something quick that must not overlap with an analysis."""
         if not self._working.acquire(timeout=1):

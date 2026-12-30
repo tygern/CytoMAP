@@ -92,16 +92,23 @@ def fill_missing(
     new_channels = [c for c in channels if c not in hoods.channels and c in sample.channels]
     if not new_gates and not new_channels:
         return
+    # Blank values add nothing, but averages must know how many cells had one.
+    gaps = [] if hoods.averaged else [c for c in new_channels if np.isnan(sample.channels[c]).any()]
     columns = [np.nan_to_num(sample.channels[name]) for name in new_channels]
     columns += [sample.gates[path].astype(np.float64) for path in new_gates]
+    columns += [(~np.isnan(sample.channels[name])).astype(np.float64) for name in gaps]
     sums = _totals(sample, hoods.positions(), hoods.radius, hoods.dimensions, columns, progress)
-    per_channel, per_gate = np.hsplit(sums, [len(new_channels)])
+    per_channel, per_gate, known = np.hsplit(
+        sums, [len(new_channels), len(new_channels) + len(new_gates)]
+    )
     if hoods.averaged:
         per_channel = per_channel / np.maximum(hoods.counts, 1)[:, None]
     for name, values in zip(new_channels, per_channel.T, strict=True):
         hoods.channels[name] = values.copy()
     for path, values in zip(new_gates, per_gate.T, strict=True):
         hoods.gates[path] = values.astype(np.int64)
+    for name, values in zip(gaps, known.T, strict=True):
+        hoods.measured[name] = values.astype(np.int64)
 
 
 def _scan(
