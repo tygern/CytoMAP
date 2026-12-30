@@ -27,7 +27,13 @@ jobs:
       - run: uv run pytest
 
   frontend:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CYTOMAP_FAILURES: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -38,8 +44,15 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       - name: Check that the generated API types are current
+        if: runner.os == 'Linux'
         run: npm --prefix frontend run types && git diff --exit-code frontend/src/schema.ts
       - run: npm --prefix frontend run lint
       - run: npm --prefix frontend run build
       - run: node frontend/e2e/workflow.mjs
       - run: node frontend/e2e/explore.mjs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failure-${{ runner.os }}
+          path: failure.png
+          if-no-files-found: ignore

@@ -574,7 +574,10 @@ export function Explorer({ project, onProject, onError }: Props) {
             <>
               <button onClick={() => begin('polygon')} disabled={!complete}>Draw outline</button>
               <button onClick={() => begin('rectangle')} disabled={!complete}>Draw rectangle</button>
-              <button onClick={() => savePicture('CytoMAP plot.png', deck.current, axes.current, dark)} disabled={!complete}>Save picture</button>
+              <button onClick={() => {
+                savePicture('CytoMAP plot.png', deck.current, axes.current, dark)
+                  .catch((reason) => onError(describeError(reason)))
+              }} disabled={!complete}>Save picture</button>
               <button onClick={exportCsv} disabled={!complete}>Save as CSV</button>
             </>
           )}

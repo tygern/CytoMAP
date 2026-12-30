@@ -38,7 +38,15 @@ jobs:
       - run: uv sync --locked --group package
       - run: uv run --group package pyinstaller -y packaging/cytomap.spec
       - name: Test the packaged app
+        env:
+          CYTOMAP_FAILURES: ${{ github.workspace }}
         run: CYTOMAP_APP="$PWD/${{ matrix.app }}" node ../frontend/e2e/workflow.mjs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failure-${{ runner.os }}
+          path: failure.png
+          if-no-files-found: ignore
       - name: Make the macOS disk image
         if: runner.os == 'macOS'
         run: packaging/macos.sh

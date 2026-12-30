@@ -9,6 +9,9 @@ import { chromium } from 'playwright'
 
 const backend = fileURLToPath(new URL('../../backend', import.meta.url))
 
+/** Set CYTOMAP_SLOW to 6, say, to act like a computer six times slower with no graphics card. */
+const slow = Number(process.env.CYTOMAP_SLOW ?? 0)
+
 /** Set CYTOMAP_APP to test a packaged app instead of the source. */
 async function start(args) {
   const [command, ...before] = process.env.CYTOMAP_APP
@@ -38,17 +41,29 @@ async function start(args) {
 
 export async function withApp(args, test) {
   const { app, url } = await start(args)
-  let browser
+  let browser, page
+  const problems = []
+  const started = Date.now()
   try {
-    browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=default'] })
-    const page = await browser.newPage({ viewport: { width: 1400, height: 850 } })
+    browser = await chromium.launch({
+      channel: 'chrome', args: slow ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--use-angle=default'],
+    })
+    page = await browser.newPage({ viewport: { width: 1400, height: 850 } })
     page.setDefaultTimeout(8_000)
-    const problems = []
     page.on('pageerror', (error) => problems.push(error.message))
     page.on('console', (entry) => entry.type() === 'error' && problems.push(entry.text()))
+    if (slow) {
+      const session = await page.context().newCDPSession(page)
+      await session.send('Emulation.setCPUThrottlingRate', { rate: slow })
+    }
     await page.goto(url)
     await test(page)
     assert.deepEqual(problems, [])
+  } catch (error) {
+    console.log(`Failed after ${Date.now() - started} ms. Problems on the page:`, problems)
+    const folder = process.env.CYTOMAP_FAILURES
+    if (page && folder) await page.screenshot({ path: join(folder, 'failure.png') }).catch(console.log)
+    throw error
   } finally {
     await browser?.close()
     app.kill()

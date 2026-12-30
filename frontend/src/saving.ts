@@ -18,7 +18,7 @@ export async function savePicture(
   name: string, deck: PlotDeck | null, axes: SVGSVGElement | null, dark: boolean,
 ) {
   const canvas = deck?.getCanvas()
-  if (!deck || !canvas) return
+  if (!deck || !canvas) throw new Error('The plot is still being drawn. Try again in a moment')
   // Browsers clear the drawing after showing it, so draw it again just before copying.
   deck.redraw('Saving a picture')
   const ratio = canvas.width / canvas.clientWidth
@@ -41,5 +41,7 @@ export async function savePicture(
     await picture.decode()
     context.drawImage(picture, 0, 0, whole.width, whole.height)
   }
-  whole.toBlob((blob) => blob && saveBlob(name, blob))
+  const blob = await new Promise<Blob | null>((resolve) => { whole.toBlob(resolve) })
+  if (!blob) throw new Error('The browser could not make the picture. Try a smaller window')
+  saveBlob(name, blob)
 }
