@@ -122,16 +122,19 @@ try {
     await pane.getByRole('textbox', { name: 'Top edge of the image' }).fill('3000')
     await arrived
     await page.waitForTimeout(600)
-    // The greener half of the image covers this empty part of the plot.
-    const [x, y] = await at(0.55, 0.72)
-    const pixel = await page.screenshot({ clip: { x, y, width: 1, height: 1 } })
-    const shade = await page.evaluate(async (bytes) => {
+    // Only the image is green without any blue. Cells hide some of it, so look at a patch.
+    const [x, y] = await at(0.5, 0.8)
+    const patch = await page.screenshot({ clip: { x: x - 20, y: y - 20, width: 40, height: 40 } })
+    const green = await page.evaluate(async (bytes) => {
       const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
-      const context = new OffscreenCanvas(1, 1).getContext('2d')
-      context.drawImage(bitmap, 0, 0)
-      return [...context.getImageData(0, 0, 1, 1).data]
-    }, [...pixel])
-    assert.ok(shade[1] > 100 && shade[2] < 60, `the image should show here, not ${shade}`)
+      const context = new OffscreenCanvas(40, 40).getContext('2d')
+      context.drawImage(bitmap, 0, 0, 40, 40)
+      const { data } = context.getImageData(0, 0, 40, 40)
+      let found = 0
+      for (let i = 0; i < data.length; i += 4) if (data[i + 1] > 100 && data[i + 2] < 60) found++
+      return found / 1600
+    }, [...patch])
+    assert.ok(green > 0.25, `the image should show here, but only ${green} of the patch is green`)
     await shot('7-image')
 
     // Three dimensions, and saving the points
