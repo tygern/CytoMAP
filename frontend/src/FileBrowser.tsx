@@ -5,10 +5,22 @@ import {
 import { Modal } from './Modal'
 
 const LAST_FOLDER = 'cytomap:last-folder'
-const LABELS = { folder: 'Folder', csv: 'CSV', flowjo: 'FlowJo', workspace: 'CytoMAP' }
+const LABELS = {
+  folder: 'Folder', csv: 'CSV', flowjo: 'FlowJo', workspace: 'CytoMAP', image: 'Image',
+}
+type Mode = 'open' | 'save' | 'folder' | 'csv' | 'image' | 'workspace'
+const TITLES: Record<Mode, string> = {
+  open: 'Open or import', save: 'Save workspace', folder: 'Choose a folder',
+  csv: 'Choose a CSV file', image: 'Choose an image', workspace: 'Choose a workspace',
+}
+const SHOWN: Record<Mode, FileEntry['kind'][]> = {
+  open: ['folder', 'csv', 'flowjo', 'workspace'], save: ['folder', 'workspace'],
+  folder: ['folder'], csv: ['folder', 'csv'], image: ['folder', 'image'],
+  workspace: ['folder', 'workspace'],
+}
 
 interface Props {
-  mode: 'open' | 'save'
+  mode: Mode
   initialName?: string
   onClose: () => void
   /** Resolves once the file is dealt with; a rejection is shown to the user. */
@@ -65,11 +77,11 @@ export function FileBrowser({ mode, initialName = '', onClose, onOpen, onSave }:
   })
 
   const go = (target: string) => { setError(null); setPath(target) }
-  const entries = listing?.entries.filter((e) => mode === 'open' || e.kind !== 'csv') ?? []
+  const entries = listing?.entries.filter((e) => SHOWN[mode].includes(e.kind)) ?? []
   const importable = entries.some((e) => e.kind === 'csv' || e.kind === 'folder')
 
   return (
-    <Modal title={mode === 'open' ? 'Open or import' : 'Save workspace'} onClose={onClose}>
+    <Modal title={TITLES[mode]} onClose={onClose}>
       <div className="path">
         <button onClick={() => go(listing!.parent!)} disabled={!listing?.parent || busy}>
           ↑ Up
@@ -80,7 +92,7 @@ export function FileBrowser({ mode, initialName = '', onClose, onOpen, onSave }:
         {entries.map((entry) => (
           <li key={entry.path}>
             <button
-              disabled={busy || (mode === 'save' && entry.kind === 'flowjo')}
+              disabled={busy}
               onClick={() => {
                 if (entry.kind === 'folder') go(entry.path)
                 else if (mode === 'save') setName(entry.name.replace(/\.cytomap$/, ''))
@@ -108,7 +120,16 @@ export function FileBrowser({ mode, initialName = '', onClose, onOpen, onSave }:
               {busy ? 'Working…' : 'Import CSVs from this folder'}
             </button>
           </>
-        ) : (
+        ) : mode === 'folder' ? (
+          <button
+            className="primary" disabled={!listing || busy}
+            onClick={() => run(() => onOpen!({
+              name: listing!.path, path: listing!.path, kind: 'folder',
+            }))}
+          >
+            Use this folder
+          </button>
+        ) : mode === 'save' && (
           <form onSubmit={(event) => { event.preventDefault(); void save() }}>
             <input
               autoFocus aria-label="File name" placeholder="File name"

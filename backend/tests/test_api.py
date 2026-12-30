@@ -5,7 +5,7 @@ import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
-from cytomap.api.app import create_app
+from cytomap.api.app import as_tree, create_app
 from cytomap.core.sample import Sample
 from cytomap.project import Project
 
@@ -43,7 +43,10 @@ def test_points_are_arrow_float32(signed_in: TestClient) -> None:
 def test_gate_preview(signed_in: TestClient) -> None:
     gate = {"x": "X", "y": "Y", "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]]}
     response = signed_in.post("/api/samples/0/gate-preview", json=gate)
-    assert pa.ipc.open_stream(response.content).read_all()["member"].to_pylist() == [1, 1, 0]
+    assert response.json() == {"inside": 2, "total": 3}
+    # Only the first and last cells are T cells.
+    response = signed_in.post("/api/samples/0/gate-preview", json={**gate, "parents": [["T"]]})
+    assert response.json() == {"inside": 1, "total": 2}
 
 
 def test_bad_requests(signed_in: TestClient) -> None:
@@ -110,3 +113,20 @@ def test_file_problems_are_explained(signed_in: TestClient, tmp_path: Path) -> N
     response = signed_in.post("/api/project/open", json={"path": str(tmp_path / "bad.cytomap")})
     assert response.status_code == 422
     assert len(signed_in.get("/api/project").json()["samples"]) == 1
+
+
+def test_cell_types_are_listed_as_a_tree() -> None:
+    paths = [("B",), ("A",), ("B", "C"), ("A", "D"), ("B", "C", "E"), ("Gone", "F")]
+    assert as_tree(paths) == [
+        ("B",), ("B", "C"), ("B", "C", "E"), ("A",), ("A", "D"), ("Gone", "F"),
+    ]  # fmt: skip
+
+
+def test_a_started_analysis_always_says_it_is_running(signed_in: TestClient) -> None:
+    for _ in range(20):
+        request = {"options": {"samples": [0]}}
+        started = signed_in.post("/api/analyses/spatial.surface_sizes/run", json=request).json()
+        assert started["status"] == "running"
+        while (job := signed_in.get(f"/api/jobs/{started['id']}").json())["status"] == "running":
+            pass
+        assert job["result"] is not None

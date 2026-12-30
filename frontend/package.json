@@ -15,14 +15,17 @@
     "@deck.gl/layers": "^10.0.0",
     "@deck.gl/react": "^10.0.0",
     "apache-arrow": "^21.2.0",
+    "plotly.js-dist-min": "^4.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "@types/plotly.js-dist-min": "^2.3.4",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "mjolnir.js": "^3.1.1",
     "oxlint": "^1.98.0",
     "playwright": "^1.66.1",
     "typescript": "~7.1.2",

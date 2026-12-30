@@ -134,12 +134,17 @@ class PolygonGate(BaseModel):
     y: str
     vertices: list[tuple[float, float]]
     data: DataType = "cells"
+    parents: list[list[str]] = []
+    """Cell types to split. Leave empty to use every row."""
+
+
+class GateCount(BaseModel):
+    inside: int
+    total: int
 
 
 class NewGate(PolygonGate):
     samples: list[int]
-    parents: list[list[str]] = []
-    """Cell types to split. Leave empty to use every row."""
     name: str
     replace: bool = False
 

@@ -9,6 +9,7 @@ import pyarrow as pa
 from fastapi import APIRouter, HTTPException, Response
 
 from cytomap.api.models import (
+    GateCount,
     ImageInfo,
     ImageRequest,
     PathRequest,
@@ -69,15 +70,19 @@ def plotting_routes(jobs: Jobs, find: Callable[[int], Sample]) -> APIRouter:
             found.append(density_rank(np.column_stack(found)).astype(np.float32))
         return arrow(**{f"c{i}": values for i, values in enumerate(found)})
 
-    @router.post("/samples/{sample_id}/gate-preview", response_class=Response)
-    def gate_preview(sample_id: int, gate: PolygonGate) -> Response:
+    @router.post("/samples/{sample_id}/gate-preview")
+    def gate_preview(sample_id: int, gate: PolygonGate) -> GateCount:
         sample = find(sample_id)
         table = sample.table(gate.data)
         x, y = columns(sample, table, [gate.x, gate.y])
         inside = cells_in_polygon(
             x.astype(np.float64), y.astype(np.float64), np.array(gate.vertices)
         )
-        return arrow(member=inside.astype(np.uint8))
+        rows = np.ones(len(table), dtype=np.bool_)
+        if gate.parents:
+            parents = columns(sample, table, ["/".join(path) for path in gate.parents])
+            rows = np.any(np.array(parents) > 0, axis=0)
+        return GateCount(inside=int((inside & rows).sum()), total=int(rows.sum()))
 
     @router.get("/samples/{sample_id}/surfaces/{name}")
     def surface(sample_id: int, name: str) -> SurfaceShape:

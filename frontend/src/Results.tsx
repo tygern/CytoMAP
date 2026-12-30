@@ -1,0 +1,165 @@
+import Plotly from 'plotly.js-dist-min'
+import { useEffect, useRef, useState } from 'react'
+import { cancelJob, type Job, type Result } from './api'
+import { NumberInput, Toggle } from './widgets'
+
+export function JobView({ job }: { job: Job }) {
+  if (job.status === 'running') {
+    return (
+      <div className="running">
+        <h2>{job.title}</h2>
+        <progress max={1} value={job.fraction || undefined} />
+        <p role="status">{job.message || 'Working…'}</p>
+        <button onClick={() => void cancelJob(job.id)}>Stop</button>
+      </div>
+    )
+  }
+  if (!job.result) {
+    return (
+      <div className="running">
+        <h2>{job.title}</h2>
+        <p role="alert">{job.status === 'cancelled' ? 'Stopped before it finished.' : job.message}</p>
+      </div>
+    )
+  }
+  return <ResultView job={job} result={job.result} />
+}
+
+function ResultView({ job, result }: { job: Job; result: Result }) {
+  const empty = !result.figures.length && !result.tables.length && !result.notes.length
+  return (
+    <div className="results">
+      <h2>{job.title}</h2>
+      {result.notes.length > 0 && <ul className="notes">{result.notes.map((n) => <li key={n}>{n}</li>)}</ul>}
+      {empty && <p>Done.</p>}
+      <div className="figures">
+        {result.figures.map((figure, i) => <Figure key={i} figure={figure} />)}
+      </div>
+      {result.tables.map((table, i) => (
+        <details key={i} className="table" open={!result.figures.length || undefined}>
+          <summary>
+            {table.title}
+            <a href={`/api/jobs/${job.id}/tables/${i}`} download onClick={(e) => e.stopPropagation()}>Save as CSV</a>
+          </summary>
+          <div className="scroll">
+            <table>
+              <thead><tr>{table.columns.map((c, j) => <th key={j}>{c}</th>)}</tr></thead>
+              <tbody>
+                {table.rows.map((row, j) => (
+                  <tr key={j}>{row.map((cell, k) => <td key={k}>{show(cell)}</td>)}</tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {table.n_rows > table.rows.length && (
+            <p className="hint">First {table.rows.length} of {table.n_rows.toLocaleString()} rows. Save as CSV to get them all.</p>
+          )}
+        </details>
+      ))}
+    </div>
+  )
+}
+
+const show = (value: unknown) =>
+  typeof value === 'number'
+    ? Number.isInteger(value) ? value.toLocaleString() : String(Number(value.toPrecision(4)))
+    : value === null ? '–' : String(value)
+
+type Axis = 'xaxis' | 'yaxis'
+
+/** One chart. It is only drawn once scrolled into view, since there can be dozens. */
+function Figure({ figure }: { figure: Result['figures'][number] }) {
+  const holder = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(false)
+  const [legend, setLegend] = useState((figure.layout as { showlegend?: boolean }).showlegend ?? (figure.data as unknown[]).length > 1)
+  const layout = figure.layout as Record<string, Record<string, unknown>>
+  const title = String(layout.title?.text ?? 'Figure')
+  const hasHeatmap = (figure.data as { type?: string }[])[0]?.type === 'heatmap'
+
+  useEffect(() => {
+    const element = holder.current!
+    const watcher = new IntersectionObserver(([entry]) => entry.isIntersecting && setVisible(true), { rootMargin: '400px' })
+    watcher.observe(element)
+    return () => watcher.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!visible) return
+    const element = holder.current!
+    void Plotly.newPlot(element, figure.data as Plotly.Data[], {
+      margin: { l: 60, r: 20, t: 46, b: 50 }, font: { family: 'system-ui, sans-serif', size: 12 },
+      hovermode: 'closest', legend: { itemsizing: 'constant' }, ...(figure.layout as Partial<Plotly.Layout>),
+      title: { text: title, font: { size: 15 } },
+    }, {
+      responsive: true, displaylogo: false, editable: false,
+      toImageButtonOptions: { format: 'svg', filename: title },
+      modeBarButtonsToRemove: ['lasso2d', 'select2d'],
+      modeBarButtonsToAdd: [{
+        name: 'png', title: 'Save as PNG', icon: Plotly.Icons.disk,
+        click: (plot) => void Plotly.downloadImage(plot, {
+          format: 'png', filename: title, scale: 3, width: element.clientWidth, height: element.clientHeight,
+        }),
+      }],
+    })
+    return () => Plotly.purge(element)
+  }, [visible, figure]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const change = (update: Record<string, unknown>) => void Plotly.relayout(holder.current!, update as Partial<Plotly.Layout>)
+  return (
+    <section className="figure" aria-label={title}>
+      <div ref={holder} className="chart" />
+      {visible && (
+        <details>
+          <summary>Adjust</summary>
+          <label>Title<input defaultValue={title} onChange={(e) => change({ 'title.text': e.target.value })} /></label>
+          {(['xaxis', 'yaxis'] as Axis[]).map((axis) => <AxisControls key={axis} axis={axis} onChange={change} chart={holder} />)}
+          {hasHeatmap && <ColourLimits chart={holder} />}
+          <Toggle label="Show legend" checked={legend} onChange={(on) => { setLegend(on); change({ showlegend: on }) }} />
+        </details>
+      )}
+    </section>
+  )
+}
+
+function AxisControls({ axis, chart, onChange }: {
+  axis: Axis
+  chart: React.RefObject<HTMLDivElement | null>
+  onChange: (update: Record<string, unknown>) => void
+}) {
+  const [low, setLow] = useState<number | null>(null)
+  const [high, setHigh] = useState<number | null>(null)
+  const name = axis === 'xaxis' ? 'Horizontal' : 'Vertical'
+  const current = () => (chart.current as unknown as { layout: Record<Axis, { range: number[] }> }).layout[axis]
+  const limit = (from: number | null, to: number | null) => {
+    setLow(from)
+    setHigh(to)
+    if (from !== null && to !== null) onChange({ [`${axis}.range`]: [from, to] })
+    else if (from === null && to === null) onChange({ [`${axis}.autorange`]: true })
+  }
+  return (
+    <div className="axis">
+      <b>{name}</b>
+      <NumberInput label={`${name} from`} placeholder="From" value={low} onChange={(v) => limit(v, high)} />
+      <NumberInput label={`${name} to`} placeholder="To" value={high} onChange={(v) => limit(low, v)} />
+      <button type="button" onClick={() => onChange({ [`${axis}.range`]: current().range.toReversed() })}>Flip</button>
+    </div>
+  )
+}
+
+function ColourLimits({ chart }: { chart: React.RefObject<HTMLDivElement | null> }) {
+  const [low, setLow] = useState<number | null>(null)
+  const [high, setHigh] = useState<number | null>(null)
+  const apply = (from: number | null, to: number | null) => {
+    setLow(from)
+    setHigh(to)
+    if (from !== null && to !== null && from < to)
+      void Plotly.restyle(chart.current!, { zmin: from, zmax: to } as unknown as Plotly.Data, [0])
+  }
+  return (
+    <div className="axis">
+      <b>Colour</b>
+      <NumberInput label="Colour from" placeholder="From" value={low} onChange={(v) => apply(v, high)} />
+      <NumberInput label="Colour to" placeholder="To" value={high} onChange={(v) => apply(low, v)} />
+    </div>
+  )
+}

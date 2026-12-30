@@ -34,7 +34,7 @@ export async function withApp(args, test) {
     const address = await url
     browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=default'] })
     const page = await browser.newPage({ viewport: { width: 1400, height: 850 } })
-    page.setDefaultTimeout(20_000)
+    page.setDefaultTimeout(8_000)
     const problems = []
     page.on('pageerror', (error) => problems.push(error.message))
     page.on('console', (entry) => entry.type() === 'error' && problems.push(entry.text()))
@@ -49,15 +49,15 @@ export async function withApp(args, test) {
 
 /** Outline the middle of the plot and return how many cells it holds. */
 export async function outlineCells(page) {
-  const box = await page.locator('main').boundingBox()
-  await page.getByRole('button', { name: 'Draw outline' }).click()
+  const box = await page.locator('.pane:visible .canvas').boundingBox()
+  await page.getByRole('button', { name: 'Draw outline', exact: true }).click()
   for (const [x, y] of [[0.3, 0.3], [0.7, 0.32], [0.72, 0.7], [0.32, 0.68]]) {
     await page.mouse.click(box.x + x * box.width, box.y + y * box.height)
     // deck.gl waits this long to rule out a double click.
     await page.waitForTimeout(350)
   }
   await page.getByRole('button', { name: 'Finish outline' }).click()
-  const status = page.getByRole('status').filter({ hasText: ' of ' })
+  const status = page.getByRole('status').filter({ hasText: '%' })
   await status.waitFor()
   return Number((await status.innerText()).split(' ')[0].replaceAll(',', ''))
 }

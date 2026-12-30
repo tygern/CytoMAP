@@ -137,6 +137,231 @@ export interface paths {
         delete: operations["remove_sample_api_samples__sample_id__delete"];
         options?: never;
         head?: never;
+        /** Edit Sample */
+        patch: operations["edit_sample_api_samples__sample_id__patch"];
+        trace?: never;
+    };
+    "/api/analyses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Analyses */
+        get: operations["list_analyses_api_analyses_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/analyses/{analysis_id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run */
+        post: operations["run_api_analyses__analysis_id__run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Job */
+        get: operations["get_job_api_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        /** Cancel */
+        delete: operations["cancel_api_jobs__job_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{job_id}/tables/{index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download */
+        get: operations["download_api_jobs__job_id__tables__index__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Model */
+        delete: operations["remove_model_api_models__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import Models */
+        post: operations["import_models_api_models_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/gates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add Gate */
+        post: operations["add_gate_api_gates_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/gates/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rename */
+        post: operations["rename_api_gates_rename_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/gates/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove */
+        post: operations["remove_api_gates_remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Edit Channel */
+        post: operations["edit_channel_api_channels_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reorder */
+        post: operations["reorder_api_samples_order_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/{sample_id}/surfaces/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Surface */
+        get: operations["surface_api_samples__sample_id__surfaces__name__get"];
+        put?: never;
+        post?: never;
+        /** Remove Surface */
+        delete: operations["remove_surface_api_samples__sample_id__surfaces__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drawings/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save Drawing */
+        put: operations["save_drawing_api_drawings__name__put"];
+        post?: never;
+        /** Remove Drawing */
+        delete: operations["remove_drawing_api_drawings__name__delete"];
+        options?: never;
+        head?: never;
         patch?: never;
         trace?: never;
     };
@@ -147,27 +372,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        get?: never;
+        put?: never;
         /** Points */
-        get: operations["points_api_samples__sample_id__points_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/samples/{sample_id}/gates/{index}/members": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Gate Members */
-        get: operations["gate_members_api_samples__sample_id__gates__index__members_get"];
-        put?: never;
-        post?: never;
+        post: operations["points_api_samples__sample_id__points_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -191,10 +399,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/image/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Inspect Image */
+        post: operations["inspect_image_api_image_inspect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Image */
+        post: operations["image_api_image_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AnalysisInfo */
+        AnalysisInfo: {
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+            /** Section */
+            section: string;
+            /** Description */
+            description: string;
+            /** Options */
+            options: {
+                [key: string]: unknown;
+            };
+        };
+        /** ChannelRequest */
+        ChannelRequest: {
+            /** Samples */
+            samples: number[];
+            /**
+             * Data
+             * @default cells
+             * @enum {string}
+             */
+            data: "cells" | "raster" | "cell";
+            /** Name */
+            name: string;
+            /** New Name */
+            new_name?: string | null;
+        };
         /**
          * CsvImportRequest
          * @description Names map original to imported; anything left out is not imported.
@@ -256,6 +528,16 @@ export interface components {
             /** N Files */
             n_files: number;
         };
+        /** DrawingInfo */
+        DrawingInfo: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "spots" | "outlines";
+            /** Parts */
+            parts: number[][][];
+        };
         /** FileEntry */
         FileEntry: {
             /** Name */
@@ -266,7 +548,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "folder" | "csv" | "flowjo" | "workspace";
+            kind: "folder" | "csv" | "flowjo" | "workspace" | "image";
         };
         /** FolderListing */
         FolderListing: {
@@ -277,22 +559,160 @@ export interface components {
             /** Entries */
             entries: components["schemas"]["FileEntry"][];
         };
+        /** GateCount */
+        GateCount: {
+            /** Inside */
+            inside: number;
+            /** Total */
+            total: number;
+        };
         /** GateInfo */
         GateInfo: {
             /** Path */
             path: string[];
             /** Count */
             count: number;
+            /** Axes */
+            axes: string[] | null;
+            /** Points */
+            points: [
+                number,
+                number
+            ][];
+        };
+        /** GateRequest */
+        GateRequest: {
+            /** Samples */
+            samples: number[];
+            /** Path */
+            path: string[];
         };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** ImageChannelInfo */
+        ImageChannelInfo: {
+            /** Name */
+            name: string;
+            /** Colour */
+            colour: string;
+            /** Low */
+            low: number;
+            /** High */
+            high: number;
+        };
+        /** ImageInfo */
+        ImageInfo: {
+            /** Channels */
+            channels: components["schemas"]["ImageChannelInfo"][];
+            /** Extent */
+            extent: [
+                number,
+                number,
+                number,
+                number
+            ];
+        };
+        /** ImageRequest */
+        ImageRequest: {
+            /** Path */
+            path: string;
+            /** Channels */
+            channels: components["schemas"]["ShownChannel"][];
+        };
+        /** JobInfo */
+        JobInfo: {
+            /** Id */
+            id: number;
+            /** Title */
+            title: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "done" | "failed" | "cancelled";
+            /** Fraction */
+            fraction: number;
+            /** Message */
+            message: string;
+            result: components["schemas"]["ResultInfo"] | null;
+        };
+        /** ModelInfo */
+        ModelInfo: {
+            /** Name */
+            name: string;
+            /** Algorithm */
+            algorithm: string;
+            /**
+             * Data
+             * @enum {string}
+             */
+            data: "cells" | "raster" | "cell";
+            /** N Clusters */
+            n_clusters: number;
+            /** Colours */
+            colours: string[];
+            /** Names */
+            names: string[];
+            /** Settings */
+            settings: {
+                [key: string]: unknown;
+            };
+            /** Reusable */
+            reusable: boolean;
+        };
+        /** NewGate */
+        NewGate: {
+            /** X */
+            x: string;
+            /** Y */
+            y: string;
+            /** Vertices */
+            vertices: [
+                number,
+                number
+            ][];
+            /**
+             * Data
+             * @default cells
+             * @enum {string}
+             */
+            data: "cells" | "raster" | "cell";
+            /**
+             * Parents
+             * @default []
+             */
+            parents: string[][];
+            /** Samples */
+            samples: number[];
+            /** Name */
+            name: string;
+            /**
+             * Replace
+             * @default false
+             */
+            replace: boolean;
+        };
         /** PathRequest */
         PathRequest: {
             /** Path */
             path: string;
+        };
+        /** PointsRequest */
+        PointsRequest: {
+            /**
+             * Data
+             * @default cells
+             * @enum {string}
+             */
+            data: "cells" | "raster" | "cell";
+            /** Columns */
+            columns: string[];
+            /** Gate */
+            gate?: string[] | null;
+            region?: components["schemas"]["RegionFilter"] | null;
         };
         /** PolygonGate */
         PolygonGate: {
@@ -305,6 +725,17 @@ export interface components {
                 number,
                 number
             ][];
+            /**
+             * Data
+             * @default cells
+             * @enum {string}
+             */
+            data: "cells" | "raster" | "cell";
+            /**
+             * Parents
+             * @default []
+             */
+            parents: string[][];
         };
         /** PositionColumns */
         PositionColumns: {
@@ -325,6 +756,57 @@ export interface components {
             samples: components["schemas"]["SampleInfo"][];
             /** Warnings */
             warnings: string[];
+            /** Models */
+            models: components["schemas"]["ModelInfo"][];
+            /** Drawings */
+            drawings: {
+                [key: string]: components["schemas"]["DrawingInfo"];
+            };
+        };
+        /** RegionFilter */
+        RegionFilter: {
+            /** Model */
+            model: string;
+            /** Regions */
+            regions: number[];
+        };
+        /** RenameGate */
+        RenameGate: {
+            /** Samples */
+            samples: number[];
+            /** Path */
+            path: string[];
+            /** Name */
+            name: string;
+        };
+        /** ResultInfo */
+        ResultInfo: {
+            /** Figures */
+            figures: {
+                [key: string]: unknown;
+            }[];
+            /** Tables */
+            tables: components["schemas"]["TableInfo"][];
+            /** Notes */
+            notes: string[];
+            /** Changed */
+            changed: boolean;
+        };
+        /** RunRequest */
+        RunRequest: {
+            /** Options */
+            options: {
+                [key: string]: unknown;
+            };
+        };
+        /** SampleChange */
+        SampleChange: {
+            /** Name */
+            name?: string | null;
+            /** Group */
+            group?: number | null;
+            /** Annotation */
+            annotation?: number | null;
         };
         /** SampleInfo */
         SampleInfo: {
@@ -342,6 +824,12 @@ export interface components {
             channels: string[];
             /** Gates */
             gates: components["schemas"]["GateInfo"][];
+            /** Labels */
+            labels: string[];
+            raster: components["schemas"]["ScanInfo"] | null;
+            cell: components["schemas"]["ScanInfo"] | null;
+            /** Surfaces */
+            surfaces: components["schemas"]["SurfaceInfo"][];
         };
         /** SaveRequest */
         SaveRequest: {
@@ -354,6 +842,57 @@ export interface components {
              * @default false
              */
             overwrite: boolean;
+        };
+        /** ScanInfo */
+        ScanInfo: {
+            /** Count */
+            count: number;
+            /** Radius */
+            radius: number;
+            /** Channels */
+            channels: string[];
+            /** Labels */
+            labels: string[];
+        };
+        /** ShownChannel */
+        ShownChannel: {
+            /** Index */
+            index: number;
+            /** Colour */
+            colour: string;
+            /** Low */
+            low: number;
+            /** High */
+            high: number;
+        };
+        /** SurfaceInfo */
+        SurfaceInfo: {
+            /** Name */
+            name: string;
+            /** Size */
+            size: number;
+            /** Axes */
+            axes: string[];
+        };
+        /** SurfaceShape */
+        SurfaceShape: {
+            /** Points */
+            points: number[][];
+            /** Faces */
+            faces: number[][];
+            /** Axes */
+            axes: string[];
+        };
+        /** TableInfo */
+        TableInfo: {
+            /** Title */
+            title: string;
+            /** Columns */
+            columns: string[];
+            /** Rows */
+            rows: unknown[][];
+            /** N Rows */
+            n_rows: number;
         };
         /** ValidationError */
         ValidationError: {
@@ -624,15 +1163,165 @@ export interface operations {
             };
         };
     };
-    points_api_samples__sample_id__points_get: {
+    edit_sample_api_samples__sample_id__patch: {
         parameters: {
-            query: {
-                x: string;
-                y: string;
-            };
+            query?: never;
             header?: never;
             path: {
                 sample_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_analyses_api_analyses_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalysisInfo"][];
+                };
+            };
+        };
+    };
+    run_api_analyses__analysis_id__run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                analysis_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_job_api_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_api_jobs__job_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_api_jobs__job_id__tables__index__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+                index: number;
             };
             cookie?: never;
         };
@@ -656,17 +1345,379 @@ export interface operations {
             };
         };
     };
-    gate_members_api_samples__sample_id__gates__index__members_get: {
+    remove_model_api_models__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_models_api_models_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PathRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_gate_api_gates_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewGate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rename_api_gates_rename_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameGate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_api_gates_remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    edit_channel_api_channels_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reorder_api_samples_order_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": number[];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    surface_api_samples__sample_id__surfaces__name__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 sample_id: number;
-                index: number;
+                name: string;
             };
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SurfaceShape"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_surface_api_samples__sample_id__surfaces__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: number;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_drawing_api_drawings__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DrawingInfo"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_drawing_api_drawings__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    points_api_samples__sample_id__points_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PointsRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -698,6 +1749,72 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["PolygonGate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateCount"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    inspect_image_api_image_inspect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PathRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    image_api_image_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImageRequest"];
             };
         };
         responses: {

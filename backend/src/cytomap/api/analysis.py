@@ -71,7 +71,9 @@ def analysis_routes(
             project.add(made)
             return result
 
-        return _describe(jobs.start(chosen.title, work), with_result=False)
+        started = _describe(jobs.start(chosen.title, work), with_result=False)
+        # It may have finished already. Say it is running, so that the result is asked for.
+        return started.model_copy(update={"status": "running"})
 
     def find(job_id: int) -> Job:
         if (job := jobs.jobs.get(job_id)) is None:

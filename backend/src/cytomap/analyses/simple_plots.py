@@ -131,6 +131,8 @@ class TrendOptions(Options):
 @analysis("Smoothed trend", SECTION)
 def trend(context: Context, options: TrendOptions) -> Result:
     """Draw a smooth line through how one channel changes with another."""
+    if options.x == options.y:
+        raise ValueError("Choose two different channels")
     samples = context.choose(options.samples)
     traces = []
     result = Result()
@@ -181,6 +183,8 @@ class DensityOptions(Options):
 @analysis("Density map", SECTION)
 def density(context: Context, options: DensityOptions) -> Result:
     """Show where in the tissue, or in a channel plot, cells are most crowded."""
+    if options.x == options.y:
+        raise ValueError("Choose two different channels")
     result = Result()
     samples = context.choose(options.samples)
     names = [options.x, options.y]

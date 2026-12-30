@@ -1,0 +1,311 @@
+import { useState } from 'react'
+import { describeError, runAnalysis, type Analysis, type Job, type Model, type Project } from './api'
+import { FileBrowser } from './FileBrowser'
+import { CheckList, chosenSamples, key, NumberInput, shared, Toggle } from './widgets'
+
+/** The parts of a JSON schema that analyses use, plus hints about which control to show. */
+interface Field {
+  $ref?: string
+  type?: string
+  title?: string
+  description?: string
+  default?: unknown
+  enum?: string[]
+  widget?: string
+  optional?: boolean
+  weights?: boolean
+  groups?: boolean
+  placeholder?: string
+  when?: Record<string, unknown[]>
+}
+type Values = Record<string, unknown>
+type CellType = { path: string[]; weight?: number; group?: number | null }
+type Channel = { name: string; weight?: number }
+type Row = Record<string, string>
+
+const DATA_NAMES: Record<string, string> = {
+  cells: 'Individual cells', raster: 'Raster scanned neighbourhoods', cell: 'Cell centred neighbourhoods',
+}
+
+function fieldsOf(analysis: Analysis): [string, Field][] {
+  const definitions = (analysis.options.$defs ?? {}) as Record<string, Field>
+  return Object.entries((analysis.options.properties ?? {}) as Record<string, Field>).map(([name, field]) => {
+    const target = field.$ref && definitions[field.$ref.split('/').at(-1)!]
+    return [name, { ...target, ...field }]
+  })
+}
+
+/** Settings are remembered while CytoMAP is open, so that an analysis is easy to repeat. */
+const remembered = new Map<string, Values>()
+
+export function AnalysisForm({ analysis, project, onStarted }: {
+  analysis: Analysis
+  project: Project
+  onStarted: (job: Job) => void
+}) {
+  const fields = fieldsOf(analysis)
+  const [values, setValues] = useState<Values>(() => {
+    const start: Values = Object.fromEntries(fields.map(([name, field]) => [name, field.default]))
+    start.samples = project.samples.map((s) => s.id)
+    if ('data' in start) {
+      const ready = ['raster', 'cell'].find((d) => shared(project.samples, d).ready)
+      if (start.data !== 'cells' && start.data !== ready) start.data = ready ?? 'cells'
+    }
+    return { ...start, ...remembered.get(analysis.id) }
+  })
+  const [error, setError] = useState<string | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [browsing, setBrowsing] = useState<string | null>(null)
+
+  const usesSamples = fields.some(([name]) => name === 'samples')
+  const samples = usesSamples ? chosenSamples(project, values.samples as number[]) : project.samples
+  const model = project.models.find((m) => m.name === values.model)
+  const available = shared(samples, String(values.data ?? model?.data ?? 'cells'))
+  const change = (name: string, value: unknown) => setValues((old) => {
+    const next = { ...old, [name]: value }
+    if (name === 'model' && 'groups' in old) {
+      next.groups = undefined
+      if ('name' in old) next.name = value ? `${String(value)} named` : ''
+    }
+    return next
+  })
+  const visible = fields.filter(([, field]) =>
+    Object.entries(field.when ?? {}).every(([other, allowed]) => allowed.includes(values[other])))
+  // Hidden options keep their usual values, so that a forgotten choice has no effect.
+  const chosen = Object.fromEntries(visible.map(([name]) => [name, values[name]]))
+  if (usesSamples) chosen.samples = samples.map((s) => s.id)
+
+  const run = async () => {
+    setError(null)
+    setStarting(true)
+    try {
+      const body = Object.fromEntries(visible.map(([name, field]) =>
+        [name, clean(field, chosen[name], available, project, model)]).filter(([, value]) => value !== undefined))
+      remembered.set(analysis.id, values)
+      onStarted(await runAnalysis(analysis.id, body))
+    } catch (reason) {
+      setError(describeError(reason))
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const control = (name: string, field: Field) => {
+    const value = chosen[name]
+    const label = field.title ?? name
+    const select = (options: string[], names: Record<string, string> = {}) => (
+      <select aria-label={label} value={String(value ?? '')} onChange={(e) => change(name, e.target.value)}>
+        {(field.optional || !options.includes(String(value ?? ''))) && (
+          <option value="">{field.optional ? 'None' : options.length ? 'Choose…' : 'None available'}</option>
+        )}
+        {options.map((o) => <option key={o} value={o}>{names[o] ?? o}</option>)}
+      </select>
+    )
+    switch (field.widget) {
+      case 'samples':
+        return (
+          <CheckList
+            label={label} chosen={samples.map((s) => String(s.id))}
+            options={project.samples.map((s) => ({ id: String(s.id), label: s.name }))}
+            onChange={(ids) => change(name, ids.map(Number))}
+          />
+        )
+      case 'cell_types': {
+        const list = (value ?? []) as CellType[]
+        return (
+          <CheckList
+            label={label} chosen={list.map((c) => key(c.path))}
+            options={available.gates.map((p) => ({ id: key(p), label: p.at(-1)!, indent: p.length - 1 }))}
+            onChange={(ids) => change(name, ids.map((id) =>
+              list.find((c) => key(c.path) === id) ?? { path: available.gates.find((p) => key(p) === id)! }))}
+            extra={(id) => {
+              const set = (next: Partial<CellType>) =>
+                change(name, list.map((c) => (key(c.path) === id ? { ...c, ...next } : c)))
+              const own = list.find((c) => key(c.path) === id)
+              return (
+                <>
+                  {field.weights && <NumberInput label={`Weight of ${id}`} value={own?.weight ?? 1} onChange={(w) => set({ weight: w ?? 1 })} />}
+                  {field.groups && <NumberInput label={`Group of ${id}`} placeholder="Group" value={own?.group ?? null} onChange={(g) => set({ group: g })} />}
+                </>
+              )
+            }}
+          />
+        )
+      }
+      case 'channels': {
+        const list = (value ?? []) as Channel[]
+        return (
+          <CheckList
+            label={label} chosen={list.map((c) => c.name)}
+            options={available.channels.map((c) => ({ id: c, label: c }))}
+            onChange={(ids) => change(name, ids.map((id) => list.find((c) => c.name === id) ?? { name: id }))}
+            extra={(id) => field.weights && (
+              <NumberInput
+                label={`Weight of ${id}`} value={list.find((c) => c.name === id)?.weight ?? 1}
+                onChange={(w) => change(name, list.map((c) => (c.name === id ? { ...c, weight: w ?? 1 } : c)))}
+              />
+            )}
+          />
+        )
+      }
+      case 'surfaces':
+      case 'drawings':
+      case 'models': {
+        const names = field.widget === 'surfaces' ? available.surfaces
+          : field.widget === 'drawings' ? Object.keys(project.drawings) : project.models.map((m) => m.name)
+        return (
+          <CheckList
+            label={label} chosen={((value ?? []) as string[]).filter((v) => names.includes(v))}
+            options={names.map((id) => ({ id, label: id }))} onChange={(ids) => change(name, ids)}
+          />
+        )
+      }
+      case 'model': return select(project.models.map((m) => m.name))
+      case 'surface': return select(available.surfaces)
+      case 'channel': return select(available.channels)
+      case 'cell_type': return select(available.gates.map(key))
+      case 'data_type':
+        return select(['cells', 'raster', 'cell'].filter((d) => shared(samples, d).ready), DATA_NAMES)
+      case 'region_groups': {
+        const rows = (value ?? regionRows(model)) as Row[]
+        return (
+          <Rows
+            rows={rows} columns={[['name', 'Name'], ['regions', 'Made from'], ['colour', 'Colour']]}
+            onChange={(next) => change(name, next)}
+            fresh={{ name: '', regions: '', colour: '#888888' }} canOrder
+          />
+        )
+      }
+      case 'value_groups':
+        return (
+          <Rows
+            rows={(value ?? [{ name: '', values: '' }]) as Row[]} columns={[['name', 'Name'], ['values', 'Values']]}
+            onChange={(next) => change(name, next)} fresh={{ name: '', values: '' }}
+          />
+        )
+      case 'folder':
+      case 'csv_file':
+        return (
+          <div className="choose">
+            <span>{String(value ?? 'Not chosen')}</span>
+            <button type="button" onClick={() => setBrowsing(name)}>Choose…</button>
+          </div>
+        )
+      case 'equation':
+        return (
+          <>
+            <textarea aria-label={label} rows={3} value={String(value ?? '')} onChange={(e) => change(name, e.target.value)} />
+            <select
+              aria-label="Insert a channel or cell type" value=""
+              onChange={(e) => change(name, `${String(value ?? '')}[${e.target.value}]`)}
+            >
+              <option value="">Insert…</option>
+              {[...available.channels, ...available.gates.map(key)].map((c) => <option key={c}>{c}</option>)}
+            </select>
+          </>
+        )
+    }
+    if (field.enum) return select(field.enum)
+    if (field.type === 'integer' || field.type === 'number') {
+      return <NumberInput label={label} value={(value ?? null) as number | null} onChange={(v) => change(name, v)} />
+    }
+    return (
+      <input
+        aria-label={label} placeholder={field.placeholder} value={String(value ?? '')}
+        onChange={(e) => change(name, e.target.value)}
+      />
+    )
+  }
+
+  const browsed = fields.find(([name]) => name === browsing)
+  return (
+    <form className="analysis" onSubmit={(e) => { e.preventDefault(); void run() }}>
+      <h2>{analysis.title}</h2>
+      <p>{analysis.description}</p>
+      <div className="fields">
+        {visible.map(([name, field]) => (
+          <div key={name} className={field.widget && LISTS.has(field.widget) ? 'field wide' : 'field'}>
+            {field.type === 'boolean' ? (
+              <Toggle label={field.title ?? name} checked={Boolean(chosen[name])} onChange={(on) => change(name, on)} />
+            ) : (
+              <>
+                <h3>{field.title ?? name}</h3>
+                {control(name, field)}
+              </>
+            )}
+            {field.description && <p className="hint">{field.description}</p>}
+          </div>
+        ))}
+      </div>
+      {error && <p role="alert">{error}</p>}
+      <footer><button className="primary" disabled={starting}>{starting ? 'Starting…' : 'Run'}</button></footer>
+      {browsed && (
+        <FileBrowser
+          mode={browsed[1].widget === 'folder' ? 'folder' : 'csv'} onClose={() => setBrowsing(null)}
+          onOpen={async (entry) => { change(browsed[0], entry.path); setBrowsing(null) }}
+        />
+      )}
+    </form>
+  )
+}
+
+const LISTS = new Set(['samples', 'cell_types', 'channels', 'surfaces', 'drawings', 'models', 'region_groups', 'value_groups'])
+
+const regionRows = (model?: Project['models'][number]): Row[] =>
+  model?.names.map((name, i) => ({ name, regions: String(i + 1), colour: model.colours[i] })) ?? []
+
+/** Leave out choices that no longer exist, such as a cell type that was renamed. */
+function clean(field: Field, value: unknown, available: ReturnType<typeof shared>, project: Project, model?: Model): unknown {
+  switch (field.widget) {
+    case 'region_groups': return value ?? regionRows(model)
+    case 'cell_types': return ((value ?? []) as CellType[]).filter((c) => available.gates.some((p) => key(p) === key(c.path)))
+    case 'channels': return ((value ?? []) as Channel[]).filter((c) => available.channels.includes(c.name))
+    case 'surfaces': return ((value ?? []) as string[]).filter((s) => available.surfaces.includes(s))
+    case 'drawings': return ((value ?? []) as string[]).filter((d) => project.drawings[d])
+    case 'models': return ((value ?? []) as string[]).filter((m) => project.models.some((x) => x.name === m))
+  }
+  return value === null ? undefined : value
+}
+
+function Rows({ rows, columns, fresh, onChange, canOrder }: {
+  rows: Row[]
+  columns: [string, string][]
+  fresh: Row
+  onChange: (rows: Row[]) => void
+  canOrder?: boolean
+}) {
+  return (
+    <div className="rows">
+      <table>
+        <thead><tr>{canOrder && <th>#</th>}{columns.map(([, title]) => <th key={title}>{title}</th>)}<th /></tr></thead>
+        <tbody>
+          {rows.map((row, i) => (
+            <tr key={i}>
+              {canOrder && <td>{i + 1}</td>}
+              {columns.map(([name, title]) => (
+                <td key={name}>
+                  <input
+                    aria-label={`${title} ${i + 1}`} type={name === 'colour' ? 'color' : 'text'} value={row[name]}
+                    onChange={(e) => onChange(rows.map((r, j) => (j === i ? { ...r, [name]: e.target.value } : r)))}
+                  />
+                </td>
+              ))}
+              <td>
+                {canOrder && (
+                  <button
+                    type="button" aria-label={`Move row ${i + 1} up`} disabled={i === 0}
+                    onClick={() => onChange(rows.map((r, j) => (j === i - 1 ? rows[i] : j === i ? rows[i - 1] : r)))}
+                  >
+                    ↑
+                  </button>
+                )}
+                <button type="button" aria-label={`Remove row ${i + 1}`} onClick={() => onChange(rows.filter((_, j) => j !== i))}>✕</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <button type="button" onClick={() => onChange([...rows, { ...fresh }])}>Add a row</button>
+    </div>
+  )
+}

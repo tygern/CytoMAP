@@ -28,7 +28,7 @@ from cytomap.api.models import (
     SurfaceInfo,
 )
 from cytomap.api.plotting import plotting_routes
-from cytomap.core.sample import Neighbourhoods, Sample
+from cytomap.core.sample import GatePath, Neighbourhoods, Sample
 from cytomap.io import csv_import, flowjo
 from cytomap.io.workspace import SUFFIX
 from cytomap.jobs import Busy, Jobs
@@ -37,7 +37,13 @@ from cytomap.project import Project
 COOKIE = "cytomap_session"
 
 
-def create_app(project: Project, token: str, static_dir: Path | None = None) -> FastAPI:
+def create_app(
+    project: Project,
+    token: str,
+    static_dir: Path | None = None,
+    notes: list[str] | None = None,
+) -> FastAPI:
+    """`notes` are shown whenever the interface opens."""
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
     jobs = Jobs()
 
@@ -105,7 +111,7 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
 
     @app.get("/api/project")
     def get_project() -> ProjectInfo:
-        return describe()
+        return describe(notes)
 
     @app.post("/api/project/open")
     def open_project(request: PathRequest) -> ProjectInfo:
@@ -182,6 +188,18 @@ def create_app(project: Project, token: str, static_dir: Path | None = None) -> 
     return app
 
 
+def as_tree(paths: list[GatePath], parent: GatePath = ()) -> list[GatePath]:
+    """Put each cell type straight after the one it is inside."""
+    ordered = []
+    for path in paths:
+        above = path[:-1]
+        while above and above not in paths:
+            above = above[:-1]
+        if above == parent:
+            ordered += [path, *as_tree(paths, path)]
+    return ordered
+
+
 def _describe(sample_id: int, sample: Sample) -> SampleInfo:
     shapes = sample.shapes
     return SampleInfo(
@@ -194,11 +212,11 @@ def _describe(sample_id: int, sample: Sample) -> SampleInfo:
         gates=[
             GateInfo(
                 path=list(path),
-                count=int(members.sum()),
+                count=int(sample.gates[path].sum()),
                 axes=list(shapes[path].axes) if path in shapes else None,
                 points=shapes[path].points if path in shapes else [],
             )
-            for path, members in list(sample.gates.items())
+            for path in as_tree(list(sample.gates))
         ],
         labels=list(sample.labels),
         raster=_scan(sample, sample.neighbourhoods.get("raster")),

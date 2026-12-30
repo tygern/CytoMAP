@@ -10,6 +10,7 @@ from pathlib import Path
 
 import uvicorn
 
+from cytomap.analyses.extensions import load_extensions
 from cytomap.api.app import create_app
 from cytomap.core.synthetic import synthetic_sample
 from cytomap.io import csv_import, flowjo
@@ -54,6 +55,7 @@ def main() -> None:
     args = parser.parse_args()
 
     static = static_dir()
+    problems = load_extensions()
     project = Project()
     if args.demo:
         project.add([synthetic_sample(args.demo)])
@@ -69,7 +71,7 @@ def main() -> None:
     print(f"CytoMAP is running at {url}\nPress Ctrl+C to stop.", flush=True)
     if not args.no_browser:
         threading.Timer(0.5, webbrowser.open, [url]).start()
-    config = uvicorn.Config(create_app(project, token, static), log_level="warning")
+    config = uvicorn.Config(create_app(project, token, static, problems), log_level="warning")
     uvicorn.Server(config).run(sockets=[listener])
 
 

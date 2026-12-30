@@ -48,6 +48,7 @@ def umap(
         metric=metric,
         random_state=seed,
         n_jobs=1,
+        compatibility_layout=True,  # Keeps results the same when UMAP changes its default.
     )
     return np.asarray(found.fit_transform(values))
 

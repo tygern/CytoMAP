@@ -8,6 +8,15 @@ export type FolderListing = Schemas['FolderListing']
 export type FileEntry = Schemas['FileEntry']
 export type CsvInspection = Schemas['CsvInspectionInfo']
 export type CsvImport = Schemas['CsvImportRequest']
+export type Gate = Schemas['GateInfo']
+export type Model = Schemas['ModelInfo']
+export type Drawing = Schemas['DrawingInfo']
+export type NewGate = Schemas['NewGate']
+export type Analysis = Schemas['AnalysisInfo']
+export type Job = Schemas['JobInfo']
+export type Result = Schemas['ResultInfo']
+export type ImageDetails = Schemas['ImageInfo']
+export type DataType = Schemas['PointsRequest']['data'] & string
 export type Point = [number, number]
 
 export class ApiError extends Error {
@@ -77,34 +86,59 @@ export const importFlowJo = async (path: string): Promise<Project> =>
 export const removeSample = async (id: number): Promise<Project> =>
   (await request(`/api/samples/${id}`, { method: 'DELETE' })).json()
 
-/** Interleaved x, y coordinates, ready to hand to the GPU. */
-export async function fetchPositions(
-  id: number, x: string, y: string, signal?: AbortSignal,
-): Promise<Float32Array> {
-  const query = new URLSearchParams({ x, y })
-  const response = await request(`/api/samples/${id}/points?${query}`, { signal })
-  const [xs, ys] = (await arrowColumn(response, 'x', 'y')) as Float32Array[]
-  const positions = new Float32Array(xs.length * 2)
-  for (let i = 0; i < xs.length; i++) {
-    positions[2 * i] = xs[i]
-    positions[2 * i + 1] = ys[i]
-  }
-  return positions
+const encode = encodeURIComponent
+const project = async (response: Promise<Response>): Promise<Project> => (await response).json()
+const send = (method: string, url: string, body?: unknown) =>
+  request(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+
+export const editSample = (id: number, change: Schemas['SampleChange']) =>
+  project(send('PATCH', `/api/samples/${id}`, change))
+export const orderSamples = (ids: number[]) => project(post('/api/samples/order', ids))
+export const removeSurface = (id: number, name: string) =>
+  project(send('DELETE', `/api/samples/${id}/surfaces/${encode(name)}`))
+export const saveGate = (gate: NewGate) => project(post('/api/gates', gate))
+export const renameGate = (samples: number[], path: string[], name: string) =>
+  project(post('/api/gates/rename', { samples, path, name }))
+export const removeGate = (samples: number[], path: string[]) =>
+  project(post('/api/gates/remove', { samples, path }))
+export const editChannel = (body: Schemas['ChannelRequest']) =>
+  project(post('/api/channels', body))
+export const removeModel = (name: string) =>
+  project(send('DELETE', `/api/models/${encode(name)}`))
+export const importModels = (path: string) => project(post('/api/models/import', { path }))
+export const saveDrawing = (name: string, drawing: Drawing) =>
+  project(send('PUT', `/api/drawings/${encode(name)}`, drawing))
+export const removeDrawing = (name: string) =>
+  project(send('DELETE', `/api/drawings/${encode(name)}`))
+
+export const listAnalyses = async (): Promise<Analysis[]> =>
+  (await request('/api/analyses')).json()
+export const runAnalysis = async (id: string, options: Record<string, unknown>): Promise<Job> =>
+  (await post(`/api/analyses/${encode(id)}/run`, { options })).json()
+export const fetchJob = async (id: number): Promise<Job> => (await request(`/api/jobs/${id}`)).json()
+export const cancelJob = (id: number) => send('DELETE', `/api/jobs/${id}`)
+
+/** One array for each requested column. */
+export async function fetchPoints(
+  id: number, body: Schemas['PointsRequest'], signal?: AbortSignal,
+): Promise<Float32Array[]> {
+  const response = await request(`/api/samples/${id}/points`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
+  })
+  return (await arrowColumn(response, ...body.columns.map((_, i) => `c${i}`))) as Float32Array[]
 }
 
-/** One byte per cell: 1 if it is inside the gate. */
-export async function previewGate(
-  id: number, x: string, y: string, vertices: Point[],
-): Promise<Uint8Array> {
-  const [members] = await arrowColumn(
-    await post(`/api/samples/${id}/gate-preview`, { x, y, vertices }), 'member',
-  )
-  return members as Uint8Array
-}
+export const previewGate = async (
+  id: number, gate: Schemas['PolygonGate'],
+): Promise<Schemas['GateCount']> => (await post(`/api/samples/${id}/gate-preview`, gate)).json()
 
-export async function fetchGateMembers(id: number, index: number): Promise<Uint8Array> {
-  const [members] = await arrowColumn(
-    await request(`/api/samples/${id}/gates/${index}/members`), 'member',
-  )
-  return members as Uint8Array
-}
+export const fetchSurface = async (id: number, name: string): Promise<Schemas['SurfaceShape']> =>
+  (await request(`/api/samples/${id}/surfaces/${encode(name)}`)).json()
+export const inspectImage = async (path: string): Promise<ImageDetails> =>
+  (await post('/api/image/inspect', { path })).json()
+export const fetchImage = async (body: Schemas['ImageRequest']): Promise<string> =>
+  URL.createObjectURL(await (await post('/api/image', body)).blob())
