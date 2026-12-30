@@ -40,9 +40,11 @@ Python (uv, FastAPI) with a React/TypeScript interface, running locally. The MAT
 - [x] **Review:** `docs/review-2026-12-30.md` lists the faults found by testing against MATLAB's source and
   real samples, which have since been fixed
 - [x] **Comparison:** `matlab-check/` runs the original in MATLAB and compares every number. Import, distances
-  between cell types, neighbourhoods, normalising, region statistics, interactions, correlation and
-  cellularity agree, apart from the differences below. Ripley's clustering, surfaces, pseudospace, image
-  import and the dimensionality reductions have not been compared.
+  between cell types, neighbourhoods, normalising, region statistics, interactions, correlation,
+  cellularity, surfaces, Ripley's L, pseudospace, principal components, TSCAN and reading Imaris images
+  agree, apart from the differences below. t-SNE, UMAP, PHATE, locally linear embedding and the gap
+  statistic can only be compared by their overall pattern. The image was a made-up one, and dispersion,
+  nearest neighbours and Hessian locally linear embedding have not been compared.
 
 ## Differences from MATLAB
 
@@ -93,6 +95,7 @@ Statistics
 - Ripley's clustering is two-dimensional and is compared with cells chosen at random from the same
   area. It uses one window for all cell types unless changed. MATLAB had nothing to compare with.
   There is no comparison for cell types of more than 30,000 cells, which would take too long.
+  MATLAB's window could not choose the last cell type if there were at least as many types as samples.
 - Dispersion uses Clark-Evans, corrected for the tissue's edges, and a corrected Eberhardt index.
 - The volume of a thin section is its area times its thickness. MATLAB's outline left out 30 to 56% of the
   samples compared, so its densities were too high.
@@ -115,6 +118,7 @@ Statistics
 Surfaces and distances
 
 - Distance to a surface is measured to its nearest edge. MATLAB measured to its nearest corner.
+- An image is placed where its file says. MATLAB always started it at 0, 0.
 - Cutting one surface with another follows both outlines exactly in 2D.
 - Random cells have no values except their position. Added cells join any drawn cell types that they
   are inside.
@@ -128,6 +132,9 @@ Other
   land in different places. They use at most 20,000 rows unless changed; the other rows stay blank.
   PHATE and TSCAN were written for CytoMAP, because the PHATE package's licence (GPL) does not suit
   CytoMAP's (MIT).
+- PHATE's square root option works. MATLAB passed on a setting for it that had no effect.
+- Locally linear embedding is always steadied. MATLAB did not do so with at least as many columns as
+  neighbours, where small rounding errors can change the whole picture.
 - FlowJo import uses the file that the workspace refers to, or stops and lists them if it is not in
   exactly that place and several different files have its name. MATLAB looked beside the workspace first. Samples in no group get their own.
 - CSV rows with different values for the same marker stay separate cells. MATLAB could join them if some

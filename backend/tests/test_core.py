@@ -81,6 +81,27 @@ def test_surface_drops_small_pieces() -> None:
         surfaces.alpha_shape(points, 0.1)
 
 
+def test_pieces_and_holes_joined_at_a_corner_count_as_one() -> None:
+    """As in MATLAB, where they are measured together."""
+
+    def squares(taken: list[tuple[int, int]]) -> np.ndarray:
+        steps = np.arange(5)
+        return np.vstack([np.stack(np.meshgrid(steps + 4 * x, steps + 4 * y), -1).reshape(-1, 2)
+                          for x, y in taken])  # fmt: skip
+
+    touching = squares([(0, 0), (1, 1), (4, 4)])
+    kept = surfaces.alpha_shape(touching, 0.8, smallest_region=20)
+    assert kept.size == pytest.approx(33) and kept.points.max() == 8
+
+    # Two gaps of 14, which are squares without their corners, meet only at (8, 7).
+    grid = np.stack(np.meshgrid(np.arange(17), np.arange(17)), -1).reshape(-1, 2)
+    gaps = [((grid > low) & (grid < np.add(low, 4))).all(axis=1) for low in ((4, 4), (8, 6))]
+    holed = grid[~(gaps[0] | gaps[1])]
+    for largest, size in ((0, 228), (20, 228), (28, 256)):
+        found = surfaces.alpha_shape(holed, 0.8, largest_hole=largest)
+        assert found.size == pytest.approx(size)
+
+
 def test_distances() -> None:
     points = random.uniform(0, 100, (300, 3))
     member = random.random(300) < 0.2

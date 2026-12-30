@@ -14,12 +14,21 @@ cd ../matlab-check
 matlab -batch "reference('/tmp/check/one', '/tmp/check/one-out')"
 matlab -batch "reference_statistics('/tmp/check/several', '/tmp/check/several-out')"
 cd ../backend
+uv run python ../matlab-check/make_image.py /tmp/check/image.ims
+cd ../matlab-check
+matlab -batch "reference_more('/tmp/check/several', '/tmp/check/several-out', '/tmp/check/image.ims')"
+cd ../backend
 uv run python ../matlab-check/compare.py /tmp/check/one /tmp/check/one-out
 uv run python ../matlab-check/compare_statistics.py /tmp/check/several /tmp/check/several-out
+uv run python ../matlab-check/compare_more.py /tmp/check/several /tmp/check/several-out /tmp/check/image.ims
 ```
+
+`reference_more` needs what `reference_statistics` saved. t-SNE, UMAP and the gap statistic involve chance, so
+`compare_more.py` prints both programs' results side by side, but does not judge them. UMAP runs the original's
+own MATLAB version, because its usual one needs Java, which newer versions of MATLAB do not include.
 
 `same` means equal to nine digits, and `known` is a difference that we expect, with the reason. The commands
 fail if there is any other difference.
 
 `updated_copy.m` changes one expression that newer versions of MATLAB refuse, in a temporary copy, and
-`stand-ins` replaces a function that is only used for colours. Nothing in `legacy/` is changed.
+`stand-ins` replaces a function that is only used for colours, and the window for choosing a file. Nothing in `legacy/` is changed.

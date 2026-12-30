@@ -31,15 +31,14 @@ def alpha_shape(
     sizes, radii = _measure(points, simplices)
     # Join pieces that only touch across flat gaps before deciding which are small.
     kept = _fill_flat(points, simplices, neighbours, sizes, radii <= alpha)
-    kept = _drop_small(kept, neighbours, sizes, smallest_region)
+    if smallest_region > 0:
+        kept &= _sizes_of_groups(kept, simplices, sizes) >= smallest_region
     if largest_hole > 0 and not kept.all():
         # Holes are the gaps that do not reach the outside.
         gap_of = _regions(~kept, neighbours)
         open_gaps = np.unique(gap_of[(neighbours == -1).any(axis=1) & ~kept])
-        total = np.bincount(gap_of + 1, weights=sizes)[1:]
-        fill = total <= largest_hole
-        fill[open_gaps[open_gaps >= 0]] = False
-        kept |= (gap_of >= 0) & fill[gap_of]
+        holes = ~kept & ~np.isin(gap_of, open_gaps)
+        kept |= holes & (_sizes_of_groups(holes, simplices, sizes) <= largest_hole)
     kept = _fill_flat(points, simplices, neighbours, sizes, kept)
     if not kept.any():
         raise ValueError(
@@ -226,14 +225,24 @@ def _regions(member: np.ndarray, neighbours: np.ndarray) -> np.ndarray:
     return result
 
 
-def _drop_small(
-    kept: np.ndarray, neighbours: np.ndarray, sizes: np.ndarray, smallest: float
-) -> np.ndarray:
-    region = _regions(kept, neighbours)
-    if smallest <= 0 or not kept.any():
-        return kept
-    total = np.bincount(region[kept], weights=sizes[kept])
-    return kept & (total >= smallest)[region]
+def _sizes_of_groups(member: np.ndarray, simplices: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+    """For each member, the total size of the members it is joined to, even if only at a corner.
+
+    MATLAB groups both pieces and holes in this way.
+    """
+    result = np.zeros(len(member))
+    corners = simplices[member]
+    if not len(corners):
+        return result
+    here = np.repeat(np.arange(len(corners)), corners.shape[1])
+    count = len(corners) + int(corners.max()) + 1
+    graph = coo_array(
+        (np.ones(len(here), dtype=np.int8), (here, corners.ravel() + len(corners))),
+        shape=(count, count),
+    )
+    group = connected_components(graph, directed=False)[1][: len(corners)]
+    result[member] = np.bincount(group, weights=sizes[member])[group]
+    return result
 
 
 def _fill_flat(
