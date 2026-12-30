@@ -35,8 +35,8 @@ Python (uv, FastAPI) with a React/TypeScript interface, running locally. The MAT
 - [x] **3. Core analysis:** neighbourhoods, normalisation, clustering, region colours
 - [x] **4. Statistics:** heatmaps, region statistics, interactions, box plots, distances, exports
 - [x] **5. Advanced:** surfaces, pseudospace, dimensionality reduction, extensions, images
-- [ ] **Installer:** the Mac app and disk image work. The Windows installer and the GitHub workflows
-  have been written but never run.
+- [ ] **Installer:** GitHub builds both installers, and the packaged apps pass the browser test on macOS
+  and Windows. Nobody has yet run the Windows installer, or opened either app on a new computer.
 - [ ] **Comparison:** run the same study through MATLAB and this version. No result has been compared
   with MATLAB yet; the tests check against known answers instead.
 
