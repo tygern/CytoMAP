@@ -1,12 +1,10 @@
-import { OrbitView, OrthographicView, type Deck, type Layer } from '@deck.gl/core'
+import { OrbitView, OrthographicView, type Layer } from '@deck.gl/core'
 import { BitmapLayer, LineLayer, PathLayer, ScatterplotLayer, SolidPolygonLayer, TextLayer } from '@deck.gl/layers'
-import { DeckGL } from '@deck.gl/react'
 import type { MjolnirGestureEvent } from 'mjolnir.js'
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from 'react'
 import type { Point } from './api'
+import { showDrawing } from './SharedDrawing'
 import { rgba, ticks, type Scale } from './plotMath'
-
-export type PlotDeck = Deck<OrbitView | OrthographicView>
 
 export interface Series {
   id: string
@@ -34,7 +32,8 @@ interface Props {
   drawing: boolean
   dark: boolean
   size: { width: number; height: number }
-  deck: RefObject<PlotDeck | null>
+  /** Whether this plot's tab is the one on screen. */
+  showing: boolean
   axes: RefObject<SVGSVGElement | null>
   onClick: (point: Point) => void
   onFailure: (message: string) => void
@@ -58,7 +57,7 @@ interface ViewState {
 }
 
 export function PlotCanvas(props: Props) {
-  const { series, scales, labels, shapes, picture, outlines, vertices, closed, drawing, dark, size, deck, axes } = props
+  const { series, scales, labels, shapes, picture, outlines, vertices, closed, drawing, dark, size, axes } = props
   const in3d = scales.length === 3
   const width = Math.max(size.width - LEFT - EDGE, 50)
   const height = Math.max(size.height - BOTTOM - EDGE, 50)
@@ -101,7 +100,8 @@ export function PlotCanvas(props: Props) {
     pickable: true,
     ...(!(s.colours instanceof Uint8Array) && { getFillColor: s.colours }),
     updateTriggers: { getFillColor: String(s.colours instanceof Uint8Array ? '' : s.colours), getRadius: s.size },
-  })), [series, across, in3d])
+    // Layers cannot be used again once another plot has replaced them, so returning makes new ones.
+  })), [series, across, in3d, props.showing]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const outline = closed && vertices.length ? [...vertices, vertices[0]] : vertices
   const layers: (Layer | null | false)[] = [
@@ -168,39 +168,45 @@ export function PlotCanvas(props: Props) {
       view.target[1] - (event.clientY - box.top - height / 2) / scale,
     ])
   }
+  const place = useRef<HTMLDivElement>(null)
+  // After every change, hand the shared drawing its new contents.
+  useLayoutEffect(() => {
+    if (!props.showing) return
+    showDrawing(place.current!, {
+      onPointerDown: (event) => { pressed.current = [event.clientX, event.clientY] },
+      onClick: draw,
+      deck: {
+        views: in3d ? orbit : flat,
+        viewState: view,
+        onViewStateChange: ({ viewState }) => setView(viewState as unknown as ViewState),
+        onError: (error) => {
+          console.error(error)
+          props.onFailure(
+            'The plot could not be drawn. Close other browser tabs, then reload this page. '
+            + `Nothing in your workspace is lost. (${error.message.slice(0, 120)})`)
+        },
+        controller: { doubleClickZoom: false, dragPan: !dragging },
+        pickingRadius: 4,
+        getCursor: ({ isDragging }) => (drawing ? 'crosshair' : isDragging ? 'grabbing' : 'grab'),
+        onDragStart: ({ layer }) => setDragging(layer?.id === 'vertices'),
+        onDragEnd: () => {
+          if (dragging) props.onMovedVertex()
+          setDragging(false)
+        },
+        onClick: ({ layer, index }) => {
+          if (!drawing && layer?.id.startsWith('points-')) props.onPick(layer.id.slice(7), index)
+        },
+        layers,
+      },
+    })
+  })
   return (
     <div className="canvas" style={{ background: dark ? '#0c0c0f' : '#fff' }}>
       <div
-        onPointerDown={(event) => { pressed.current = [event.clientX, event.clientY] }}
-        onClick={draw}
+        ref={place}
         style={{ position: 'absolute', left: in3d ? 0 : LEFT, top: in3d ? 0 : EDGE,
-        width: in3d ? size.width : width, height: in3d ? size.height : height }}
-      >
-        <DeckGL
-          ref={deck}
-          views={in3d ? orbit : flat}
-          viewState={view}
-          onViewStateChange={({ viewState }) => setView(viewState as unknown as ViewState)}
-          onError={(error) => {
-            console.error(error)
-            props.onFailure(
-              'The plot could not be drawn. Close other plots and browser tabs, then reload this page. '
-              + `Nothing in your workspace is lost. (${error.message.slice(0, 120)})`)
-          }}
-          controller={{ doubleClickZoom: false, dragPan: !dragging }}
-          pickingRadius={4}
-          getCursor={({ isDragging }) => (drawing ? 'crosshair' : isDragging ? 'grabbing' : 'grab')}
-          onDragStart={({ layer }) => setDragging(layer?.id === 'vertices')}
-          onDragEnd={() => {
-            if (dragging) props.onMovedVertex()
-            setDragging(false)
-          }}
-          onClick={({ layer, index }) => {
-            if (!drawing && layer?.id.startsWith('points-')) props.onPick(layer.id.slice(7), index)
-          }}
-          layers={layers}
-        />
-      </div>
+          width: in3d ? size.width : width, height: in3d ? size.height : height }}
+      />
       {!in3d && (
         <svg ref={axes} className="axes" width={size.width} height={size.height} fill={ink} stroke="none">
           <rect x={LEFT} y={EDGE} width={width} height={height} fill="none" stroke={ink} strokeOpacity={0.5} />

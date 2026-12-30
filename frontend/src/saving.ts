@@ -1,5 +1,5 @@
 /** Save things the interface made as files. */
-import type { PlotDeck } from './PlotCanvas'
+import type { PlotDeck } from './SharedDrawing'
 
 export function saveBlob(name: string, blob: Blob) {
   const link = document.createElement('a')

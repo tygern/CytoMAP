@@ -5,12 +5,13 @@ import {
 } from './api'
 import { ImagePanel, type ImageLayer } from './ImagePanel'
 import { Modal } from './Modal'
-import { PlotCanvas, type PlotDeck, type Series, type Shape } from './PlotCanvas'
+import { PlotCanvas, type Series, type Shape } from './PlotCanvas'
 import {
   colourByRegion, colourByValue, COLOUR_MAPS, fromPlot, gradient, makeScales, plainAxis, range,
   rgba, SERIES, toPlot, type AxisSettings,
 } from './plotMath'
 import { savePicture, saveText } from './saving'
+import { sharedDeck } from './SharedDrawing'
 import { CheckList, chosenSamples, key, NumberInput, shared, Toggle } from './widgets'
 
 const DENSITY = 'Point density'
@@ -40,10 +41,12 @@ interface Props {
   project: Project
   onProject: (project: Project) => void
   onError: (message: string | null) => void
+  /** Whether this plot's tab is the one on screen. */
+  showing: boolean
 }
 
 /** A plot of cells or neighbourhoods, with its own choice of samples and axes. */
-export function Explorer({ project, onProject, onError }: Props) {
+export function Explorer({ project, onProject, onError, showing }: Props) {
   const [settings, setSettings] = useState<Settings>(() => ({
     samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [],
     x: 'X', y: 'Y', z: 'Z', in3d: false, colour: '', filterBy: '',
@@ -72,13 +75,13 @@ export function Explorer({ project, onProject, onError }: Props) {
   const [image, setImage] = useState<ImageLayer | null>(null)
   const [box, setBox] = useState({ width: 0, height: 0 })
   const holder = useRef<HTMLDivElement>(null)
-  const deck = useRef<PlotDeck | null>(null)
   const axes = useRef<SVGSVGElement>(null)
 
   useLayoutEffect(() => {
     const element = holder.current!
     const watcher = new ResizeObserver(() =>
-      setBox({ width: element.clientWidth, height: element.clientHeight }))
+      // A hidden tab has no size. Keep the last one, so that coming back changes nothing.
+      element.clientWidth && setBox({ width: element.clientWidth, height: element.clientHeight }))
     watcher.observe(element)
     return () => watcher.disconnect()
   }, [])
@@ -579,7 +582,7 @@ export function Explorer({ project, onProject, onError }: Props) {
               <button onClick={() => begin('polygon')} disabled={!complete}>Draw outline</button>
               <button onClick={() => begin('rectangle')} disabled={!complete}>Draw rectangle</button>
               <button onClick={() => {
-                savePicture('CytoMAP plot.png', deck.current, axes.current, dark)
+                savePicture('CytoMAP plot.png', sharedDeck.current, axes.current, dark)
                   .catch((reason) => onError(describeError(reason)))
               }} disabled={!complete}>Save picture</button>
               <button onClick={exportCsv} disabled={!complete}>Save as CSV</button>
@@ -598,7 +601,7 @@ export function Explorer({ project, onProject, onError }: Props) {
             <PlotCanvas
               series={series} scales={scales} labels={axisNames.slice(0, scales.length)} shapes={drawnShapes}
               outlines={outlines} vertices={show(corners)} closed={closed} drawing={tool !== null && !in3d} dark={dark}
-              size={box} deck={deck} axes={axes} onClick={click} onFailure={onError}
+              size={box} showing={showing} axes={axes} onClick={click} onFailure={onError}
               picture={image && names.x === 'X' && names.y === 'Y' && !axisSettings[0].log && !axisSettings[1].log ? {
                 url: image.url, opacity: image.opacity,
                 bounds: [

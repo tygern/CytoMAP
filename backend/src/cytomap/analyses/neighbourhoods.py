@@ -327,7 +327,7 @@ def region_map(title: str, table: Table, labels: np.ndarray, model: Model) -> Fi
         }
         return plots.figure(title, [trace], "X", square)
     traces = []
-    shown = plots.thin(len(table), 30_000)
+    shown = plots.thin(len(table), 10_000)
     for region in range(1, model.n_clusters + 1):
         rows = shown[labels[shown] == region]
         traces.append(
@@ -338,7 +338,6 @@ def region_map(title: str, table: Table, labels: np.ndarray, model: Model) -> Fi
                 marker={"size": 3, "color": model.colours[region - 1]},
                 hoverinfo="name",
             )
-            | {"type": "scattergl"}
         )
     layout = {"legend": {"itemsizing": "constant"}}
     return plots.figure(title, traces, "X", square, **layout)

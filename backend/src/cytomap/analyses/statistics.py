@@ -442,7 +442,7 @@ def binned(context: Context, options: BinnedOptions) -> Result:
                 means.append(mean)
                 if options.show_cells:
                     few = np.flatnonzero(used)
-                    few = few[plots.thin(len(few))]
+                    few = few[plots.thin(len(few), 1000)]
                     figures[channel.name].append(
                         plots.points(
                             x[few],
@@ -453,7 +453,6 @@ def binned(context: Context, options: BinnedOptions) -> Result:
                             showlegend=False,
                             hoverinfo="skip",
                         )
-                        | {"type": "scattergl"}
                     )
                 figures[channel.name].append(
                     plots.points(middle, mean, name, colour, "lines+markers")
@@ -993,7 +992,7 @@ def _pairs(title: str, x: np.ndarray, labels: np.ndarray, names: list[str], mode
     k = len(names)
     if k > 8:
         raise ValueError("Pair plots can show at most 8 cell types and channels")
-    few = plots.thin(len(x), 1500)
+    few = plots.thin(len(x), max(200, min(1500, 12_000 // max(x.shape[1] ** 2, 1))))
     data = []
     layout: dict[str, object] = {}
     regions = [int(r) for r in np.unique(labels)]
@@ -1034,7 +1033,6 @@ def _pairs(title: str, x: np.ndarray, labels: np.ndarray, names: list[str], mode
                     marker = {"size": 3, "color": colour}
                     data.append(
                         plots.points(x[own, column], x[own, row], name, marker=marker, **more)
-                        | {"type": "scattergl"}
                     )
     return {"data": data, "layout": {"title": {"text": title}, **layout}}
 

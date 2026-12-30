@@ -107,6 +107,7 @@ def box(values: np.ndarray, at: float, name: str, colour: str = "#444444") -> di
 def points(
     x: Any, y: Any, name: str, colour: str | None = None, mode: str = "markers", **more: Any
 ) -> dict[str, Any]:
+    """Avoid "scattergl": browsers allow few WebGL drawings at once, and the main plot needs one."""
     trace = {"type": "scatter", "x": x, "y": y, "name": name, "mode": mode, **more}
     if colour:
         trace.setdefault("marker", {}).setdefault("color", colour)

@@ -8,6 +8,7 @@ import { Explorer } from './Explorer'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
 import { SampleTable } from './SampleTable'
+import { SharedDrawing } from './SharedDrawing'
 
 // The chart library is large, so load it only when there is a result to show.
 const JobView = lazy(() => import('./Results').then((m) => ({ default: m.JobView })))
@@ -170,11 +171,12 @@ export default function App() {
             ))}
             <button onClick={() => add(newPlot())}>+ New plot</button>
           </nav>
+          <SharedDrawing />
           <main>
             {tabs.map((tab) => (
               // Other tabs stay alive but hidden, so that nothing is lost when switching.
               <div key={tab.id} className="pane" hidden={tab.id !== active}>
-                {tab.kind === 'plot' && <Explorer project={project} onProject={update} onError={setError} />}
+                {tab.kind === 'plot' && <Explorer project={project} onProject={update} onError={setError} showing={tab.id === active} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
                     analysis={tab.analysis!} project={project}

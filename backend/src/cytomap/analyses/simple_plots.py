@@ -156,11 +156,11 @@ def trend(context: Context, options: TrendOptions) -> Result:
         else:
             line = np.cumsum(y)
             line = line * y.max() / (np.abs(line).max() or 1)
-        few = plots.thin(len(x))
+        few = plots.thin(len(x), 2000)
         dots = plots.points(
             x[few], y[few], name, colour, opacity=0.25, showlegend=False, hoverinfo="skip"
         )
-        traces.append(dots | {"type": "scattergl"})
+        traces.append(dots)
         place = np.unique(np.linspace(0, len(x) - 1, min(len(x), 2000)).astype(int))
         traces.append(plots.points(x[place], line[place], name, colour, "lines"))
         rows = np.column_stack([x[place], line[place]]).tolist()

@@ -171,7 +171,7 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
             column = np.full(len(table), np.nan)
             column[data.row_in_sample[own]] = full[own, axis]
             table.channels[f"{name} {axis + 1}"] = column
-    few = plots.thin(len(placed), 20_000)
+    few = plots.thin(len(placed), 10_000)
     owner = data.sample_of_row[rows]
     traces: list[dict[str, object]] = []
     if states is not None:
@@ -180,10 +180,7 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
         drawn = few[member[few]]
         colour = plots.CATEGORICAL[len(traces) % len(plots.CATEGORICAL)]
         marker = {"size": 3, "color": colour}
-        traces.append(
-            plots.points(placed[drawn, 0], placed[drawn, 1], title, marker=marker)
-            | {"type": "scattergl"}
-        )
+        traces.append(plots.points(placed[drawn, 0], placed[drawn, 1], title, marker=marker))
     result.figures.insert(0, plots.figure(name, traces, f"{name} 1", f"{name} 2"))
     result.notes.append(f"Plot {name} 1 and {name} 2 in the main window to colour or gate them")
     return result

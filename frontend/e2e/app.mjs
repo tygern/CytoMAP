@@ -50,6 +50,18 @@ export async function withApp(args, test) {
     })
     page = await browser.newPage({ viewport: { width: 1400, height: 850 } })
     page.setDefaultTimeout(8_000)
+    // Act like a computer without a graphics card, which may allow a single WebGL drawing.
+    await page.addInitScript(() => {
+      let first = null
+      for (const Canvas of [HTMLCanvasElement, OffscreenCanvas]) {
+        const original = Canvas.prototype.getContext
+        Canvas.prototype.getContext = function (kind, ...rest) {
+          if (!/webgl/.test(kind)) return original.call(this, kind, ...rest)
+          first ??= this
+          return first === this ? original.call(this, kind, ...rest) : null
+        }
+      }
+    })
     page.on('pageerror', (error) => problems.push(error.message))
     page.on('console', (entry) => entry.type() === 'error' && problems.push(entry.text()))
     if (slow) {
