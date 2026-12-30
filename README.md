@@ -1,36 +1,69 @@
 # CytoMAP
 
-> **Rewrite in progress.** CytoMAP is moving from MATLAB to Python and React; see the
-> [plan](docs/rewrite-plan.md). The MATLAB version described below is in [`legacy/`](legacy).
+> **New version in testing.** CytoMAP has been rewritten from MATLAB to Python and React. Its results
+> have not yet been compared with the MATLAB version on real studies; see
+> [what is different](docs/rewrite-plan.md#differences-from-matlab). The MATLAB version is in
+> [`legacy/`](legacy) and is described [below](#matlab-version).
 
-## Running the new version
+## Installing
+
+Download the installer for your computer from the releases page:
+
+- **Mac** (Apple silicon, macOS 15 or later): `CytoMAP-macOS.dmg`. Follow
+  [these steps](docs/first-open-macos.txt) the first time you open it.
+- **Windows** (64-bit): `CytoMAP-Windows-Setup.exe`. Windows may say it protected your PC, because the
+  installer is not signed. Choose **More info**, then **Run anyway**.
+
+CytoMAP opens in your web browser, but everything stays on your computer. A small window shows that it
+is running. Use that window to open CytoMAP again or to quit it.
+
+## Getting started
+
+1. Choose **Open…** and pick a `.cytomap` workspace, a FlowJo `.wsp` file, or a folder of `.csv`
+   files. A folder is one sample, with one file per cell type. To import several samples at once,
+   choose the folder that contains their folders.
+2. Look at the cells in **Plot 1**. **Draw outline** and **Draw rectangle** make new cell types.
+3. Choose **Neighbourhoods and regions › Make neighbourhoods**, then **Find regions or clusters**.
+4. Use the other menus to compare regions, measure distances and export results.
+5. Choose **Save…** to keep everything in one `.cytomap` file.
+
+You can also [add your own analyses](docs/extensions.md).
+
+## Running from source
 
 Requires [uv](https://docs.astral.sh/uv/) and Node.js.
 
 ```sh
 npm --prefix frontend ci
 npm --prefix frontend run build
-uv run --project backend cytomap
+uv run --project backend cytomap      # or give it a file or folder, or --demo 100000
 ```
-
-Then choose files in the app. You can also give it a `.cytomap` workspace, a FlowJo `.wsp` file or a
-folder of `.csv` files, or try synthetic data with `--demo 100000`.
-
-A folder of `.csv` files is one sample, with one file per cell type. To import several samples at once,
-choose the folder that contains their folders.
 
 Checks:
 
 ```sh
 cd backend && uv run ruff check && uv run mypy && uv run pytest
 npm --prefix frontend run lint
-node frontend/e2e/workflow.mjs   # import, save and reopen in Chrome; accepts a data folder
-node frontend/e2e/plot.mjs       # plot 1,000,000 cells in Chrome
+node frontend/e2e/workflow.mjs             # import, gate, analyse, save and reopen in Chrome
+node frontend/e2e/explore.mjs              # every part of the plot
+node frontend/e2e/plot.mjs                 # speed with 1,000,000 cells
+node frontend/e2e/analyses.mjs WORKSPACE   # run every analysis from its form
 ```
 
 After changing the API, run `npm --prefix frontend run types`.
 
-Build the desktop app with `uv run --group package pyinstaller packaging/cytomap.spec` from `backend/`.
+To build the app, run these from `backend/`:
+
+```sh
+uv run --group package pyinstaller packaging/cytomap.spec
+packaging/macos.sh                       # disk image, on a Mac
+iscc /DAppVersion=2.0 packaging\windows.iss   # installer, on Windows with Inno Setup
+```
+
+The **Installers** workflow on GitHub does this for both. Pushing a tag such as `v2.0.0` also drafts a
+release. Set `CYTOMAP_APP` to a packaged app to run the browser checks against it.
+
+## MATLAB version
 
 Histo-Cytometric Multidimensional Analysis Pipeline (CytoMAP) 
 

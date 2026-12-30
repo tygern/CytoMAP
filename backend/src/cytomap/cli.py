@@ -15,6 +15,7 @@ from cytomap.api.app import create_app
 from cytomap.core.synthetic import synthetic_sample
 from cytomap.io import csv_import, flowjo
 from cytomap.io.workspace import SUFFIX
+from cytomap.launcher import show_window
 from cytomap.project import Project
 
 
@@ -41,7 +42,8 @@ def open_path(project: Project, path: Path) -> None:
                 print(f"Note: {warning}")
 
 
-def main() -> None:
+def main(window: bool = False) -> None:
+    """With `window`, show a small window to reopen or quit CytoMAP, for use without a terminal."""
     parser = argparse.ArgumentParser(prog="cytomap", description=__doc__)
     parser.add_argument(
         "path",
@@ -51,7 +53,8 @@ def main() -> None:
     )
     parser.add_argument("--demo", type=int, metavar="N", help="open N synthetic cells")
     parser.add_argument("--port", type=int, default=0, help="default: any free port")
-    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-browser", action="store_true", help="only print the address")
+    parser.add_argument("--url-file", type=Path, help="also write the address to this file")
     args = parser.parse_args()
 
     static = static_dir()
@@ -69,10 +72,21 @@ def main() -> None:
     listener = socket.create_server(("127.0.0.1", args.port))
     url = f"http://127.0.0.1:{listener.getsockname()[1]}/launch?key={token}"
     print(f"CytoMAP is running at {url}\nPress Ctrl+C to stop.", flush=True)
-    if not args.no_browser:
-        threading.Timer(0.5, webbrowser.open, [url]).start()
+    if args.url_file:
+        # Rename it into place, so that nobody reads half an address.
+        partial = args.url_file.with_suffix(".partial")
+        partial.write_text(url)
+        partial.replace(args.url_file)
     config = uvicorn.Config(create_app(project, token, static, problems), log_level="warning")
-    uvicorn.Server(config).run(sockets=[listener])
+    server = uvicorn.Server(config)
+    if args.no_browser or not window:
+        if not args.no_browser:
+            threading.Timer(0.5, webbrowser.open, [url]).start()
+        server.run(sockets=[listener])
+    else:
+        # Windows and buttons only work in the main thread, so the server gets another one.
+        threading.Thread(target=server.run, args=([listener],), daemon=True).start()
+        show_window(url, project)
 
 
 if __name__ == "__main__":

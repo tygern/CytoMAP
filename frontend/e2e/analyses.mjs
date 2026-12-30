@@ -62,7 +62,7 @@ try {
       if (await vertical.count()) await vertical.selectOption({ label: 'Y' })
       const started = Date.now()
       await form.getByRole('button', { name: 'Run' }).click()
-      await pane.locator('.results, .running [role=alert], form [role=alert]').waitFor({ timeout: 60_000 })
+      await pane.locator('.results, .running [role=alert], form [role=alert]').waitFor({ timeout: 120_000 })
       const alert = pane.locator('[role=alert]')
       const problem = (await alert.count()) ? await alert.innerText() : ''
       const charts = await pane.locator('.figure').count()

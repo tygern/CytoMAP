@@ -415,19 +415,17 @@ def test_saves_and_reuses_regions(app: App, tmp_path: Path) -> None:
 
 
 def test_extension(app: App, tmp_path: Path) -> None:
-    (tmp_path / "mine.py").write_text(
-        "from cytomap.analyses.base import *\n"
-        "class MyOptions(Options):\n    samples: SampleIds\n"
-        "@analysis('Count cells', 'My analyses')\n"
-        "def count(context: Context, options: MyOptions) -> Result:\n"
-        "    '''Count them.'''\n"
-        "    return Result(notes=[str(len(s)) for s in context.choose(options.samples)])\n"
-    )
+    # The example that people are told to start from.
+    guide = Path(__file__).parents[2] / "docs" / "extensions.md"
+    code = guide.read_text(encoding="utf-8").split("```python\n")[1].split("```")[0]
+    (tmp_path / "mine.py").write_text(code, encoding="utf-8")
     (tmp_path / "broken.py").write_text("1 / 0")
     [problem] = load_extensions(tmp_path)
     assert "broken.py: ZeroDivisionError" in problem
-    [key] = [k for k in REGISTRY if k.endswith("mine.count")]
-    assert app.run(key, samples=[0])["notes"] == ["1500"]
+    [key] = [k for k in REGISTRY if k.endswith("mine.bright_cells")]
+    result = app.run(key, samples=[0], channel="CD3", above=0)
+    assert result["tables"][0]["rows"] == [["S0", 1500]]
+    assert result["figures"][0]["data"][0]["y"] == [1500]
     del REGISTRY[key]
 
 

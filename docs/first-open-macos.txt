@@ -1,0 +1,11 @@
+Opening CytoMAP for the first time
+
+1. Drag CytoMAP onto the Applications folder.
+2. Open CytoMAP from Applications. macOS says it cannot check the app, because it is not
+   registered with Apple. Choose Done. Do not choose Move to Bin.
+3. Open System Settings, then Privacy & Security. Scroll down to the message about CytoMAP
+   and choose Open Anyway. You may need your password.
+4. Choose Open Anyway once more.
+
+You only need to do this once for each version.
+Only do this if you downloaded CytoMAP from its official page.

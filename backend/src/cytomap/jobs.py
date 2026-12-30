@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Literal
 
+import joblib
+
 from cytomap.analyses.base import Result
 from cytomap.core.progress import Cancelled, Progress
 
@@ -62,7 +64,9 @@ class Jobs:
     def _run(self, job: Job, work: Callable[[Progress], Result]) -> None:
         status: Literal["done", "failed", "cancelled"] = "failed"
         try:
-            job.result = work(job.progress)
+            # Extra processes would each start another copy of the packaged app, so use threads.
+            with joblib.parallel_config(backend="threading"):
+                job.result = work(job.progress)
             status = "done"
         except Cancelled:
             status = "cancelled"

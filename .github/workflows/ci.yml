@@ -42,3 +42,4 @@ jobs:
       - run: npm --prefix frontend run lint
       - run: npm --prefix frontend run build
       - run: node frontend/e2e/workflow.mjs
+      - run: node frontend/e2e/explore.mjs
