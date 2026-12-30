@@ -82,12 +82,24 @@ def ticks(names: Sequence[str]) -> dict[str, Any]:
     return {"tickmode": "array", "tickvals": list(range(len(names))), "ticktext": list(names)}
 
 
+QUARTILE_NOTE = (
+    "Quartiles in the boxes and the table follow Hazen's rule, as MATLAB's do. Programs with "
+    "another rule give slightly different ones when there are few values"
+)
+
+
+def quartiles(values: np.ndarray) -> list[float]:
+    """The one rule for every box and table: Hazen's, which MATLAB and Plotly use."""
+    found: list[float] = np.quantile(values, [0.25, 0.5, 0.75], method="hazen").tolist()
+    return found
+
+
 def box(values: np.ndarray, at: float, name: str, colour: str = "#444444") -> dict[str, Any]:
     """A box worked out here, so that every value need not be sent to the interface."""
     values = values[np.isfinite(values)]
     if not len(values):
         return {"type": "box", "x": [at], "y": [None], "name": name}
-    low, middle, high = np.quantile(values, [0.25, 0.5, 0.75], method="hazen")
+    low, middle, high = quartiles(values)
     reach = 1.5 * (high - low)
     return {
         "type": "box",

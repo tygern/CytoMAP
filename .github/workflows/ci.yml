@@ -52,6 +52,7 @@ jobs:
       - run: node frontend/e2e/workflow.mjs
       - run: node frontend/e2e/explore.mjs
       - run: node frontend/e2e/truth.mjs
+      - run: node frontend/e2e/second.mjs
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

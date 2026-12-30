@@ -46,9 +46,11 @@ def editing_routes(
 
     def change(action: Callable[[], object]) -> ProjectInfo:
         def work() -> object:
-            with project.all_or_nothing():
-                notes = action()
-            project.changed()
+            # Held throughout, so that nobody sees half of the change.
+            with project.lock:
+                with project.all_or_nothing():
+                    notes = action()
+                project.changed()
             return notes
 
         notes = jobs.exclusively(work)
@@ -71,16 +73,31 @@ def editing_routes(
         old = tuple(request.path)
         new = (*old[:-1], checked_name(request.name))
 
-        def work() -> None:
+        def work() -> list[str]:
             samples = find_all(request.samples)
             if clash := [s.name for s in samples if new in s.gates and new != old]:
                 raise ValueError(f"{clash[0]} already has a cell type called {'/'.join(new)}")
+            elsewhere = new != old and any(new in s.gates for s in project.samples.values())
             for sample in samples:
                 rename_gate(sample, old, new)
+            # Saved regions remember cell types by name. Follow the new name only if it now means
+            # the same in every sample.
+            follow = not elsewhere and not any(old in s.gates for s in project.samples.values())
+            kept = []
             for model in project.models.values():
                 for chosen in model.options.get("cell_types", []):
-                    if tuple(chosen["path"][: len(old)]) == old:
+                    if tuple(chosen["path"][: len(old)]) != old:
+                        continue
+                    if follow:
                         chosen["path"] = [*new, *chosen["path"][len(old) :]]
+                    elif model.name not in kept and new != old:
+                        kept.append(model.name)
+            if not kept:
+                return []
+            return [
+                f"{', '.join(kept)} still uses the cell type called {'/'.join(old)}, because not "
+                "every sample has the new name"
+            ]
 
         return change(work)
 
@@ -101,14 +118,21 @@ def editing_routes(
         def work() -> list[str]:
             samples = find_all(request.samples)
             notes: list[str] = []
+            elsewhere = any(new in s.channels for s in project.samples.values())
             if request.data != "cells":
                 for sample in samples:
                     table = sample.table(request.data)
+                    if request.name in table.labels or (
+                        isinstance(table, Neighbourhoods) and request.name not in table.own
+                    ):
+                        raise ValueError(
+                            f"{request.name} was not made for the neighbourhoods themselves. "
+                            "Change it for the cells instead"
+                        )
                     if new and (new in table.column_names() or new in sample.channels):
                         raise ValueError(f"There is already a channel called {new}")
-                    if isinstance(table, Neighbourhoods) and request.name in table.measured:
-                        known = table.measured.pop(request.name)
-                        table.measured |= {new: known} if new else {}
+                    if isinstance(table, Neighbourhoods):
+                        table.own = (table.own - {request.name}) | ({new} if new else set())
                     table.channels = {
                         (new or k) if k == request.name else k: v
                         for k, v in table.channels.items()
@@ -128,8 +152,8 @@ def editing_routes(
                             f"longer be adjusted without {request.name}"
                         )
             # Saved regions remember channels by name, so that they can be used on other samples.
-            everywhere = not any(request.name in s.channels for s in project.samples.values())
-            if new and everywhere:
+            left = any(request.name in s.channels for s in project.samples.values())
+            if new and not left and not elsewhere:
                 for model in project.models.values():
                     for chosen in model.options.get("channels", []):
                         if chosen["name"] == request.name:

@@ -11,13 +11,16 @@ export function columnOf(id: string): Column {
 }
 
 /** What to call a choice. When a cell type or region shares a channel's name, say which it is. */
-export function titleOf(id: string, available: { channels: string[]; labels: string[]; gates: string[][] }): string {
+export function titleOf(
+  id: string, available: { channels: string[]; labels: string[]; gates: string[][]; averages: string[] },
+): string {
   if (id.startsWith('density:')) return 'Point density'
   const name = id.slice(id.indexOf(':') + 1)
   const isChannel = available.channels.includes(name)
   const isLabel = available.labels.includes(name)
   if (id.startsWith('gate:')) return isChannel || isLabel ? `${name} (cell type)` : name
   if (id.startsWith('label:')) return isChannel ? `${name} (regions)` : name
+  if (available.averages.includes(name)) return `${name} (average per cell)`
   return name
 }
 
@@ -127,10 +130,14 @@ const inAll = <T,>(lists: T[][]): T[] =>
 export function shared(samples: Sample[], data: string) {
   const scans = samples.map((s) => (data === 'cells' ? s : data === 'raster' ? s.raster : s.cell))
   const known = scans.every((s) => s !== null) ? scans : []
+  const channels = inAll(known.map((s) => s!.channels))
   const paths = new Map(samples[0]?.gates.map((g) => [key(g.path), g.path]))
   return {
     gates: inAll(samples.map((s) => s.gates.map((g) => key(g.path)))).map((k) => paths.get(k)!),
-    channels: inAll(known.map((s) => s!.channels)),
+    channels,
+    /** Channels of the cells, which are averaged in each neighbourhood. Neighbourhoods also have their own. */
+    averages: data === 'cells' ? []
+      : channels.filter((c) => !['X', 'Y', 'Z'].includes(c) && samples.some((s) => s.channels.includes(c))),
     labels: inAll(known.map((s) => s!.labels)),
     surfaces: inAll(samples.map((s) => s.surfaces.map((x) => x.name))),
     ready: known.length > 0,

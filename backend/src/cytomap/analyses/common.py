@@ -18,7 +18,13 @@ from cytomap.analyses.base import (
 )
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import fill_missing
-from cytomap.core.prepare import IntensityNormalisation, Normalisation, Prepared, prepare
+from cytomap.core.prepare import (
+    IntensityNormalisation,
+    Normalisation,
+    Prepared,
+    Scaling,
+    prepare,
+)
 from cytomap.core.sample import AXES, DataType, Neighbourhoods, Sample, Table
 
 NormalisePer = Annotated[Literal["Sample", "Dataset"], Field(title="Normalise within each")]
@@ -74,6 +80,7 @@ def features(
     drop_empty: bool = False,
     allow_missing: bool = False,
     rows: Sequence[np.ndarray] | None = None,
+    scaling: Scaling | None = None,
 ) -> Prepared:
     return prepare(
         samples,
@@ -87,6 +94,7 @@ def features(
         allow_missing=allow_missing,
         rows=rows,
         progress=context.progress,
+        scaling=scaling,
     )
 
 
@@ -157,7 +165,82 @@ def cell_type_groups(cell_types: Sequence[CellType]) -> list[tuple[str, list[Cel
     for i, cell_type in enumerate(cell_types):
         key = ("alone", i) if cell_type.group is None else cell_type.group
         groups.setdefault(key, []).append(cell_type)
-    return [(" and ".join(c.path[-1] for c in group), group) for group in groups.values()]
+    # The last part of the name is enough, unless types inside different ones share it.
+    paths = {tuple(c.path) for c in cell_types}
+    last = [path[-1] for path in paths]
+    names = {p: "/".join(p) if last.count(p[-1]) > 1 else p[-1] for p in paths}
+    return [(" and ".join(names[tuple(c.path)] for c in g), g) for g in groups.values()]
+
+
+@dataclass
+class RegionAverages:
+    """What regions contain. Every report must use these, so that they agree."""
+
+    each: np.ndarray
+    """Average for each sample, cell type or channel, and region. Blank where there are no rows."""
+    region: np.ndarray
+    """Average of the samples that have each region: a row for each cell type or channel."""
+    overall: np.ndarray
+    """Average of the regions in each sample, then of the samples. Samples and regions count
+    equally, however large they are, as in MATLAB."""
+
+    @property
+    def fold(self) -> np.ndarray:
+        return self.region / np.where(self.overall == 0, np.nan, self.overall)[:, None]
+
+
+FOLD_NOTE = (
+    "Fold change compares the average of the samples that have a region with an overall average, "
+    "in which every sample counts equally, and every region within a sample"
+)
+
+
+def average_regions(
+    values: Sequence[np.ndarray], labels: Sequence[np.ndarray], n: int
+) -> RegionAverages:
+    """Average the rows of each sample's regions, leaving out rows without a value."""
+    each = np.full((len(values), values[0].shape[1], n), np.nan)
+    for s, (own, label) in enumerate(zip(values, labels, strict=True)):
+        for region in range(n):
+            each[s, :, region] = nanmean(own[label == region + 1], 0)
+    return RegionAverages(each, nanmean(each, 0), nanmean(nanmean(each, 2), 0))
+
+
+def nanmean(values: np.ndarray, axis: int) -> np.ndarray:
+    known = np.isfinite(values).sum(axis=axis)
+    return np.where(known, np.nansum(values, axis=axis) / np.maximum(known, 1), np.nan)
+
+
+ASSIGNED = "% of assigned rows"
+COVERAGE = ["Assigned rows", "Rows with cells", "All rows"]
+
+
+def coverage(found: Regions) -> list[list[int]]:
+    """For each sample, how many rows are in a region, have any cells, and exist."""
+    return [
+        [
+            int((labels > 0).sum()),
+            int((table.counts > 0).sum()) if isinstance(table, Neighbourhoods) else len(table),
+            len(table),
+        ]
+        for table, labels in zip(found.tables, found.labels, strict=True)
+    ]
+
+
+def coverage_note(found: Regions) -> str:
+    each = [
+        f"{s.name} {assigned:,} of {total:,}"
+        for s, (assigned, _, total) in zip(found.samples, coverage(found), strict=True)
+    ]
+    return f"Percentages leave out rows outside every region. Assigned rows: {', '.join(each)}"
+
+
+def can_log(kinds: Iterable[str], notes: list[str]) -> bool:
+    """Whether a log scale suits these ways of normalising, with a note if it does not."""
+    if "Standardised" not in kinds:
+        return True
+    notes.append("Standardised values can be negative, so the log scale was not used")
+    return False
 
 
 RegionGroups = Annotated[

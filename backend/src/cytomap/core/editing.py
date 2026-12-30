@@ -200,6 +200,8 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         kept = [c for c in held[0] if all(c in names for names in held)]
         return kept, sorted({c for names in held for c in names} - set(kept))
 
+    if len({s.microns for s in samples}) > 1:
+        raise ValueError("The positions in these samples are in different units, so convert them")
     channels, lost_channels = shared("channels")
     labels, lost_labels = shared("labels")
     gates = list(dict.fromkeys(path for s in samples for path in s.gates))
@@ -241,5 +243,13 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         notes.append(f"{repeated:,} cells were in more than one sample, and were counted once")
         for path, member in merged.gates.items():
             merged.gates[path] = np.bincount(cell, member)[cell] > 0
+        for model, given in merged.labels.items():
+            differs = np.bincount(cell, given != given[first][cell])[cell] > 0
+            if differs.any():
+                merged.labels[model] = np.where(differs, 0, given).astype(np.int32)
+                notes.append(
+                    f"{int(differs[first].sum()):,} of those cells were in different regions of "
+                    f"{model} in each sample, so they now have none. Find the regions again"
+                )
         merged = subset(merged, first, name)
     return merged, notes

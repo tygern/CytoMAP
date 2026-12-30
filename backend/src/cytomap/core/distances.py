@@ -16,13 +16,14 @@ def to_nearest(points: np.ndarray, targets: np.ndarray) -> np.ndarray:
 def to_other_members(points: np.ndarray, member: np.ndarray) -> np.ndarray:
     """Distance to the nearest member. For the members themselves, to the nearest other one."""
     known, result = _start(points)
-    targets = np.unique(points[known & member], axis=0)
+    targets = points[known & member]
     if not len(targets):
         return result
     if len(targets) == 1:
         distance = np.linalg.norm(points[known] - targets[0], axis=1)
         result[known] = np.where(member[known], np.nan, distance)
         return result
+    # A member always finds itself, so its second nearest is another cell, even in the same place.
     nearest = cKDTree(targets).query(points[known], k=2, workers=-1)[0]
     result[known] = np.where(member[known], nearest[:, 1], nearest[:, 0])
     return result

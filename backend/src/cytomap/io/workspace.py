@@ -11,19 +11,21 @@ import secrets
 import shutil
 import time
 import zipfile
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, fields
 from importlib.metadata import version
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Annotated, Any, Literal
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import AfterValidator, BaseModel, ConfigDict
 
 from cytomap.core.model import Model
-from cytomap.core.sample import Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
+from cytomap.core.sample import AXES, Drawing, GateShape, Neighbourhoods, Sample, Surface, Table
 from cytomap.io.problems import explain
 
 SUFFIX = ".cytomap"
@@ -43,6 +45,94 @@ SURFACE_FIELDS = (
 )
 
 
+def _all_different[T](names: list[T]) -> list[T]:
+    """Two columns with one name would silently replace each other."""
+    if repeated := [name for name, n in Counter(map(str, names)).items() if n > 1]:
+        raise ValueError(f"{repeated[0]} is there twice")
+    return names
+
+
+type _Names = Annotated[list[str], AfterValidator(_all_different)]
+
+
+class _Saved(BaseModel):
+    """What a manifest must hold. Anything else, such as from later versions, is ignored."""
+
+    model_config = ConfigDict(strict=True)
+
+
+class _SavedTable(_Saved):
+    table: str
+    channels: _Names
+    gates: Annotated[list[list[str]], AfterValidator(_all_different)]
+    labels: _Names = []
+
+
+class _SavedShape(_Saved):
+    gate: list[str]
+    axes: list[str]
+    points: list[list[float]]
+    log: list[bool] = [False, False]
+
+
+class _SavedHoods(_SavedTable):
+    size: float
+    flat: bool
+    radius: float
+    dimensions: Literal[2, 3]
+    averaged: bool
+    measured: _Names = []
+    own: _Names = []
+
+
+class _SavedSurface(_Saved):
+    points: str
+    faces: str
+    axes: _Names
+    size: float
+    edge: float
+    alpha: float
+    smallest_region: float = 0
+    largest_hole: float = 0
+    source: str = ""
+    colour: str = ""
+    opacity: float = 0.3
+
+
+class _SavedSample(_SavedTable):
+    name: str
+    group: int
+    annotation: float | None
+    microns: float = 1
+    shapes: list[_SavedShape] = []
+    neighbourhoods: dict[Literal["raster", "cell"], _SavedHoods] = {}
+    surfaces: dict[str, _SavedSurface] = {}
+
+
+class _SavedModel(_Saved):
+    name: str
+    algorithm: str
+    data: Literal["cells", "raster", "cell"]
+    options: dict[str, Any]
+    n_clusters: int
+    scaling: dict[str, list[list[float]]] | None = None
+    """Python writes and reads infinite and undefined numbers here, though JSON has none."""
+    colours: list[str] = []
+    names: list[str] = []
+
+
+class _SavedDrawing(_Saved):
+    kind: Literal["spots", "outlines"]
+    parts: list[list[list[float]]]
+    colour: str = ""
+
+
+class _Manifest(_Saved):
+    samples: list[_SavedSample]
+    models: list[_SavedModel] = []
+    drawings: dict[str, _SavedDrawing] = {}
+
+
 @dataclass
 class Contents:
     samples: list[Sample]
@@ -55,8 +145,12 @@ def save(
     samples: Sequence[Sample],
     models: dict[str, Model] | None = None,
     drawings: dict[str, Drawing] | None = None,
+    before_replacing: Callable[[], None] = lambda: None,
 ) -> None:
-    """Write the workspace, leaving any existing file untouched if something goes wrong."""
+    """Write the workspace, leaving any existing file untouched if something goes wrong.
+
+    ``before_replacing`` can still raise an error when everything else is ready.
+    """
     if not path.parent.is_dir():
         raise ValueError(f"The folder {path.parent.name} no longer exists")
     # Save through a shortcut to the real file, rather than replacing the shortcut.
@@ -72,6 +166,7 @@ def save(
         if target.exists():
             with suppress(OSError):
                 shutil.copymode(target, temporary)
+        before_replacing()
         _replace(temporary, target)
     except BaseException as error:
         with suppress(OSError):
@@ -117,14 +212,25 @@ def _write(
         archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
 
 
+def fingerprint(path: Path) -> object:
+    """Differs between files with different contents, and is quick to work out. None if damaged."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return [(member.filename, member.CRC, member.file_size) for member in archive.filelist]
+    except (OSError, ValueError, zipfile.BadZipFile, NotImplementedError):
+        return None
+
+
 def load(path: Path) -> Contents:
     newer = False
     try:
         with zipfile.ZipFile(path) as archive:
-            manifest = json.loads(archive.read("manifest.json"))
+            manifest = json.loads(archive.read("manifest.json"), object_pairs_hook=_object)
             newer = manifest["format_version"] > FORMAT_VERSION
             if newer:
                 raise ValueError("Unknown format")
+            _Manifest.model_validate(manifest)
+            _all_different([model["name"] for model in manifest.get("models", [])])
             models = [_load_model(archive, entry) for entry in manifest.get("models", [])]
             return Contents(
                 samples=[_load_sample(archive, entry) for entry in manifest["samples"]],
@@ -142,6 +248,11 @@ def load(path: Path) -> Contents:
         if newer:
             raise ValueError(f"{path.name} was saved by a newer version of CytoMAP") from error
         raise ValueError(f"{path.name} is damaged or is not a CytoMAP workspace") from error
+
+
+def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    _all_different([name for name, _ in pairs])
+    return dict(pairs)
 
 
 def _known(kind: type, entry: dict[str, Any]) -> dict[str, Any]:
@@ -202,6 +313,8 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
         sample.shapes[tuple(shape["gate"])] = GateShape(
             (x, y), points, tuple(shape.get("log", (False, False)))
         )
+    if not set(AXES) <= sample.channels.keys():
+        raise ValueError("The cells have no positions")
     for scan, saved in entry.get("neighbourhoods", {}).items():
         columns, extra = _load_table(archive, saved)
         sample.neighbourhoods[scan] = Neighbourhoods(
@@ -213,6 +326,7 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
             **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
         )
+        _check_neighbourhoods(sample, sample.neighbourhoods[scan])
     for name, saved in entry.get("surfaces", {}).items():
         sample.surfaces[name] = Surface(
             points=_load_array(archive, saved["points"]),
@@ -221,6 +335,20 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             **{key: saved[key] for key in SURFACE_FIELDS if key != "axes" and key in saved},
         )
     return sample
+
+
+def _check_neighbourhoods(sample: Sample, table: Neighbourhoods) -> None:
+    if not set(AXES) <= table.channels.keys():
+        raise ValueError("The neighbourhoods have no positions")
+    lengths = {len(values) for values in (table.counts, *table.measured.values())}
+    if lengths != {len(table)}:
+        raise ValueError("The neighbourhoods have different lengths")
+    for name in list(table.channels):
+        if name in AXES or name in table.own or name in table.measured or table.averaged:
+            continue
+        if not np.isfinite(sample.channels[name]).all():
+            # Older files did not say how many cells had a value, so count again when it is needed.
+            table.forget(channel=name)
 
 
 def _save_table(
@@ -251,7 +379,10 @@ def _load_table(
 
     def column(name: str) -> np.ndarray:
         # Arrow lends out read-only memory, but labels and channels can be edited.
-        return np.array(table[name].to_numpy())
+        values = np.array(table[name].to_numpy())
+        if values.dtype.kind not in "biuf":
+            raise ValueError("A column does not hold numbers")
+        return values
 
     return (
         {

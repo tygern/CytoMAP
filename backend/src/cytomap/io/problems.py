@@ -1,7 +1,13 @@
 """Say what went wrong with a file, without technical words."""
 
 import errno
+import re
 from pathlib import Path
+
+RESERVED = re.compile(
+    r"(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[\d¹²³])(?=\s*(?:\.|$))", re.IGNORECASE
+)
+"""Windows keeps these file names for itself, whatever comes after a dot."""
 
 
 def explain(error: OSError, name: str | None = None) -> str:

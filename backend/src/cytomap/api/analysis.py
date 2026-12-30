@@ -25,11 +25,11 @@ from cytomap.api.models import (
     TableInfo,
 )
 from cytomap.core.model import Model
-from cytomap.core.progress import Progress
 from cytomap.jobs import Job, Jobs
-from cytomap.project import Project, altered, copy_columns
+from cytomap.project import Project, check_draft
 
 SHOWN_ROWS = 500
+TOO_LATE = "It was too late to stop this, so its changes were made"
 
 
 def analysis_routes(
@@ -59,19 +59,18 @@ def analysis_routes(
         except ValidationError as error:
             raise ValueError(_explain(error, chosen.options.model_json_schema())) from None
 
-        def work(progress: Progress) -> Result:
-            made: list[Any] = []
+        def work(job: Job) -> Result:
+            # Others go on seeing the samples as they were until everything is ready.
+            draft = project.draft()
             context = Context(
-                project.samples, project.models, progress, project.drawings, made.extend
+                draft.samples, draft.models, job.progress, draft.drawings, draft.added.extend
             )
-            before = {i: copy_columns(sample) for i, sample in project.samples.items()}
-            with project.all_or_nothing():
-                result = chosen.run(context, options)
-                if chosen.run.__module__.startswith(PREFIX):
-                    _check_result(result)
-            if result.changed or made or altered(before, project.samples):
-                project.changed()
-            project.add(made)
+            result = chosen.run(context, options)
+            if chosen.run.__module__.startswith(PREFIX):
+                _check_result(result)
+            check_draft(draft)
+            job.ready_to_commit()
+            project.commit(draft, result.changed)
             return result
 
         started = describe_job(jobs.start(chosen.title, work), with_result=False)
@@ -91,7 +90,7 @@ def analysis_routes(
     @router.delete("/jobs/{job_id}")
     def cancel(job_id: int) -> JobInfo:
         job = find(job_id)
-        job.stop.set()
+        job.cancel()
         return describe_job(job, with_result=False)
 
     @router.get("/jobs/{job_id}/tables/{index}", response_class=Response)
@@ -107,11 +106,12 @@ def analysis_routes(
     @router.delete("/models/{name}")
     def remove_model(name: str) -> ProjectInfo:
         def remove() -> None:
-            project.models.pop(name, None)
-            for sample in project.samples.values():
-                for table in (sample, *sample.neighbourhoods.values()):
-                    table.labels.pop(name, None)
-            project.changed()
+            with project.lock:
+                project.models.pop(name, None)
+                for sample in project.samples.values():
+                    for table in (sample, *sample.neighbourhoods.values()):
+                        table.labels.pop(name, None)
+                project.changed()
 
         jobs.exclusively(remove)
         return describe()
@@ -155,6 +155,7 @@ def describe_model(model: Model) -> ModelInfo:
 def describe_job(job: Job, with_result: bool = True) -> JobInfo:
     result = None
     if with_result and job.status == "done" and job.result is not None:
+        notes = [TOO_LATE] if job.too_late and job.result.changed else []
         result = ResultInfo(
             figures=job.result.figures,
             tables=[
@@ -166,7 +167,7 @@ def describe_job(job: Job, with_result: bool = True) -> JobInfo:
                 )
                 for table in job.result.tables
             ],
-            notes=job.result.notes,
+            notes=[*notes, *job.result.notes],
             changed=job.result.changed,
         )
     return JobInfo(

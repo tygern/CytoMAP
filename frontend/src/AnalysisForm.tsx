@@ -18,7 +18,7 @@ interface Field {
   placeholder?: string
   when?: Record<string, unknown[]>
 }
-type Values = Record<string, unknown>
+export type Values = Record<string, unknown>
 type CellType = { path: string[]; weight?: number; group?: number | null }
 type Channel = { name: string; weight?: number }
 type Row = Record<string, string>
@@ -43,10 +43,12 @@ export function forgetSamples() {
   for (const values of remembered.values()) delete values.samples
 }
 
-export function AnalysisForm({ analysis, project, onStarted }: {
+export function AnalysisForm({ analysis, project, initial, onStarted }: {
   analysis: Analysis
   project: Project
-  onStarted: (job: Job) => void
+  /** The settings that made a result, to change them. Otherwise, the last ones used are offered. */
+  initial?: Values
+  onStarted: (job: Job, values: Values) => void
 }) {
   const fields = fieldsOf(analysis)
   const [values, setValues] = useState<Values>(() => {
@@ -56,7 +58,7 @@ export function AnalysisForm({ analysis, project, onStarted }: {
       const ready = ['raster', 'cell'].find((d) => shared(project.samples, d).ready)
       if (start.data !== 'cells' && start.data !== ready) start.data = ready ?? 'cells'
     }
-    const last = { ...remembered.get(analysis.id) }
+    const last = { ...(initial ?? remembered.get(analysis.id)) }
     if (!chosenSamples(project, (last.samples ?? []) as number[]).length) delete last.samples
     return { ...start, ...last }
   })
@@ -84,12 +86,19 @@ export function AnalysisForm({ analysis, project, onStarted }: {
 
   const run = async () => {
     setError(null)
+    // The server would quietly use its own number instead.
+    const blank = visible.find(([name, field]) =>
+      (field.type === 'integer' || field.type === 'number') && typeof chosen[name] !== 'number')
+    if (blank) {
+      setError(`Enter a number for ${blank[1].title ?? blank[0]}. It is usually ${String(blank[1].default)}`)
+      return
+    }
     setStarting(true)
     try {
       const body = Object.fromEntries(visible.map(([name, field]) =>
         [name, clean(field, chosen[name], available, project, model)]).filter(([, value]) => value !== undefined))
       remembered.set(analysis.id, { ...values })
-      onStarted(await runAnalysis(analysis.id, body))
+      onStarted(await runAnalysis(analysis.id, body), { ...values })
     } catch (reason) {
       setError(describeError(reason))
     } finally {

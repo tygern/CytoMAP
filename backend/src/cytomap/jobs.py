@@ -10,7 +10,7 @@ from typing import Literal
 import joblib
 
 from cytomap.analyses.base import Result
-from cytomap.core.progress import Cancelled, Progress
+from cytomap.core.progress import Cancelled
 from cytomap.io.problems import explain
 
 log = logging.getLogger(__name__)
@@ -26,11 +26,29 @@ class Job:
     message: str = ""
     result: Result | None = None
     stop: Event = field(default_factory=Event)
+    too_late: bool = False
+    """Somebody asked to stop it after its changes had been made."""
+    _committed: bool = False
+    _lock: Lock = field(default_factory=Lock)
 
     def progress(self, fraction: float, message: str = "") -> None:
         if self.stop.is_set():
             raise Cancelled
         self.fraction, self.message = fraction, message or self.message
+
+    def ready_to_commit(self) -> None:
+        """Call just before making changes that others can see. Stopping is refused from then on."""
+        with self._lock:
+            if self.stop.is_set():
+                raise Cancelled
+            self._committed = True
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._committed:
+                self.too_late = True
+            else:
+                self.stop.set()
 
 
 class Busy(Exception):
@@ -38,7 +56,9 @@ class Busy(Exception):
 
 
 class Jobs:
-    def __init__(self) -> None:
+    def __init__(self, patience: float = 1) -> None:
+        """``patience`` is how many seconds to wait for a turn, or -1 to wait for ever."""
+        self.patience = patience
         self.jobs: dict[int, Job] = {}
         self._ids = itertools.count(1)
         self._working = Lock()
@@ -48,15 +68,15 @@ class Jobs:
 
     def exclusively[T](self, action: Callable[[], T]) -> T:
         """Do something quick that must not overlap with an analysis."""
-        if not self._working.acquire(timeout=1):
+        if not self._working.acquire(timeout=self.patience):
             raise Busy("Wait for the current analysis to finish, or stop it")
         try:
             return action()
         finally:
             self._working.release()
 
-    def start(self, title: str, work: Callable[[Progress], Result]) -> Job:
-        if not self._working.acquire(timeout=1):
+    def start(self, title: str, work: Callable[[Job], Result]) -> Job:
+        if not self._working.acquire(timeout=self.patience):
             raise Busy("Another analysis is still running")
         job = Job(next(self._ids), title)
         self.jobs[job.id] = job
@@ -65,12 +85,12 @@ class Jobs:
         Thread(target=self._run, args=(job, work), daemon=True).start()
         return job
 
-    def _run(self, job: Job, work: Callable[[Progress], Result]) -> None:
+    def _run(self, job: Job, work: Callable[[Job], Result]) -> None:
         status: Literal["done", "failed", "cancelled"] = "failed"
         try:
             # Extra processes would each start another copy of the packaged app, so use threads.
             with joblib.parallel_config(backend="threading"):
-                job.result = work(job.progress)
+                job.result = work(job)
             status = "done"
         except Cancelled:
             status = "cancelled"

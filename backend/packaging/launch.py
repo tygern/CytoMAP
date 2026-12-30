@@ -28,7 +28,7 @@ def open_log(home: Path) -> tuple[TextIO, Path | None]:
 
 
 def start() -> int:
-    where = None
+    where, logged = None, sys.stdout is None
     if sys.stdout is None or sys.stderr is None:
         log, where = open_log(Path.home())
         sys.stdout = sys.stdout or log
@@ -36,7 +36,7 @@ def start() -> int:
     try:
         from cytomap.cli import main
 
-        main(window=True)
+        main(window=True, logged=logged)
     except SystemExit as stopped:
         if not isinstance(stopped.code, str):
             return stopped.code or 0

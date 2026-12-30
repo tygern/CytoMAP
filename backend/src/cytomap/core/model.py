@@ -21,6 +21,8 @@ class Model:
     centres: np.ndarray | None = None
     """For algorithms that assign rows to the nearest centre."""
     mixture: dict[str, np.ndarray] | None = None
+    scaling: dict[str, list[list[float]]] | None = None
+    """How values were normalised across the samples it was trained on, to do the same again."""
     colours: list[str] = field(default_factory=list)
     """One for each region, starting from region 1."""
     names: list[str] = field(default_factory=list)

@@ -73,7 +73,10 @@ def names_in(equation: str) -> list[str]:
 
 
 def evaluate(equation: str, columns: dict[str, np.ndarray], length: int) -> np.ndarray:
-    """``columns`` must hold everything in ``names_in(equation)``."""
+    """``columns`` must hold everything in ``names_in(equation)``.
+
+    Infinite and undefined results, such as from dividing by zero, are blank.
+    """
     if len(equation) > 2000:
         raise ValueError("The equation is too long")
     try:
@@ -81,7 +84,13 @@ def evaluate(equation: str, columns: dict[str, np.ndarray], length: int) -> np.n
             result = _Reader(_pieces(equation), columns).read()
     except RecursionError:
         raise ValueError(UNREADABLE) from None
-    return np.broadcast_to(np.asarray(result, dtype=np.float64), length).copy()
+    values = np.asarray(result, dtype=np.float64)
+    return np.broadcast_to(np.where(np.isfinite(values), values, np.nan), length).copy()
+
+
+def _number(value: Any) -> Any:
+    """True and false count as 1 and 0. NumPy would otherwise say that true + true is true."""
+    return np.asarray(value, dtype=np.float64)
 
 
 def _pieces(equation: str) -> list[tuple[str, str]]:
@@ -143,7 +152,10 @@ class _Reader:
             if number == _COMPARISONS and used > 1:
                 raise ValueError("Join comparisons with &, such as [CD3] > 1 & [CD3] < 5")
             self.at += 1
-            value = _LEVELS[number][sign](value, self.level(number + 1))
+            other = self.level(number + 1)
+            if number > _COMPARISONS:
+                value, other = _number(value), _number(other)
+            value = _LEVELS[number][sign](value, other)
         return value
 
     def signed(self) -> Any:
@@ -151,7 +163,9 @@ class _Reader:
         if sign and sign in "-+~":
             self.at += 1
             value = self.signed()
-            return np.logical_not(value) if sign == "~" else value * (-1.0 if sign == "-" else 1.0)
+            if sign == "~":
+                return np.logical_not(value)
+            return -_number(value) if sign == "-" else _number(value)
         return self.power()
 
     def power(self) -> Any:
@@ -162,7 +176,7 @@ class _Reader:
             while (sign := self.sign()) and sign in "-+":
                 direction = -direction if sign == "-" else direction
                 self.at += 1
-            value = np.power(np.asarray(value, dtype=np.float64), direction * self.atom())
+            value = np.power(_number(value), direction * _number(self.atom()))
         return value
 
     def atom(self) -> Any:
@@ -186,10 +200,10 @@ class _Reader:
 
     def call(self, name: str) -> Any:
         self.expect("(")
-        values = [self.level(0)]
+        values = [_number(self.level(0))]
         while self.sign() == ",":
             self.at += 1
-            values.append(self.level(0))
+            values.append(_number(self.level(0)))
         self.expect(")")
         if len(values) == 1 and name in _EACH:
             return _EACH[name](values[0])

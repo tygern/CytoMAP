@@ -1,12 +1,14 @@
 """Import FlowJo workspaces (.wsp) and the .fcs files that they describe."""
 
+import filecmp
 import os
 import re
 import warnings as python_warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import flowkit as fk
 import numpy as np
@@ -18,6 +20,7 @@ from cytomap.core.sample import AXES, Sample, guess_position
 DEPTH = 4
 """How many folders deep to look for .fcs files."""
 ORDINARY_GROUPS = ("All Samples", "Compensation")
+UNGROUPED = "in no group"
 
 
 @dataclass
@@ -26,7 +29,7 @@ class _Entry:
 
     file_name: str = ""
     stored_at: Path | None = None
-    group: str = ""
+    groups: list[str] = field(default_factory=list)
     prefix: str = ""
     suffix: str = ""
     derived: list[tuple[str, str]] = field(default_factory=list)
@@ -35,8 +38,8 @@ class _Entry:
 
 def load_workspace(path: Path) -> tuple[list[Sample], list[str]]:
     """Every sample whose .fcs file can be found, and anything the user should know."""
-    entries, group_names = _read_entries(path)
     notes: list[str] = []
+    entries, group_names = _read_entries(path, notes)
     fcs = _find_files(path, entries, notes)
     with python_warnings.catch_warnings():
         # Samples that were not found are reported below.
@@ -54,27 +57,35 @@ def load_workspace(path: Path) -> tuple[list[Sample], list[str]]:
             f"Put the files beside {path.name} and import it again to include them"
         )
     samples = []
+    numbers = {name: number for number, name in enumerate(group_names, 1)}
     for data in fcs:
         if data.id not in loaded:
             continue
         entry = entries.get(data.id, _Entry())
         sample = _load_sample(workspace, data, entry, notes)
-        if entry.group:
-            sample.group = group_names.index(entry.group) + 1
+        if group_names:
+            chosen = entry.groups[0] if entry.groups else UNGROUPED
+            sample.group = numbers.setdefault(chosen, len(group_names) + 1)
+            if len(entry.groups) > 1:
+                notes.append(
+                    f"{sample.name} is in several groups, {', '.join(entry.groups)}. "
+                    f"It was put in {chosen}"
+                )
         samples.append(sample)
-    if len(group_names) > 1:
-        numbers = ", ".join(f"{i} is {name}" for i, name in enumerate(group_names, 1))
-        notes.append(f"Sample groups were numbered: {numbers}")
+    if len(numbers) > 1:
+        listed = ", ".join(f"{number} is {name}" for name, number in numbers.items())
+        notes.append(f"Sample groups were numbered: {listed}")
     return samples, list(dict.fromkeys(notes))
 
 
-def _read_entries(path: Path) -> tuple[dict[str, _Entry], list[str]]:
+def _read_entries(path: Path, notes: list[str]) -> tuple[dict[str, _Entry], list[str]]:
     try:
         root = etree.parse(path, etree.XMLParser(resolve_entities=False, huge_tree=True)).getroot()
     except etree.XMLSyntaxError as error:
         raise ValueError(f"{path.name} is damaged or is not a FlowJo workspace") from error
     entries: dict[str, _Entry] = {}
     by_number: dict[str, _Entry] = {}
+    repeated: list[str] = []
     for sample in root.iterfind("SampleList/Sample"):
         node = sample.find("SampleNode")
         if node is None:
@@ -82,13 +93,16 @@ def _read_entries(path: Path) -> tuple[dict[str, _Entry], list[str]]:
         entry = _Entry()
         data = sample.find("DataSet")
         if data is not None and data.get("uri"):
-            stored = Path(unquote(urlparse(data.get("uri")).path))
-            entry.file_name, entry.stored_at = stored.name, stored
+            stored = Path(url2pathname(urlparse(data.get("uri")).path))
+            entry.file_name, entry.stored_at = stored.name, path.parent / stored
         for matrix in sample.iterfind("{*}spilloverMatrix"):
             entry.prefix, entry.suffix = matrix.get("prefix", ""), matrix.get("suffix", "")
         for made in sample.iter("DerivedParameter"):
             entry.derived.append((made.get("name", "Derived"), made.get("formula", "")))
-        entries[node.get("name", "")] = entry
+        name = node.get("name", "")
+        if name in entries:
+            repeated.append(name)
+        entries[name] = entry
         by_number[node.get("sampleID", "")] = entry
     groups = []
     for group in root.iterfind("Groups/GroupNode"):
@@ -99,40 +113,94 @@ def _read_entries(path: Path) -> tuple[dict[str, _Entry], list[str]]:
             continue
         groups.append(name)
         for entry in found:
-            entry.group = entry.group or name
-    return entries, [name for name in groups if any(e.group == name for e in entries.values())]
+            if name not in entry.groups:
+                entry.groups.append(name)
+    if repeated:
+        notes.append(
+            f"{path.name} has several samples called {', '.join(dict.fromkeys(repeated))}. Only "
+            "the last was imported. Give them different names in FlowJo to include the others"
+        )
+    return entries, [
+        name for name in groups if any(e.groups[:1] == [name] for e in entries.values())
+    ]
 
 
 def _find_files(path: Path, entries: dict[str, _Entry], notes: list[str]) -> list[fk.Sample]:
+    """The file that each sample refers to, or else one with the same name nearby."""
     found: dict[str, fk.Sample] = {}
-
-    def read(file: Path, name: str | None = None) -> None:
-        try:
-            # CytoMAP's own sample files report data offsets that are off by one.
-            data = fk.Sample(file, sample_id=name, ignore_offset_error=True, use_flowjo_labels=True)
-        except Exception as error:  # FlowKit raises many kinds for damaged files.
-            notes.append(f"{file.name} could not be read: {error}")
-            return
-        found.setdefault(data.id, data)
-
+    nearby: dict[str, list[Path]] = {}
     beside = sorted(p for p in path.parent.iterdir() if p.suffix.lower() == ".fcs")
-    for file in beside:
-        read(file)
-    wanted = {
-        candidate.lower(): name
-        for name, entry in entries.items()
-        if name not in found
-        for candidate in (name, entry.file_name)
-        if candidate
-    }
-    for file in beside + list(_deeper(path.parent)):
-        name = wanted.get(file.name.lower())
-        if name and name not in found:
-            read(file, name)
+    for file in [*beside, *_deeper(path.parent)]:
+        nearby.setdefault(file.name.lower(), []).append(file)
+    named: set[str] = set()
     for name, entry in entries.items():
-        if name not in found and entry.stored_at and entry.stored_at.is_file():
-            read(entry.stored_at, name)
+        names = dict.fromkeys(n.lower() for n in (entry.file_name, name) if n)
+        named.update(names)
+        alike = [file for n in names for file in nearby.get(n, [])]
+        referred = _referred(path.parent, entry)
+        if referred is None and not alike:
+            continue
+        file = referred or alike[0]
+        if others := [other for other in alike if not _same_contents(file, other)]:
+            if referred is None:
+                raise ValueError(
+                    f"{name} could be any of these files, which are different: "
+                    f"{', '.join(str(f.relative_to(path.parent)) for f in (file, *others))}. "
+                    f"Keep only the right one near {path.name}"
+                )
+            notes.append(
+                f"{name}: used {referred}, which {path.name} refers to, and not "
+                f"{', '.join(str(f.relative_to(path.parent)) for f in others)}, which is different"
+            )
+        if data := _read_fcs(file, name, notes):
+            found[name] = data
+    if len(found) < len(entries):
+        # A file that has been renamed still says what it was called.
+        renamed: dict[str, list[tuple[Path, fk.Sample]]] = {}
+        for file in beside:
+            if file.name.lower() not in named and (data := _read_fcs(file, None, [])):
+                renamed.setdefault(data.id, []).append((file, data))
+        for name, choices in renamed.items():
+            if name not in entries or name in found:
+                continue
+            file, data = choices[0]
+            if not all(_same_contents(file, other) for other, _ in choices):
+                raise ValueError(
+                    f"{name} could be any of these files, which are different: "
+                    f"{', '.join(f.name for f, _ in choices)}. Keep only the right one"
+                )
+            notes.append(f"{name}: used {file.name}, which says that it was once called that")
+            found[name] = data
     return list(found.values())
+
+
+def _referred(folder: Path, entry: _Entry) -> Path | None:
+    """Where the workspace says the file is, or the same place within a folder that has moved."""
+    if entry.stored_at is None:
+        return None
+    if entry.stored_at.is_file():
+        return entry.stored_at
+    parts = [part for part in entry.stored_at.parts if part not in (entry.stored_at.anchor, "..")]
+    for start in range(len(parts) - 1):
+        if (file := folder.joinpath(*parts[start:])).is_file():
+            return file
+    return None
+
+
+def _same_contents(one: Path, other: Path) -> bool:
+    try:
+        return one.samefile(other) or filecmp.cmp(one, other, shallow=False)
+    except OSError:
+        return False
+
+
+def _read_fcs(file: Path, name: str | None, notes: list[str]) -> fk.Sample | None:
+    try:
+        # CytoMAP's own sample files report data offsets that are off by one.
+        return fk.Sample(file, sample_id=name, ignore_offset_error=True, use_flowjo_labels=True)
+    except Exception as error:  # FlowKit raises many kinds for damaged files.
+        notes.append(f"{file.name} could not be read: {error}")
+        return None
 
 
 def _deeper(folder: Path) -> Iterator[Path]:

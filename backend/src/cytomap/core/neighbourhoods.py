@@ -121,13 +121,16 @@ def _sizes_in_tissue(sample: Sample, hoods: Neighbourhoods, progress: Progress) 
 
     bottom, top = cells[:, 2].min(), cells[:, 2].max()
     if hoods.dimensions == 2:
-        levels, level = np.array([0.0]), np.zeros(len(centres), dtype=np.intp)
+        levels, depths = np.array([0.0]), np.zeros(len(centres))
     else:
-        # Neighbourhoods at nearly the same depth are cut off by the faces of the section alike.
-        found = np.unique(centres[:, 2])
-        levels = found if len(found) <= 24 else np.linspace(bottom, top, 24)
-        level = np.abs(centres[:, 2][:, None] - levels).argmin(axis=1)
-    sizes = np.empty(len(centres))
+        depths = centres[:, 2]
+        levels = _depth_levels(depths, bottom, top, radius)
+    above = np.clip(np.searchsorted(levels, depths), 0, len(levels) - 1)
+    below = np.maximum(above - 1, 0)
+    gap = levels[above] - levels[below]
+    share = np.where(gap > 0, (levels[above] - depths) / np.where(gap > 0, gap, 1), 0)
+    share = np.clip(share, 0, 1)
+    sizes = np.zeros(len(centres))
     for i, depth in enumerate(levels):
         progress(i / len(levels), f"Measuring neighbourhoods inside {sample.name}")
         if hoods.dimensions == 2:
@@ -143,10 +146,27 @@ def _sizes_in_tissue(sample: Sample, hoods: Neighbourhoods, progress: Progress) 
             else 2 * np.sqrt(np.maximum(radius**2 - away**2, 0)).sum()
         )
         covered = fftconvolve(tissue, height, mode="same") / full
-        rows = level == i
-        sizes[rows] = covered[column[rows, 0], column[rows, 1]]
+        weight = np.where(above == i, 1 - share, 0) + np.where(below == i, share, 0)
+        rows = weight > 0
+        sizes[rows] += weight[rows] * covered[column[rows, 0], column[rows, 1]]
     # A stray cell just outside the outline still has some tissue around it.
     return np.clip(sizes, 0.05, 1) * hoods.size
+
+
+def _depth_levels(depths: Floats, bottom: float, top: float, radius: float) -> Floats:
+    """Depths to measure at, between which sizes change smoothly.
+
+    Only spheres near the faces of the section are cut off by them, so those need closer levels.
+    """
+    found = np.unique(depths)
+    if len(found) <= 24:
+        return found
+    levels = [found[[0, -1]]]
+    for low, high in ((bottom, bottom + radius), (top - radius, top)):
+        low, high = max(low, found[0]), min(high, found[-1])
+        if high > low:
+            levels.append(np.linspace(low, high, 17))
+    return np.unique(np.concatenate(levels))
 
 
 def _hull_sizes(sample: Sample, hoods: Neighbourhoods, progress: Progress) -> Floats:
@@ -180,10 +200,11 @@ def fill_missing(
     if not new_gates and not new_channels:
         return
     # Blank values add nothing, but averages must know how many cells had one.
-    gaps = [] if hoods.averaged else [c for c in new_channels if np.isnan(sample.channels[c]).any()]
-    columns = [np.nan_to_num(sample.channels[name]) for name in new_channels]
+    has_value = {name: np.isfinite(sample.channels[name]) for name in new_channels}
+    gaps = [] if hoods.averaged else [c for c in new_channels if not has_value[c].all()]
+    columns = [np.where(has_value[name], sample.channels[name], 0) for name in new_channels]
     columns += [sample.gates[path].astype(np.float64) for path in new_gates]
-    columns += [(~np.isnan(sample.channels[name])).astype(np.float64) for name in gaps]
+    columns += [has_value[name].astype(np.float64) for name in gaps]
     sums = _totals(sample, hoods.positions(), hoods.radius, hoods.dimensions, columns, progress)
     per_channel, per_gate, known = np.hsplit(
         sums, [len(new_channels), len(new_channels) + len(new_gates)]

@@ -1,0 +1,409 @@
+"""Faults that a second review found in the statistics, region reports and everyday plots."""
+
+import itertools
+import math
+from typing import Any
+
+import numpy as np
+import pytest
+from scipy import stats
+from test_out_of_date import App
+
+from cytomap.analyses import plots
+from cytomap.analyses.base import CellType
+from cytomap.analyses.common import cell_type_groups
+from cytomap.analyses.statistics import smooth_rows
+from cytomap.core.model import Model
+from cytomap.core.sample import Neighbourhoods, Sample
+
+
+def cells(name: str = "S", gates: dict[Any, Any] | None = None, **channels: Any) -> Sample:
+    n = len(next(iter(channels.values())))
+    every = {axis: np.zeros(n) for axis in "XYZ"} | channels
+    found = {(k,) if isinstance(k, str) else k: v for k, v in (gates or {}).items()}
+    return Sample(
+        name=name,
+        channels={k: np.asarray(v, dtype=float) for k, v in every.items()},
+        gates={k: np.asarray(v, dtype=np.bool_) for k, v in found.items()},
+    )
+
+
+def scan(points: Any, dimensions: Any = 2, radius: float = 2, **more: Any) -> Neighbourhoods:
+    points = np.asarray(points, dtype=float)
+    return Neighbourhoods(
+        channels=dict(zip("XYZ", points.T, strict=True)),
+        counts=np.ones(len(points), dtype=np.int64),
+        radius=radius,
+        dimensions=dimensions,
+        **more,
+    )
+
+
+def divide(app: App, *labels: Any, data: Any = "cells", n: int | None = None) -> None:
+    """Put regions in place without clustering, so that the answers are known."""
+    n = n or max(int(np.max(own)) for own in labels)
+    app.project.models["R"] = Model(
+        name="R", data=data, algorithm="Drawn", options={}, n_clusters=n,
+        colours=["#112233"] * n, names=[f"Region {i + 1}" for i in range(n)],
+    )  # fmt: skip
+    for sample, own in zip(app.project.samples.values(), labels, strict=True):
+        sample.table(data).labels["R"] = np.asarray(own, dtype=np.int32)
+
+
+def table(result: dict[str, Any], title: str) -> dict[str, Any]:
+    return next(t for t in result["tables"] if title in t["title"])
+
+
+def column(found: dict[str, Any], name: str) -> list[Any]:
+    return [row[found["columns"].index(name)] for row in found["rows"]]
+
+
+def named(*names: str) -> list[dict[str, Any]]:
+    return [{"name": name} for name in names]
+
+
+def kinds(*names: str) -> list[dict[str, Any]]:
+    return [{"path": name.split("/")} for name in names]
+
+
+# Correlation
+
+
+def two_populations() -> tuple[Sample, np.ndarray]:
+    random = np.random.default_rng(0)
+    a = np.concatenate([random.normal(0, 1, 2000), random.normal(50, 1, 100)])
+    b = np.concatenate([random.normal(0, 1, 2000), random.normal(50, 1, 100)])
+    return cells(A=a, B=b), np.repeat([0, 1], [2000, 100])
+
+
+def test_a_confidence_ellipse_describes_only_the_chosen_region() -> None:
+    sample, labels = two_populations()
+    app = App(sample)
+    divide(app, labels)
+    options = {"model": "R", "channels": named("A", "B"), "intensities": "Sum", "middle": 0.95}
+    result = app.ok("statistics.correlation", **options)
+    own = np.column_stack([sample.channels["A"], sample.channels["B"]])[labels == 1]
+    inverse = np.linalg.inv(np.cov(own, rowvar=False))
+    apart = own - own.mean(axis=0)
+    kept = np.einsum("ij,jk,ik->i", apart, inverse, apart) <= stats.chi2.ppf(0.95, 2)
+    assert 85 < kept.sum() < 100
+    expected = np.corrcoef(own[kept], rowvar=False)[0, 1]
+    assert table(result, ": Pearson")["rows"][0][2] == pytest.approx(expected)
+    assert any(f"kept {kept.sum()} of 100 rows" in note for note in result["notes"])
+
+
+def test_a_repeated_channel_does_not_widen_the_ellipse() -> None:
+    random = np.random.default_rng(1)
+    a = random.normal(5, 2, 500)
+    app = App(cells(A=a, Twice=2 * a))
+    divide(app, np.ones(500))
+    options = {"model": "R", "intensities": "Sum", "middle": 0.95, "method": "Covariance"}
+    alone = app.ok("statistics.correlation", channels=named("A"), **options)
+    both = app.ok("statistics.correlation", channels=named("A", "Twice"), **options)
+    assert alone["tables"][0]["rows"][0][1] == pytest.approx(both["tables"][0]["rows"][0][1])
+
+
+def test_undefined_values_outside_the_region_are_not_reported_for_it() -> None:
+    app = App(cells(A=[1, 2, 3, 5, np.nan], B=[2, 1, 4, 3, 1]))
+    divide(app, [1, 1, 1, 1, 0])
+    result = app.ok("statistics.correlation", model="R", channels=named("A", "B"))
+    assert not any("undefined" in note for note in result["notes"])
+
+
+def spearman(x: Any, y: Any, method: str = "Spearman") -> tuple[float, dict[str, Any]]:
+    app = App(cells(P=x, Q=y))
+    divide(app, np.ones(len(x)))
+    result = app.ok("statistics.correlation", model="R", channels=named("P", "Q"), method=method)
+    return table(result, "p-values")["rows"][0][2], result
+
+
+@pytest.mark.parametrize("method", ["Spearman", "Kendall"])
+@pytest.mark.parametrize(
+    ("x", "y"),
+    [
+        ([1, 2, 3, 4], [1, 4, 9, 16]),
+        ([1, 1, 2, 3, 3, 4], [2, 1, 3, 3, 5, 5]),
+        ([0, 0, 0, 1, 2, 2, 5], [3, 1, 1, 1, 0, 0, 2]),
+    ],
+)
+def test_small_groups_have_exact_p_values(x: list[float], y: list[float], method: str) -> None:
+    def strength(order: Any) -> float:
+        test = stats.spearmanr if method == "Spearman" else stats.kendalltau
+        return abs(float(test(x, order)[0]))
+
+    observed = strength(y) - 1e-9
+    every = [strength(order) >= observed for order in itertools.permutations(y)]
+    chance, result = spearman(x, y, method)
+    assert chance == pytest.approx(np.mean(every))
+    assert table(result, "p-values")["title"].endswith("(exact)")
+
+
+def test_larger_groups_say_that_p_values_are_approximate() -> None:
+    random = np.random.default_rng(0)
+    x, y = random.random((2, 40))
+    chance, result = spearman(x, y)
+    assert chance == pytest.approx(stats.spearmanr(x, y).pvalue)
+    assert table(result, "p-values")["title"].endswith("(approximate)")
+    assert any("exact for up to 9 rows" in note for note in result["notes"])
+    # A column without any variation has no correlation, so it has no p-value either.
+    assert spearman([1, 2, 3, 4], [5, 5, 5, 5])[0] is None
+
+
+# Regions
+
+
+def test_both_region_reports_name_the_same_enriched_type() -> None:
+    # Region 2 is missing from the second sample, so the order of averaging matters.
+    t, b = [1, 1, 1, 0, 0, 0, 0, 1], [0, 1, 0, 0, 1, 1, 1, 1]
+    app = App(
+        cells("One", {"T": t, "B": b}, X=range(8)), cells("Two", {"T": b, "B": t}, X=range(8))
+    )
+    divide(app, [1, 1, 1, 1, 2, 2, 2, 2], [1, 1, 1, 0, 0, 0, 0, 0])
+    first = app.ok("manage.enriched", model="R")
+    full = app.ok("regions.statistics", model="R", cell_types=kinds("T", "B"))
+    fold = table(full, "Fold change")
+    for region, best, value, *_ in first["tables"][0]["rows"]:
+        own = dict(zip(column(fold, ""), column(fold, region), strict=True))
+        assert value == pytest.approx(max(own.values())) == pytest.approx(own[best])
+    # One: T is 3/4 and 1/4, so 1/2. Two: 1/3. Overall 5/12. Region 2 has only 1/4.
+    assert column(fold, "Region 2")[0] == pytest.approx((1 / 4) / (5 / 12))
+    assert any("every sample counts equally" in note for note in first["notes"])
+
+
+@pytest.mark.parametrize(
+    ("settings", "label", "blank"),
+    [
+        ({"channels": named("A"), "intensities": "Standardised"}, "Standardised", False),
+        ({"channels": named("A"), "intensities": "Sum"}, "log(Sum)", False),
+        ({"channels": named("Low"), "intensities": "Sum"}, "log(Sum)", True),
+    ],
+)
+def test_region_heatmaps_name_the_scale_they_use(
+    settings: dict[str, Any], label: str, blank: bool
+) -> None:
+    app = App(cells(A=[1, 2, 3, 4], Low=[-1, 1, 2, 3]))
+    divide(app, [1, 1, 2, 2])
+    result = app.ok("regions.heatmap", model="R", **settings)
+    trace = result["figures"][0]["data"][0]
+    assert trace["colorbar"]["title"]["text"] == label
+    assert (None in trace["z"][0]) == blank
+    assert any("below 0 are blank" in note for note in result["notes"]) == blank
+    assert ("zmin" in trace) and (label != "Standardised" or trace["zmin"] == -trace["zmax"])
+
+
+def test_channel_heatmaps_keep_negative_standardised_values() -> None:
+    sample = cells(gates={"T": [1, 1, 0, 0], "B": [0, 0, 1, 1]}, A=[1, 2, 3, 4])
+    options = {"cell_types": kinds("T", "B"), "channels": named("A"), "values": "Standardised"}
+    result = App(sample).ok("statistics.cell_heatmap", scale="Log", **options)
+    z = [row[0] for row in result["figures"][0]["data"][0]["z"]]
+    assert z[0] < 0 < z[1] and z[0] == pytest.approx(-z[1])
+    assert any("log scale was not used" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize(("dimensions", "together"), [(2, True), (3, False)])
+def test_whole_depth_columns_are_neighbours_whatever_their_depth(
+    dimensions: int, together: bool
+) -> None:
+    sample = cells(X=[0, 1])
+    sample.neighbourhoods["raster"] = scan([[0, 0, 0], [1, 0, 90]], dimensions)
+    app = App(sample)
+    divide(app, [1, 2], data="raster")
+    found = table(app.ok("regions.interactions", model="R"), "(%)")
+    assert column(found, "Region 1") == ([0, 100] if together else [None, None])
+
+
+def test_isolated_neighbourhoods_do_not_dilute_interactions() -> None:
+    sample = cells(X=[0, 1])
+    # Region 1 has a pair and two far away. Region 3 is only ever alone.
+    points = [[0, 0, 0], [1, 0, 0], [50, 0, 0], [90, 0, 0], [200, 0, 0]]
+    sample.neighbourhoods["raster"] = scan(points)
+    app = App(sample)
+    divide(app, [1, 2, 1, 1, 3], data="raster")
+    result = app.ok("regions.interactions", model="R")
+    shares = table(result, "(%)")
+    assert column(shares, "Region 1") == [0, 100, 0]
+    assert column(shares, "Region 3") == [None, None, None]
+    assert table(result, "neighbourhoods used")["rows"] == [
+        ["Region 1", 3, 1, 2],
+        ["Region 2", 1, 1, 0],
+        ["Region 3", 1, 0, 1],
+    ]
+    assert any("left out 3 of 5" in note for note in result["notes"])
+
+
+# Prevalence
+
+
+def test_prevalence_says_which_rows_it_is_a_percentage_of() -> None:
+    sample = cells(X=[0, 1])
+    sample.neighbourhoods["raster"] = scan(np.zeros((6, 3)))
+    sample.neighbourhoods["raster"].counts[:] = [1, 1, 1, 1, 0, 0]
+    app = App(sample)
+    divide(app, [1, 2, 2, 0, 0, 0], data="raster")
+    for analysis in ("regions.statistics", "statistics.prevalence"):
+        more = {"channels": named("X")} if analysis.startswith("regions") else {}
+        result = app.ok(analysis, model="R", **more)
+        found = table(result, "Prevalence (% of assigned rows)")
+        assert found["rows"][0][-5:] == pytest.approx([100 / 3, 200 / 3, 3, 4, 6])
+        assert found["columns"][-3:] == ["Assigned rows", "Rows with cells", "All rows"]
+        assert any("S 3 of 6" in note for note in result["notes"])
+        assert '% of rows"' not in str(result).replace("'", '"')
+
+
+def test_equal_prevalence_has_no_correlation() -> None:
+    each = [(1, 10, 1), (1, 1, 10), (2, 8, 2)]
+    app = App(*[cells(f"S{i}", X=range(12)) for i in range(3)])
+    divide(app, *[np.repeat([1, 2, 3], m) for m in each])
+    for i, sample in enumerate(app.project.samples.values()):
+        sample.annotation = i + 1.0
+    result = app.ok("statistics.prevalence", model="R", divide_by="1-3")
+    rows = {row[0]: row for row in table(result, "Correlation")["rows"]}
+    together = "Region 1, Region 2, Region 3"
+    for title in (together, f"({together}) ÷ ({together})"):
+        assert rows[title][2:] == [None, None, None]
+    assert rows["Region 1"][2] is not None
+
+
+# Pseudospace
+
+
+def pseudospace(values: list[Any], **more: Any) -> list[Any]:
+    sample = cells(gates={"T": np.arange(len(values)) % 2}, M=values, Order=range(len(values)))
+    options = {"data": "cells", "sort_channels": named("Order"), "intensities": "Sum"}
+    result = App(sample).ok("statistics.pseudospace", **options, **more)
+    return [row[1] for row in result["tables"][0]["rows"]]
+
+
+@pytest.mark.parametrize("scale", ["Linear", "Log"])
+def test_pseudospace_leaves_unmeasured_stretches_blank(scale: str) -> None:
+    line = pseudospace([2, *[None] * 5, 2], channels=named("M"), smoothing=3, scale=scale)
+    assert line[2:5] == [None] * 3
+    assert [line[i] for i in (0, 1, 5, 6)] == pytest.approx([1] * 4)
+
+
+def test_smoothing_does_not_leak_into_far_away_blanks() -> None:
+    values = np.concatenate([np.random.default_rng(0).random(3000) * 1e6, np.full(500, np.nan)])
+    smooth = smooth_rows(values, 101)
+    assert np.isnan(smooth[3050:]).all() and np.isfinite(smooth[:3049]).all()
+
+
+def test_pseudospace_keeps_cells_that_are_not_of_the_type_or_measure_nothing() -> None:
+    line = pseudospace([5] * 6, cell_types=kinds("T"), smoothing=1)
+    assert line == [0, 1, 0, 1, 0, 1]
+    assert pseudospace([0, 4, 0, 2], channels=named("M"), smoothing=1) == [0, 1, 0, 0.5]
+
+
+def test_pseudospace_leaves_out_neighbourhoods_only_if_they_have_no_cells() -> None:
+    sample = cells(gates={"T": [1, 0, 0]}, X=[0, 100, 100])
+    hoods = scan([[0, 0, 0], [100, 0, 0], [50, 0, 0]])
+    hoods.counts[:] = [1, 2, 0]
+    hoods.gates[("T",)] = np.array([1, 0, 0])
+    sample.neighbourhoods["raster"] = hoods
+    options = {"cell_types": kinds("T"), "sort_channels": named("X"), "smoothing": 1}
+    result = App(sample).ok("statistics.pseudospace", **options)
+    assert [row[1] for row in result["tables"][0]["rows"]] == [1, 0]
+    assert any("1 neighbourhoods without any cells" in note for note in result["notes"])
+
+
+def test_pseudospace_does_not_put_standardised_values_on_a_log_scale() -> None:
+    line = pseudospace([1, 2, 3, 4], channels=named("M"), smoothing=1, scale="Log")
+    assert line[-1] == 1 and line[0] == pytest.approx(math.log(2) / math.log(5))
+    sample = cells(M=[1, 2, 3, 4], Order=range(4))
+    options = {"data": "cells", "sort_channels": named("Order"), "channels": named("M")}
+    result = App(sample).ok(
+        "statistics.pseudospace", **options, intensities="Standardised", scale="Log", smoothing=1
+    )
+    assert result["tables"][0]["rows"][0][1] == pytest.approx(-1)
+
+
+# Everyday plots
+
+
+def test_a_running_total_is_the_total() -> None:
+    result = App(cells(A=[3, 1, 2], M=[10, 20, 30])).ok(
+        "simple_plots.trend", x="A", y="M", method="Running total"
+    )
+    assert column(result["tables"][0], "Running total of M") == [20, 50, 60]
+    figure = result["figures"][0]
+    dots, line = figure["data"]
+    assert dots["yaxis"] == "y2" and "yaxis" not in line
+    assert figure["layout"]["yaxis"]["title"]["text"] == "Running total of M"
+    assert figure["layout"]["yaxis2"]["title"]["text"] == "M"
+
+
+def test_embedding_positions_are_not_divided_by_the_number_of_cells() -> None:
+    random = np.random.default_rng(0)
+    x, y = random.uniform(0, 50, (2, 200))
+    sample = cells(X=x, Y=y, A=random.random(200), B=random.random(200))
+    app = App(sample)
+    app.ok("neighbourhoods.neighbourhoods", radius=10, method="Centred on cells")
+    options = {"data": "cell", "channels": named("A", "B"), "method": "Principal components"}
+    app.ok("embeddings.reduce", name="P", **options)
+    hoods = sample.neighbourhoods["cell"]
+    assert hoods.counts.max() > 5
+    np.testing.assert_array_equal(hoods.average("P 1"), hoods.channels["P 1"])
+    result = app.ok("simple_plots.trend", data="cell", x="P 1", y="P 2", window=2)
+    drawn = [row[0] for row in result["tables"][0]["rows"]]
+    np.testing.assert_allclose(drawn, np.sort(hoods.channels["P 1"]))
+
+
+def test_boxes_and_tables_have_the_same_quartiles() -> None:
+    values = [1, 2, 4, 8, 16, 32, 64, 128, 512]
+    sample = cells(gates={"T": np.ones(9)}, M=values)
+    result = App(sample).ok("statistics.compare", cell_types=kinds("T"), channels=named("M"))
+    box = result["figures"][0]["data"][0]
+    summary = result["tables"][0]
+    shown = [column(summary, name)[0] for name in ("25%", "Median", "75%")]
+    assert [box["q1"][0], box["median"][0], box["q3"][0]] == shown
+    assert shown == plots.quartiles(np.array(values, dtype=float)) == [3.5, 16, 80]
+    assert any("Hazen" in note for note in result["notes"])
+
+
+# Cellularity and names
+
+
+def test_overlapping_types_are_not_stacked() -> None:
+    sample = cells(gates={"T": [1, 1, 1, 0], "B": [0, 0, 0, 1], "Active": [0, 1, 1, 1]}, X=range(4))
+    app = App(sample)
+    more = {"show": "Percentage of cells", "percent_of": "All cells"}
+    options = {"heatmap": False, "stacked": True, **more}
+    apart = app.ok("statistics.cellularity", cell_types=kinds("T", "B"), **options)
+    assert apart["figures"][0]["layout"]["barmode"] == "stack" and not apart["notes"]
+    mixed = app.ok("statistics.cellularity", cell_types=kinds("T", "B", "Active"), **options)
+    assert mixed["figures"][0]["layout"]["barmode"] == "group"
+    assert any("3 cells are of more than one" in note for note in mixed["notes"])
+
+
+def test_percentages_of_different_wholes_are_not_stacked() -> None:
+    gates = {"T": [1, 1, 0, 0], ("T", "On"): [1, 0, 0, 0], "B": [0, 0, 1, 1]}
+    app = App(cells(gates=gates | {("B", "On"): [0, 0, 1, 1]}, X=range(4)))
+    options = {"heatmap": False, "stacked": True, "cell_types": kinds("T/On", "B/On")}
+    parents = {"show": "Percentage of cells", "percent_of": "Parent cell type"}
+    for more in (parents, {"divide_by": "Mean of samples"}):
+        result = app.ok("statistics.cellularity", **options, **more)
+        assert result["figures"][0]["layout"]["barmode"] == "group"
+    assert app.ok("statistics.cellularity", **options)["figures"][0]["layout"]["barmode"] == "stack"
+
+
+def test_imaged_size_uses_the_scale_of_the_positions() -> None:
+    sample = cells(gates={"T": np.ones(4)}, X=[0, 1, 0, 1], Y=[0, 0, 1, 1])
+    app = App(sample)
+    options = {"cell_types": kinds("T"), "divide_by": "Imaged area or volume"}
+    small = app.ok("statistics.cellularity", **options)
+    assert any("millimetres" in note for note in small["notes"])
+    sample.microns = 1000
+    result = app.ok("statistics.cellularity", **options)
+    assert result["tables"][0]["rows"][0][2] == pytest.approx(4)
+    assert table(result, "Imaged size")["rows"][0][1] == pytest.approx(1)
+    assert not any("millimetres" in note for note in result["notes"])
+
+
+def test_types_with_the_same_last_name_are_told_apart() -> None:
+    gates = {"T": [1, 1, 0, 0], ("T", "On"): [1, 1, 0, 0], ("B", "On"): [0, 0, 1, 1]}
+    sample = cells(gates=gates | {"B": [0, 0, 1, 1]}, M=[1, 2, 3, 4])
+    options = {"cell_types": kinds("T/On", "B/On"), "channels": named("M")}
+    result = App(sample).ok("statistics.compare", **options)
+    assert column(result["tables"][0], "Cell type") == ["T/On", "B/On"]
+    paths = [("T", "On"), ("B", "On"), ("B", "Off")]
+    grouped = cell_type_groups([CellType(path=list(p), group=1) for p in paths])
+    assert grouped[0][0] == "T/On and B/On and Off"

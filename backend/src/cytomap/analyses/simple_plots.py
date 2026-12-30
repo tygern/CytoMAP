@@ -1,6 +1,6 @@
 """Everyday plots of channel values."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from pydantic import Field
@@ -148,6 +148,14 @@ def trend(context: Context, options: TrendOptions) -> Result:
     result = Result(notes=missing_types(samples, options.cell_types))
     names = [options.x, options.y]
     labels = [average_label(name, options.data) for name in names]
+    more: dict[str, Any] = {}
+    dotted: dict[str, Any] = {}
+    if options.method == "Running total":
+        # A total soon outgrows the values that make it up, so they have their own axis.
+        right = {"title": {"text": labels[1]}, "overlaying": "y", "side": "right"}
+        more["yaxis2"] = {**right, "showgrid": False, "automargin": True}
+        dotted["yaxis"] = "y2"
+        labels[1] = f"Running total of {labels[1]}"
     for i, (name, values) in enumerate(
         _series(context, samples, options.data, options.cell_types, names)
     ):
@@ -166,17 +174,16 @@ def trend(context: Context, options: TrendOptions) -> Result:
             line = (total[high] - total[low]) / (high - low)
         else:
             line = np.cumsum(y)
-            line = line * y.max() / (np.abs(line).max() or 1)
         few = plots.thin(len(x), 2000)
         dots = plots.points(
-            x[few], y[few], name, colour, opacity=0.25, showlegend=False, hoverinfo="skip"
+            x[few], y[few], name, colour, opacity=0.25, showlegend=False, hoverinfo="skip", **dotted
         )
         traces.append(dots)
         place = np.unique(np.linspace(0, len(x) - 1, min(len(x), 2000)).astype(int))
         traces.append(plots.points(x[place], line[place], name, colour, "lines"))
         rows = np.column_stack([x[place], line[place]]).tolist()
         result.tables.append(DataTable(name, labels, rows))
-    result.figures.append(plots.figure(options.method, traces, *labels))
+    result.figures.append(plots.figure(options.method, traces, *labels, **more))
     return result
 
 

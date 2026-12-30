@@ -1,6 +1,7 @@
 """Compare cell types, channels and samples."""
 
 import re
+from functools import lru_cache
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -34,14 +35,19 @@ from cytomap.analyses.base import (
     widget,
 )
 from cytomap.analyses.common import (
+    ASSIGNED,
+    COVERAGE,
     Layout,
     NormalisePer,
     RegionGroups,
     SampleHandling,
     Scale,
     average_label,
+    can_log,
     cell_type_groups,
     chosen_regions,
+    coverage,
+    coverage_note,
     features,
     find_regions,
     log,
@@ -56,12 +62,15 @@ from cytomap.analyses.common import (
 from cytomap.analyses.spatial import OptionalModel, add_differences
 from cytomap.core.model import Model
 from cytomap.core.prepare import IntensityNormalisation, Normalisation, Prepared, unvarying
-from cytomap.core.sample import DataType, Sample
+from cytomap.core.sample import DataType, Neighbourhoods, Sample
 from cytomap.core.surfaces import tissue_size
 
 SECTION = "Statistics"
 VIOLIN_LIMIT = 20_000
-SUM = IntensityNormalisation.SUM
+NARROW = 50
+"""Tissue less wide than this many micrometres was probably measured in millimetres."""
+EXACT_ROWS = 9
+"""Every order of this many rows can be tried: 362,880 of them. MATLAB has a similar limit."""
 CellValues = Annotated[IntensityNormalisation, Field(title="Channel values")]
 
 
@@ -95,8 +104,10 @@ def cellularity(context: Context, options: CellularityOptions) -> Result:
     counts = np.empty((len(samples), len(names)))
     whole = np.ones_like(counts)
     notes = missing_types(samples, options.cell_types)
+    several = 0
     for s, sample in enumerate(samples):
         flags = _flags(sample, options.cell_types)
+        several += int((np.sum([f for f in flags if f is not None], axis=0) > 1).sum())
         counts[s] = [np.nan if flag is None else flag.sum() for flag in flags]
         if options.percent_of == "Chosen cell types":
             present = [flag for flag in flags if flag is not None]
@@ -126,7 +137,15 @@ def cellularity(context: Context, options: CellularityOptions) -> Result:
                 raise ValueError(f"{sample.name} has no cells with a position")
             dimensions = 3 if np.ptp(points[:, 2]) > 0 else 2
             flat.add(dimensions)
-            sizes.append(tissue_size(points[:, :dimensions]) / 1000**dimensions)
+            size = tissue_size(points[:, :dimensions])
+            sizes.append(size * (sample.microns / 1000) ** dimensions)
+            width = float(np.ptp(points[:, :2], axis=0).max())
+            if sample.microns == 1 and width < NARROW:
+                notes.append(
+                    f"{sample.name} is only {width:.3g} wide, and was measured as if its positions "
+                    "are in micrometres. If they are in millimetres, set its scale to 1000 "
+                    "micrometres in each unit, or its size and these values will be wrong"
+                )
         if len(flat) > 1:
             raise ValueError("Some samples are 2D and others 3D, so their sizes cannot be compared")
         unit = "mm³" if flat == {3} else "mm²"
@@ -181,7 +200,25 @@ def cellularity(context: Context, options: CellularityOptions) -> Result:
             }
             for t, name in enumerate(names)
         ]
-        result.figures.append(plots.figure(label, bars, "", label, barmode="stack"))
+        # Only parts of one whole can be stacked.
+        apart = []
+        if several:
+            apart.append(f"{several:,} cells are of more than one of these types")
+        if (
+            options.show == "Percentage of cells"
+            and options.percent_of == "Parent cell type"
+            and len({tuple(c.path[:-1]) for c in options.cell_types}) > 1
+        ):
+            apart.append("the percentages are of different parents")
+        if options.divide_by in ("Median of samples", "Mean of samples"):
+            apart.append("each type was divided by its own average")
+        if apart:
+            result.notes.append(
+                f"Drew the bars side by side, not stacked, because {' and '.join(apart)}. Together "
+                "they do not add up to a total"
+            )
+        mode = "group" if apart else "stack"
+        result.figures.append(plots.figure(label, bars, "", label, barmode=mode))
     if options.by_group:
         groups = np.array([s.group for s in samples])
         for t, name in enumerate(names):
@@ -282,7 +319,7 @@ def compare(context: Context, options: CompareOptions) -> Result:
             for i, sample in enumerate(samples):
                 own = column[sample_of_row == i]
                 own = own[np.isfinite(own)]
-                quarter = np.quantile(own, [0.25, 0.5, 0.75]).tolist() if len(own) else [None] * 3
+                quarter = plots.quartiles(own) if len(own) else [None] * 3
                 summary.append(
                     [channel, names[g], sample.name, sample.group, len(own), averages[i], *quarter]
                 )
@@ -290,6 +327,7 @@ def compare(context: Context, options: CompareOptions) -> Result:
         result.figures.append(plots.figure(channel, traces, axis, label))
     heading = ["Channel", "Cell type", "Sample", "Group", "Rows", "Mean", "25%", "Median", "75%"]
     result.tables.append(DataTable("Summary", heading, summary))
+    result.notes.append(plots.QUARTILE_NOTE)
     return result
 
 
@@ -369,7 +407,8 @@ def cell_heatmap(context: Context, options: CellHeatmapOptions) -> Result:
         allow_missing=True,
     )
     values = data.values[:, len(options.cell_types) :]
-    if options.scale == "Log":
+    logged = options.scale == "Log" and can_log([str(options.values)], result.notes)
+    if logged:
         values = log(values)
     if options.model:
         labels = np.concatenate(
@@ -397,7 +436,7 @@ def cell_heatmap(context: Context, options: CellHeatmapOptions) -> Result:
         )
         percent = 100 * flags[rows].sum(axis=0) / int(total)
         centred = options.values == IntensityNormalisation.STANDARDISED
-        label = f"log({options.values})" if options.scale == "Log" else str(options.values)
+        label = f"log({options.values})" if logged else str(options.values)
         rows_named = [f"{name} ({p:.1f}%)" for name, p in zip(names, percent, strict=True)]
         result.figures.append(
             plots.heatmap(
@@ -782,14 +821,15 @@ def prevalence(context: Context, options: PrevalenceOptions) -> Result:
     found = find_regions(context, options.samples, options.model)
     model = found.model
     wanted = chosen_regions(options.regions, model)
-    share = np.array(
+    inside = np.array(
         [
-            100
-            * np.bincount(labels, minlength=model.n_clusters + 1)[1 : model.n_clusters + 1]
-            / (int((labels > 0).sum()) or np.nan)
+            np.bincount(labels, minlength=model.n_clusters + 1)[1 : model.n_clusters + 1]
             for labels in found.labels
         ]
     )
+    assigned = inside.sum(axis=1).astype(float)
+    assigned[assigned == 0] = np.nan
+    share = 100 * inside / assigned[:, None]
     groups = np.array([s.group for s in found.samples])
     value = np.array(
         [np.nan if s.annotation is None else s.annotation for s in found.samples], dtype=float
@@ -797,22 +837,27 @@ def prevalence(context: Context, options: PrevalenceOptions) -> Result:
     names = [s.name for s in found.samples]
 
     def add_up(regions: list[int]) -> np.ndarray:
-        return share[:, [r - 1 for r in regions]].sum(axis=1)
+        # Adding counts, not percentages, so that rounding cannot make equal samples differ.
+        return np.asarray(inside[:, [r - 1 for r in regions]].sum(axis=1))
+
+    def percent(regions: list[int]) -> np.ndarray:
+        return np.asarray(100 * add_up(regions) / assigned)
 
     compared = []
     if options.separately and len(wanted) > 1:
-        compared += [(model.names[r - 1], add_up([r]), "% of rows") for r in wanted]
+        compared += [(model.names[r - 1], percent([r]), ASSIGNED) for r in wanted]
     together = region_names(wanted, model)
-    compared.append((together, add_up(wanted), "% of rows"))
+    compared.append((together, percent(wanted), ASSIGNED))
     if options.divide_by.strip():
         below = chosen_regions(options.divide_by, model)
         bottom = add_up(below)
         title = region_names(below, model)
-        compared.append((title, bottom, "% of rows"))
+        compared.append((title, percent(below), ASSIGNED))
         ratio = add_up(wanted) / np.where(bottom == 0, np.nan, bottom)
         compared.append((f"({together}) ÷ ({title})", ratio, "Ratio"))
 
     result = Result(notes=found.notes)
+    result.notes.append(coverage_note(found))
     rows = []
     if none := [n for n, s in zip(names, share, strict=True) if np.isnan(s).all()]:
         result.notes.append(f"No rows are in any region in {', '.join(none)}, so left out")
@@ -831,7 +876,7 @@ def prevalence(context: Context, options: PrevalenceOptions) -> Result:
             )
         known = np.isfinite(values) & valued
         r = p = np.nan
-        if known.sum() > 2 and np.ptp(value[known]) > 0 and np.ptp(values[known]) > 0:
+        if known.sum() > 2 and not unvarying(np.column_stack([value, values])[known]).any():
             r, p = stats.pearsonr(value[known], values[known])
             slope, start = np.polyfit(value[known], values[known], 1)
             ends = np.array([value[known].min(), value[known].max()])
@@ -851,11 +896,13 @@ def prevalence(context: Context, options: PrevalenceOptions) -> Result:
     result.tables.append(DataTable("Correlation", ["Regions", "Samples", "R", "R²", "p"], rows))
     result.tables.append(
         DataTable(
-            "Prevalence (%)",
-            ["Sample", "Group", "Value", *model.names],
+            f"Prevalence ({ASSIGNED})",
+            ["Sample", "Group", "Value", *model.names, *COVERAGE],
             [
-                [n, g, v, *s]
-                for n, g, v, s in zip(names, groups, value.tolist(), share.tolist(), strict=True)
+                [n, g, v, *s, *c]
+                for n, g, v, s, c in zip(
+                    names, groups, value.tolist(), share.tolist(), coverage(found), strict=True
+                )
             ],
         )
     )
@@ -922,15 +969,22 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
     matrices: dict[tuple[str, str], np.ndarray] = {}
     for n, (sample_name, indices) in enumerate(handled):
         own = np.isin(data.sample_of_row, indices)
-        kept = own & usable
-        if options.middle < 1:
-            kept = _within_interval(values, kept, options.middle)
-        if left := int((own & ~usable).sum()):
-            result.notes.append(f"{sample_name}: left out {left:,} rows with undefined values")
         for region_name, regions in groups:
             context.progress(n / len(handled), f"Comparing values in {sample_name}")
-            rows = kept & np.isin(labels, regions)
             title = f"{sample_name}, {region_name}"
+            chosen = own & np.isin(labels, regions)
+            rows = chosen & usable
+            if left := int((chosen & ~usable).sum()):
+                result.notes.append(f"{title}: left out {left:,} rows with undefined values")
+            if options.middle < 1 and rows.any():
+                # What is usual depends on the rows compared, not on the rest of the tissue.
+                before = int(rows.sum())
+                rows = _within_interval(values, rows, options.middle)
+                after = int(rows.sum())
+                result.notes.append(
+                    f"{title}: kept {after:,} of {before:,} rows, and left out "
+                    f"{before - after:,} outside the confidence interval"
+                )
             if rows.sum() < 3:
                 result.notes.append(f"{title}: too few rows")
                 continue
@@ -939,7 +993,7 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
                     _pairs(title, values[rows], labels[rows], data.names, found.model)
                 )
                 continue
-            matrix, chance, row_names = _relate(
+            matrix, chance, row_names, exact = _relate(
                 values[rows], labels[rows], regions, data.names, options.method, found.model.names
             )
             matrices[sample_name, region_name] = matrix
@@ -957,9 +1011,12 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
             heading = f"{title}: {options.method}"
             result.tables.append(plots.matrix_table(heading, matrix, data.names, row_names))
             if chance is not None:
+                heading = f"{title}: p-values"
+                if options.method != "Pearson":
+                    heading += " (exact)" if exact else " (approximate)"
                 result.figures.append(
                     plots.heatmap(
-                        f"{title}: p-values",
+                        heading,
                         chance,
                         data.names,
                         row_names,
@@ -967,7 +1024,6 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
                         label="p",
                     )
                 )
-                heading = f"{title}: p-values"
                 result.tables.append(plots.matrix_table(heading, chance, data.names, row_names))
     if centred:
         add_differences(result, matrices, data.names, data.names, options.method)
@@ -981,20 +1037,72 @@ def correlation(context: Context, options: CorrelationOptions) -> Result:
             f"{why}. p-values treat every one as separate, so they are too small. They are not "
             "corrected for making several comparisons"
         )
+        if options.method == "Pearson":
+            result.notes.append(
+                "Pearson's p-values assume normally distributed values, and cannot be relied on "
+                "for a few rows. Spearman and Kendall have exact ones for small groups"
+            )
+        else:
+            also = ", or 33 without ties" if options.method == "Kendall" else ""
+            result.notes.append(
+                f"p-values are exact for up to {EXACT_ROWS} rows{also}. For more rows they are an "
+                "approximation, which is close unless there are few rows or many ties"
+            )
     return result
 
 
 def _within_interval(values: np.ndarray, rows: np.ndarray, level: float) -> np.ndarray:
+    """Which of these rows are inside an ellipse fitted to them."""
     chosen = values[rows]
-    varied = np.ptp(chosen, axis=0) > 0 if len(chosen) else np.zeros(values.shape[1], np.bool_)
-    if not varied.any():
+    varied = ~unvarying(chosen)
+    if len(chosen) < 2 or not varied.any():
         return rows
     centred = chosen[:, varied] - chosen[:, varied].mean(axis=0)
-    inverse = np.linalg.pinv(np.atleast_2d(np.cov(centred, rowvar=False)))
-    distance = np.einsum("ij,jk,ik->i", centred, inverse, centred)
+    centred /= centred.std(axis=0, ddof=1)
+    size, axes = np.linalg.eigh(np.atleast_2d(np.cov(centred, rowvar=False)))
+    # A column that repeats others adds no direction, so it must not widen the ellipse either.
+    real = size > 1e-9 * size.max()
+    distance = ((centred @ axes[:, real]) ** 2 / size[real]).sum(axis=1)
     kept = rows.copy()
-    kept[rows] = distance <= stats.chi2.ppf(level, varied.sum())
+    kept[rows] = distance <= stats.chi2.ppf(level, real.sum())
     return kept
+
+
+@lru_cache(maxsize=2)
+def _orders(n: int) -> np.ndarray:
+    """Every order that ``n`` rows can be in."""
+    orders = np.zeros((1, 1), dtype=np.int8)
+    for size in range(1, n):
+        # Put the next row in each possible place among those before it.
+        orders = np.concatenate([np.insert(orders, at, size, axis=1) for at in range(size + 1)])
+    return orders
+
+
+def _exact_chance(x: np.ndarray, method: str) -> np.ndarray:
+    """Share of all possible orders of the rows that agree at least as strongly, either way.
+
+    Ties are kept as they are. Everything is a whole number, so equal strengths compare as equal.
+    """
+    n, k = x.shape
+    orders = _orders(n)
+    first, second = np.triu_indices(n, 1)
+    if method == "Spearman":
+        scores = 2 * stats.rankdata(x, axis=0)
+        scores = n * scores - scores.sum(axis=0)
+    else:
+        scores = np.sign(x[first] - x[second])
+    chance = np.empty((k, k))
+    for i in range(k):
+        if method == "Spearman":
+            moved = scores[:, i][orders]
+        else:
+            signs = np.sign(x[:, i, None] - x[None, :, i])
+            moved = signs[orders[:, first], orders[:, second]]
+        strength = np.abs(moved @ scores)
+        chance[i] = (strength >= np.abs(scores[:, i] @ scores)).mean(axis=0)
+    chance[unvarying(x)] = np.nan
+    chance[:, unvarying(x)] = np.nan
+    return chance
 
 
 def _relate(
@@ -1004,16 +1112,18 @@ def _relate(
     names: list[str],
     method: str,
     region_names: list[str],
-) -> tuple[np.ndarray, np.ndarray | None, list[str]]:
+) -> tuple[np.ndarray, np.ndarray | None, list[str], bool]:
+    """The numbers to show, their p-values, a name for each row, and if the p-values are exact."""
     n, k = x.shape
+    exact = n <= EXACT_ROWS
     if method == "Covariance":
-        return np.atleast_2d(np.cov(x, rowvar=False)), None, names
+        return np.atleast_2d(np.cov(x, rowvar=False)), None, names, False
     if method == "Cross products":
-        return x.T @ x / n, None, names
+        return x.T @ x / n, None, names, False
     if method == "Fold change weighted average":
         mean = x.mean(axis=0)
         scale = np.where(np.abs(mean) < 1e-9, np.nan, mean)[:, None]
-        return np.atleast_2d(np.cov(x, rowvar=False, bias=True)) / scale, None, names
+        return np.atleast_2d(np.cov(x, rowvar=False, bias=True)) / scale, None, names, False
     if method == "Average in each region":
         rows, titles = [x.mean(axis=0)], ["All chosen regions"]
         for region in regions:
@@ -1021,12 +1131,16 @@ def _relate(
                 rows.append(x[labels == region].mean(axis=0) - rows[0])
                 name = region_names[region - 1] if region else "Outside every region"
                 titles.append(f"{name}: difference")
-        return np.array(rows), None, titles
+        return np.array(rows), None, titles, False
     if method == "Kendall":
         matrix, chance = np.eye(k), np.zeros((k, k))
+        untied = all(len(np.unique(column)) == n for column in x.T)
+        exact = exact or (untied and n <= 33)
         for i in range(k):
             for j in range(i):
-                r, p = stats.kendalltau(x[:, i], x[:, j])
+                r, p = stats.kendalltau(
+                    x[:, i], x[:, j], method="exact" if untied and exact else "asymptotic"
+                )
                 matrix[i, j] = matrix[j, i] = r
                 chance[i, j] = chance[j, i] = p
     else:
@@ -1038,8 +1152,10 @@ def _relate(
         with np.errstate(divide="ignore", invalid="ignore"):
             t = np.abs(matrix) * np.sqrt((n - 2) / (1 - matrix**2))
         chance = 2 * stats.t.sf(t, n - 2)
+    if method != "Pearson" and n <= EXACT_ROWS:
+        chance = _exact_chance(x, method)
     np.fill_diagonal(chance, np.nan)
-    return matrix, chance, names
+    return matrix, chance, names, exact and method != "Pearson"
 
 
 def _pairs(title: str, x: np.ndarray, labels: np.ndarray, names: list[str], model: Model) -> Figure:
@@ -1167,9 +1283,13 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
         )
 
     shown = load(options.cell_types, options.channels)
-    # Normalising can make ordinary rows 0 or below, so look for empty ones beforehand.
-    before = load(options.cell_types, options.channels, Normalisation.RAW, SUM)
-    filled = (np.nan_to_num(before.values) != 0).any(axis=1)
+    # Cells that are not of a type, or measure 0, belong on the line. Only empty places do not.
+    filled = np.concatenate(
+        [
+            table.counts > 0 if isinstance(table, Neighbourhoods) else np.ones(len(table), np.bool_)
+            for table in (s.table(options.data) for s in samples)
+        ]
+    )
     weights = np.array(
         [t.weight for t in options.sort_types] + [c.weight for c in options.sort_channels]
     )
@@ -1183,23 +1303,26 @@ def pseudospace(context: Context, options: PseudospaceOptions) -> Result:
     windows = windows or [options.smoothing] * len(shown.names)
     what = "cells" if options.data == "cells" else "neighbourhoods"
     result = Result()
+    kinds = [str(counts)] * bool(options.cell_types)
+    kinds += [str(options.intensities)] * bool(options.channels)
+    logged = options.scale == "Log" and can_log(kinds, result.notes)
     how = "All samples together" if options.layout == "All samples together" else "Each sample"
     for title, indices in sample_groups(samples, how):
         rows = np.isin(shown.sample_of_row, indices)
         by = order.values
-        if options.scale == "Log" and options.log_order:
+        if logged and options.log_order:
             by = _log_with_zeros(by, rows)
         known = np.isfinite(by).all(axis=1)
         if empty := int((rows & ~filled).sum()):
-            result.notes.append(f"{title}: left out {empty:,} {what} with nothing to plot")
+            result.notes.append(f"{title}: left out {empty:,} {what} without any cells")
         if blank := int((rows & filled & ~known).sum()):
             result.notes.append(f"{title}: left out {blank:,} {what} without a value to arrange by")
         rows = rows & filled & known
         if not rows.any():
             continue
         values, by = shown.values[rows], by[rows] * weights
-        if options.scale == "Log":
-            values = np.where(values > 0, np.log1p(np.maximum(values, 0)), 0)
+        if logged:
+            values = np.log1p(np.where(values < 0, 0, values))  # Blanks stay blank.
         for step in np.unique(steps):
             place = np.argsort(by[:, steps == step].sum(axis=1), kind="stable")
             values, by = values[place], by[place]
@@ -1231,7 +1354,10 @@ def _log_with_zeros(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
 
 
 def smooth_rows(values: np.ndarray, window: int) -> np.ndarray:
-    """Average each value with those around it, giving most weight to the closest."""
+    """Average each value with those around it, giving most weight to the closest.
+
+    Blank where nothing around it has a value.
+    """
     if window < 2:
         return values
     before, after = window // 2, (window - 1) // 2
@@ -1242,4 +1368,11 @@ def smooth_rows(values: np.ndarray, window: int) -> np.ndarray:
     total = fftconvolve(np.where(known, values, 0), kernel[::-1])
     weight = fftconvolve(known.astype(float), kernel[::-1])
     rows = slice(after, after + len(values))
-    return np.asarray(total[rows] / np.maximum(weight[rows], 1e-12))
+    # Counted exactly, because rounding leaves a trace of far away values in both of the above.
+    ends = np.concatenate([[0], np.cumsum(known)])
+    place = np.arange(len(values))
+    near = ends[np.minimum(place + after + 1, len(values))] - ends[np.maximum(place - before, 0)]
+    supported = near > 0
+    return np.asarray(
+        np.where(supported, total[rows] / np.where(supported, weight[rows], 1), np.nan)
+    )

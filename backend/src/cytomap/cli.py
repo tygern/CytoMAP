@@ -46,8 +46,11 @@ def open_path(project: Project, path: Path) -> list[str]:
     return notes
 
 
-def main(window: bool = False) -> None:
-    """With `window`, show a small window to reopen or quit CytoMAP, for use without a terminal."""
+def main(window: bool = False, logged: bool = False) -> None:
+    """With `window`, show a small window to reopen or quit CytoMAP, for use without a terminal.
+
+    `logged` means that messages go to a file, which must not hold the key in the address.
+    """
     parser = argparse.ArgumentParser(prog="cytomap", description=__doc__)
     parser.add_argument(
         "path",
@@ -81,11 +84,16 @@ def main(window: bool = False) -> None:
         listener = socket.create_server(("127.0.0.1", args.port))
     except (OSError, OverflowError):
         sys.exit(f"Port {args.port} is not available. Leave out --port to use any free one")
-    url = f"http://127.0.0.1:{listener.getsockname()[1]}/launch?key={token}"
-    print(f"CytoMAP is running at {url}\nPress Ctrl+C to stop.", flush=True)
+    place = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    url = f"{place}/launch?key={token}"
+    print(f"CytoMAP is running at {place if logged else url}", flush=True)
+    if not logged:
+        print("Press Ctrl+C to stop.", flush=True)
     if args.url_file:
         # Rename it into place, so that nobody reads half an address.
         partial = args.url_file.with_suffix(".partial")
+        partial.unlink(missing_ok=True)
+        partial.touch(0o600)  # Whoever has the address can use CytoMAP.
         partial.write_text(url)
         partial.replace(args.url_file)
     app = create_app(project, token, static, problems)

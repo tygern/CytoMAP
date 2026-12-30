@@ -50,9 +50,11 @@ def plotting_routes(jobs: Jobs, find: Callable[[int], Sample]) -> APIRouter:
             rows &= member > 0
         rows &= _in_region(sample, table, request.region)
         found = [v[rows].astype(np.float32) for v in columns(sample, table, wanted)]
+        # Say which row each one is, since a cell can be in several of the types on a plot.
+        places = np.flatnonzero(rows).astype(np.uint32)
         if len(wanted) < len(request.columns):
             found.append(density_rank(np.column_stack(found)).astype(np.float32))
-        return arrow(**{f"c{i}": values for i, values in enumerate(found)})
+        return arrow(**{f"c{i}": values for i, values in enumerate(found)}, row=places)
 
     @router.post("/samples/{sample_id}/gate-preview")
     def gate_preview(sample_id: int, gate: PolygonGate) -> GateCount:

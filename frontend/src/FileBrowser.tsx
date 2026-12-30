@@ -72,8 +72,8 @@ export function FileBrowser({ mode, folder, initialName = '', onClose, onOpen, o
     try {
       await onSave!(listing!.path, name, false)
     } catch (reason) {
-      const exists = reason instanceof ApiError && reason.status === 409
-      if (!exists || !window.confirm(`${reason.message}. Replace it?`)) throw reason
+      // Another file may be in the way, or this one may have been changed by somebody else.
+      if (!(reason instanceof ApiError && reason.canReplace) || !window.confirm(`${reason.message}. Replace it?`)) throw reason
       await onSave!(listing!.path, name, true)
     }
   })

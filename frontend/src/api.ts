@@ -22,9 +22,12 @@ export type Point = [number, number]
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(message: string, status: number) {
+  /** Whether asking again to replace what is in the way would work. */
+  readonly canReplace: boolean
+  constructor(message: string, status: number, canReplace = false) {
     super(message)
     this.status = status
+    this.canReplace = canReplace
   }
 }
 
@@ -49,14 +52,17 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   if (response.ok) return response
   const text = await response.text()
   let message = text
+  let canReplace = false
   try {
-    const detail: unknown = JSON.parse(text).detail
+    const answer = JSON.parse(text)
+    const detail: unknown = answer.detail
+    canReplace = answer.can_replace === true
     if (typeof detail === 'string') message = detail
     else if (Array.isArray(detail)) message = detail.map(explain).join('; ')
   } catch {
     // Not JSON: show the text as it is.
   }
-  throw new ApiError(message || `Request failed (${response.status})`, response.status)
+  throw new ApiError(message || `Request failed (${response.status})`, response.status, canReplace)
 }
 
 const post = (url: string, body: unknown) =>
@@ -136,14 +142,22 @@ export const runAnalysis = async (id: string, options: Record<string, unknown>):
 export const fetchJob = async (id: number): Promise<Job> => (await request(`/api/jobs/${id}`)).json()
 export const cancelJob = (id: number) => send('DELETE', `/api/jobs/${id}`)
 
-/** One array for each requested column. */
+/** Which rows of the sample were found, and one array for each requested column. */
 export async function fetchPoints(
   id: number, body: Schemas['PointsRequest'], signal?: AbortSignal,
-): Promise<Float32Array[]> {
+): Promise<{ rows: Uint32Array; columns: Float32Array[] }> {
   const response = await request(`/api/samples/${id}/points`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   })
-  return (await arrowColumn(response, ...body.columns.map((_, i) => `c${i}`))) as Float32Array[]
+  const [rows, ...columns] = await arrowColumn(response, 'row', ...body.columns.map((_, i) => `c${i}`))
+  return { rows: rows as Uint32Array, columns: columns as Float32Array[] }
+}
+
+/** A whole table from a result, and the name to save it under. */
+export async function fetchTable(job: number, index: number): Promise<{ url: string; name: string }> {
+  const response = await request(`/api/jobs/${job}/tables/${index}`)
+  const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? 'Table.csv'
+  return { url: URL.createObjectURL(await response.blob()), name }
 }
 
 export const previewGate = async (

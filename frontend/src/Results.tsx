@@ -1,6 +1,6 @@
 import Plotly from 'plotly.js-dist-min'
 import { useEffect, useRef, useState } from 'react'
-import { cancelJob, type Job, type Result } from './api'
+import { cancelJob, fetchTable, type Job, type Result } from './api'
 import { NumberInput, Toggle } from './widgets'
 
 export function JobView({ job }: { job: Job }) {
@@ -27,6 +27,22 @@ export function JobView({ job }: { job: Job }) {
 
 function ResultView({ job, result }: { job: Job; result: Result }) {
   const empty = !result.figures.length && !result.tables.length && !result.notes.length
+  // CytoMAP keeps only the latest results, so keep whole tables here for as long as this one is open.
+  const [files, setFiles] = useState<({ url: string; name: string } | null)[]>([])
+  const count = result.tables.length
+  useEffect(() => {
+    let current = true
+    const made: string[] = []
+    void Promise.all(Array.from({ length: count }, (_, i) => fetchTable(job.id, i).then(
+      (file) => {
+        if (current) made.push(file.url)
+        else URL.revokeObjectURL(file.url)
+        return file
+      },
+      () => null,
+    ))).then((found) => { if (current) setFiles(found) })
+    return () => { current = false; made.forEach((url) => URL.revokeObjectURL(url)) }
+  }, [job.id, count])
   return (
     <div className="results">
       <h2>{job.title}</h2>
@@ -39,7 +55,7 @@ function ResultView({ job, result }: { job: Job; result: Result }) {
         <details key={i} className="table" open={!result.figures.length || undefined}>
           <summary>
             {table.title}
-            <a href={`/api/jobs/${job.id}/tables/${i}`} download onClick={(e) => e.stopPropagation()}>Save as CSV</a>
+            <a href={files[i]?.url ?? `/api/jobs/${job.id}/tables/${i}`} download={files[i]?.name ?? true} onClick={(e) => e.stopPropagation()}>Save as CSV</a>
           </summary>
           <div className="scroll">
             <table>

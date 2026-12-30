@@ -9,7 +9,7 @@ import { useLook } from './look'
 import { MARKERS, PlotCanvas, type Marker, type Outline, type Series, type Shape } from './PlotCanvas'
 import {
   averageAlong, colourByRegion, colourByValue, COLOUR_MAPS, countAlong, fromPlot, gradient, insideOutline,
-  makeScales, plainAxis, range, rgba, seriesColour, toPlot, type AxisSettings, type Scale,
+  makeScales, plainAxis, range, rgba, seriesColour, toPlot, unseenRows, type AxisSettings, type Scale,
 } from './plotMath'
 import { PICTURES, savePicture, saveText, type Key, type PictureKind } from './saving'
 import { sharedDeck } from './SharedDrawing'
@@ -37,7 +37,17 @@ interface Style {
   /** Use the series colour even when colouring by something. */
   plain?: boolean
 }
-interface Item { id: string; name: string; sample: number; columns: Float32Array[]; background: boolean }
+interface Item {
+  id: string
+  name: string
+  sample: number
+  /** Which rows of the sample these are. */
+  rows: Uint32Array
+  columns: Float32Array[]
+  background: boolean
+}
+/** What a gate or drawing in progress was started on. Its corners mean nothing anywhere else. */
+interface Edit { samples: number[]; data: DataType; x: string; y: string; revision: number; what: string }
 /** Points, and what they were loaded for. The choices may have changed since. */
 interface Loaded {
   request: string
@@ -47,8 +57,6 @@ interface Loaded {
   colour: string
   /** What each column is called. */
   titles: string[]
-  /** How many different cells there are, when they may be in several of the chosen types. */
-  distinct: number | null
   items: Item[]
 }
 /** Columns are written "kind:name", since different kinds can share a name. */
@@ -105,17 +113,22 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const [tool, setTool] = useState<Tool | null>(null)
   const [vertices, setVertices] = useState<Point[]>([])
   const [parts, setParts] = useState<Point[][]>([])
+  const [edit, setEdit] = useState<Edit | null>(null)
+  /** The cell type being adjusted. */
   const [editing, setEditing] = useState<string[] | null>(null)
   /** The saved outlines being adjusted. */
   const [redrawing, setRedrawing] = useState<string | null>(null)
   const [spots, setSpots] = useState<{ name: string; spots: number[][] } | null>(null)
   const [saving, setSaving] = useState(false)
-  const [inside, setInside] = useState<{ inside: number; total: number } | string | null>(null)
-  const [picked, setPicked] = useState<{ series: string; index: number } | null>(null)
+  const [count, setCount] = useState<{ question: string; answer: { inside: number; total: number } | string } | null>(null)
+  /** The chosen point, and its place among everything that was loaded. */
+  const [picked, setPicked] = useState<{ series: string; at: number } | null>(null)
   const [surfaces, setSurfaces] = useState<string[]>([])
   const [shapes, setShapes] = useState<Record<string, SurfaceShape & { revision: number }>>({})
   const [drawings, setDrawings] = useState<string[]>([])
+  const [lost, setLost] = useState('')
   const [image, setImage] = useState<ImageLayer | null>(null)
+  const [imageWaiting, setImageWaiting] = useState(false)
   const [box, setBox] = useState({ width: 0, height: 0 })
   const holder = useRef<HTMLDivElement>(null)
   const axes = useRef<SVGSVGElement>(null)
@@ -178,20 +191,21 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
         const [found, density] = await Promise.all([
           fetchPoints(s.id, { ...body, columns: refs(asked) }, abort.signal),
           names.colour === DENSITY && !item.background
-            ? fetchPoints(s.id, { ...body, columns: refs([...wantedAxes, DENSITY]) }, abort.signal) : [],
+            ? fetchPoints(s.id, { ...body, columns: refs([...wantedAxes, DENSITY]) }, abort.signal) : null,
         ])
-        return { ...item, sample: s.id, columns: [...found, ...density.slice(wantedAxes.length)] }
-      })))
-      // Cells can be in several types, so ask how many different ones there are.
-      const counts = types.length < 2 ? null : await Promise.all(samples.map((s) => previewGate(s.id, {
-        x: columnOf(names.x), y: columnOf(names.y), log: [false, false], vertices: [[0, 0], [1, 0], [0, 1]],
-        data, parents: paths, region,
+        return {
+          ...item, sample: s.id, rows: found.rows,
+          columns: [...found.columns, ...(density?.columns.slice(wantedAxes.length) ?? [])],
+        }
       })))
       if (abort.signal.aborted) return
       setLoaded({
         request, data, axes: wantedAxes, filterBy: names.filterBy, colour: names.colour,
-        titles: [...asked, ...(names.colour === DENSITY ? [DENSITY] : [])].map((id) => titleOf(id, available)),
-        distinct: counts && counts.reduce((n, c) => n + c.total, 0),
+        titles: [
+          ...asked.map((id) => titleOf(id, available)),
+          // Each series is ranked on its own, so the same place can have a different rank in each.
+          ...(names.colour === DENSITY ? [`Density, as a percentile within each sample${types.length ? ' and cell type' : ''}`] : []),
+        ],
         items,
       })
       setFailure(null)
@@ -210,6 +224,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   const complete = loaded?.items ?? null
   const shownAxes = loaded?.axes ?? wantedAxes
   const failed = failure?.request === request ? failure.message : null
+  /** Whether the picture shows what the controls say. Until then nothing can be drawn, picked or saved. */
+  const ready = loaded?.request === request
   /** Whether the axes on screen are the ones that were chosen. */
   const settled = loaded !== null && loaded.data === data && shownAxes.join('\n') === wantedAxes.join('\n')
   const in3d = shownAxes.length === 3
@@ -247,18 +263,27 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     const place = (id: string) => (order.includes(id) ? order.indexOf(id) : order.length)
     return front.toSorted((a, b) => place(a.id) - place(b.id))
   }, [front, order])
+  /** Whether a loaded point can be drawn. Histograms use only the horizontal axis, and both kinds of curve only
+   * what is within its limits. */
+  const hasPlace = (item: Item, at: number) => {
+    const across = toPlot(pointScales[0], item.columns[0][at])
+    if (curves) {
+      return across >= 0 && across <= pointScales[0].size && (draw === 'histogram' || Number.isFinite(item.columns[1][at]))
+    }
+    return Number.isFinite(across) && pointScales.every((scale, axis) => Number.isFinite(toPlot(scale, item.columns[axis][at])))
+  }
   const colourOf = (item: Item) => styles[item.id]?.colour ?? seriesColour(front.indexOf(item))
 
-  const { series, rows, shownCount, unseen } = useMemo(() => {
+  const { series, keptOf, shownCount, unseen } = useMemo(() => {
     const made: Series[] = []
-    /** Which of the loaded rows each drawn point is. */
-    const rowsOf: Record<string, Uint32Array | null> = {}
+    /** Which of the loaded points each drawn one is, or null when all of them are drawn. */
+    const keptOf: Record<string, Uint32Array | null> = {}
     const across = pointScales.length
-    /** Points drawn, and points with nowhere to go on these axes. */
+    /** Different cells drawn, and those with nowhere to go on these axes. */
     const counts = { shownCount: 0, unseen: 0 }
-    const radius = loaded?.data === 'raster' && shownAxes[0] === X && shownAxes[1] === Y
+    const isNew = unseenRows(front)
+    const onRaster = loaded?.data === 'raster' && shownAxes[0] === X && shownAxes[1] === Y
       && !pointScales[0].settings.log && !pointScales[1].settings.log
-      ? (chosenSamples(project, [front[0]?.sample])[0]?.raster?.radius ?? 0) : 0
     for (const item of [...(complete ?? []).filter((l) => l.background), ...ordered]) {
       const style = styles[item.id] ?? {}
       const found = item.columns
@@ -274,12 +299,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
         for (let i = 0; i < length; i++) positions[across * i + axis] = toPlot(scale, found[axis][kept ? kept[i] : i])
       })
       if (!item.background) {
-        let lost = 0
         for (let i = 0; i < length; i++) {
-          if (!Number.isFinite(positions[across * i] + positions[across * i + 1] + positions[across * i + across - 1])) lost++
+          const at = kept ? kept[i] : i
+          if (!isNew(item.sample, item.rows[at])) continue
+          const placed = curves ? hasPlace(item, at)
+            : Number.isFinite(positions[across * i] + positions[across * i + 1] + positions[across * i + across - 1])
+          if (placed) counts.shownCount++
+          else counts.unseen++
         }
-        counts.shownCount += length - lost
-        counts.unseen += lost
       }
       const alpha = Math.round(255 * (style.opacity ?? opacity))
       const values = !item.background && colourBy && !style.plain ? found[colourAt] : undefined
@@ -291,15 +318,17 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           ? colourByRegion(own, colourModel, alpha, noRegion)
           : colourByValue(own, map, colourRange, axisSettings[3].log, axisSettings[3].reverse, alpha)
       }
-      rowsOf[item.id] = kept
+      keptOf[item.id] = kept
+      // Samples can be scanned with different radii, so each has its own size.
+      const radius = onRaster ? (chosenSamples(project, [item.sample])[0]?.raster?.radius ?? 0) : 0
       const scaled = radius > 0 && !style.size
       made.push({
         id: item.id, positions, colours, marker: item.background ? 'circle' : style.marker, scaled,
         size: scaled ? (0.28 * radius * pointScales[0].size) / (pointScales[0].high - pointScales[0].low) : style.size ?? size,
       })
     }
-    return { series: made, rows: rowsOf, ...counts }
-  }, [loaded, ordered, pointScales, styles, slider, colourBy, colourModel, map, colourRange, axisSettings, size, opacity, noRegion, project]) // eslint-disable-line react-hooks/exhaustive-deps
+    return { series: made, keptOf, ...counts }
+  }, [loaded, ordered, pointScales, styles, slider, colourBy, colourModel, map, colourRange, axisSettings, size, opacity, noRegion, project, draw]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Histograms and averages, worked out from the points that would be drawn.
   const { scales, lines } = useMemo((): { scales: Scale[]; lines: Outline[] } => {
@@ -308,7 +337,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     const made = series.filter((s) => front.some((item) => item.id === s.id)).map((s) => {
       const places = s.positions.filter((_, i) => i % 2 === 0)
       const item = front.find((l) => l.id === s.id)!
-      const kept = rows[s.id]
+      const kept = keptOf[s.id]
       const values = draw === 'histogram' ? countAlong(places, along.size, bars)
         : averageAlong(places, kept ? Float32Array.from(kept, (row) => item.columns[1][row]) : item.columns[1], along.size, smoothness)
       return { id: s.id, colour: colourOf(item), values: draw === 'histogram' && percent ? values.map((v) => (100 * v) / (places.length || 1)) : values }
@@ -345,16 +374,23 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     id: `${s.id}/${x.name}`, sample: s.id, name: x.name, axes: x.axes, colour: surfaceColour(x.name), opacity: x.opacity,
   })))
   const missing = wantedSurfaces.filter((s) => shapes[s.id]?.revision !== project.revision)
+  const missed = missing.length ? JSON.stringify([missing.map((m) => m.id), project.revision]) : ''
   useEffect(() => {
     if (!missing.length) return
     let current = true
     const { revision } = project
     Promise.all(missing.map(async ({ id, sample, name }) => [id, { ...await fetchSurface(sample, name), revision }] as const)).then(
       (found) => { if (current) setShapes((all) => ({ ...all, ...Object.fromEntries(found) })) },
-      (reason) => { if (current) onError(describeError(reason)) },
+      (reason) => {
+        if (!current) return
+        // An old shape would be worse than none.
+        setShapes((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !missing.some((m) => m.id === id))))
+        setLost(missed)
+        onError(describeError(reason))
+      },
     )
     return () => { current = false }
-  }, [missing.map((m) => m.id).join('\n'), project.revision]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [missed]) // eslint-disable-line react-hooks/exhaustive-deps
   const placed = (own: string[]) => own.every((a) => shownAxes.includes(`channel:${a}`))
   const drawnShapes: Shape[] = useMemo(() => {
     if (curves) return []
@@ -371,20 +407,63 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   // Gates and drawings are kept in the units of the data, so that they survive a change of scale.
   const show = (points: number[][]) => points.map((p) => scales.map((scale, i) => (i < p.length ? toPlot(scale, p[i]) : 0)))
   const onTissue = shownAxes[0] === X && shownAxes[1] === Y && (!in3d || shownAxes[2] === Z) && !curves
+  // Drawings are straight on the tissue, and so curved when an axis is logarithmic.
+  const bent = scales.slice(0, 2).some((s) => s.settings.log)
+  const alongEdges = (part: number[][]) => part.flatMap((from, i) => {
+    const to = part[(i + 1) % part.length]
+    return Array.from({ length: 40 }, (_, step) => from.map((v, axis) => v + ((to[axis] - v) * step) / 40))
+  })
   const outlines: Outline[] = [
     ...lines,
     ...(onTissue ? drawings.filter((d) => project.drawings[d] && d !== redrawing) : []).flatMap((name) =>
       project.drawings[name]!.parts.map((part, i): Outline => ({
         id: `drawing-${name}-${i}`, colour: project.drawings[name]!.colour || OUTLINE_COLOUR,
-        kind: project.drawings[name]!.kind === 'spots' ? 'dots' : undefined, points: show(part),
+        kind: project.drawings[name]!.kind === 'spots' ? 'dots' : undefined,
+        points: show(bent && project.drawings[name]!.kind !== 'spots' ? alongEdges(part) : part)
+          .filter((point) => point.every(Number.isFinite)),
       }))),
     ...parts.map((part, i) => ({ id: `part-${i}`, points: show(part), colour: OUTLINE_COLOUR })),
   ]
 
   const stop = () => {
-    setTool(null); setVertices([]); setParts([]); setEditing(null); setRedrawing(null); setSaving(false)
+    setTool(null); setVertices([]); setParts([]); setEdit(null); setEditing(null); setRedrawing(null); setSaving(false)
   }
-  const begin = (next: Tool) => { stop(); setTool(next); setDraw('points'); set({ in3d: false }) }
+  const ids = samples.map((s) => s.id)
+  const bind = (what: string, [x, y] = [names.x, names.y], change: Partial<Edit> = {}) =>
+    setEdit({ samples: ids, data, x, y, revision: project.revision, what, ...change })
+  /** Distances are measured in straight lines, so a drawing for them needs plain axes to look right. */
+  const drawOnTissue = () => {
+    set({ x: X, y: Y, in3d: false })
+    setDraw('points')
+    setAxisSettings((all) => all.map((a, i) => (i < 2 ? { ...a, log: false } : a)))
+  }
+  const begin = (next: Tool) => {
+    stop()
+    setTool(next)
+    if (next === 'spots' || next === 'outlines') {
+      drawOnTissue()
+      bind('drawing', [X, Y])
+    } else {
+      setDraw('points')
+      set({ in3d: false })
+      bind('drawing')
+    }
+  }
+  const moved = !edit ? null
+    : edit.samples.join() !== ids.join() || edit.data !== data ? 'the samples on the plot changed'
+      : edit.x !== names.x || edit.y !== names.y || settings.in3d || draw !== 'points' ? 'the axes changed'
+        : edit.revision !== project.revision ? 'the workspace changed' : null
+  // Before anything is shown, so that nothing can be saved in between.
+  useLayoutEffect(() => {
+    if (!moved) return
+    onError(`CytoMAP stopped ${edit!.what}, because ${moved}. Nothing was saved.`)
+    stop()
+  }, [moved]) // eslint-disable-line react-hooks/exhaustive-deps
+  /** Changing only a colour leaves an outline in progress as good as it was. */
+  const recoloured = (next: Project) => {
+    setEdit((old) => old && (next.revision === old.revision + 1 ? { ...old, revision: next.revision } : old))
+    onProject(next)
+  }
   const corners = tool === 'rectangle' && vertices.length === 2
     ? rectangle(vertices[0], vertices[1]) : vertices
   const closed = !tool && vertices.length > 2
@@ -400,44 +479,54 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   }, [showing, busy])
 
   /** The cell types to split. While adjusting a gate, the one it was drawn in. */
+  const drawingOnly = tool === 'spots' || tool === 'outlines' || redrawing !== null
   const parents = editing ? (editing.length > 1 ? [editing.slice(0, -1)] : [])
     : types.map((t) => available.gates.find((g) => key(g) === t)!)
   const gate = {
-    x: columnOf(names.x), y: columnOf(names.y), log: [axisSettings[0].log, axisSettings[1].log] as [boolean, boolean],
+    x: columnOf(edit?.x ?? names.x), y: columnOf(edit?.y ?? names.y), log: [axisSettings[0].log, axisSettings[1].log] as [boolean, boolean],
     vertices, data, parents, region: data === 'cells' ? null : region,
   }
   // Count again after anything that changes which cells the gate would hold.
-  const question = closed && !redrawing ? JSON.stringify([gate, samples.map((s) => s.id), project.revision]) : ''
+  const question = closed && !redrawing ? JSON.stringify([gate, ids, project.revision]) : ''
+  const inside = question && count?.question === question ? count.answer : null
   useEffect(() => {
-    setInside(null)
     if (!question) return
     let current = true
     const timer = setTimeout(() => {
-      Promise.all(samples.map((s) => previewGate(s.id, gate))).then((found) => current && setInside({
-        inside: found.reduce((n, r) => n + r.inside, 0), total: found.reduce((n, r) => n + r.total, 0),
-      }), (reason) => current && setInside(describeError(reason)))
+      Promise.all(samples.map((s) => previewGate(s.id, gate))).then((found) => current && setCount({
+        question,
+        answer: { inside: found.reduce((n, r) => n + r.inside, 0), total: found.reduce((n, r) => n + r.total, 0) },
+      }), (reason) => current && setCount({ question, answer: describeError(reason) }))
     }, 100)
     return () => { current = false; clearTimeout(timer) }
   }, [question]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const what = data === 'cells' ? 'cells' : 'neighbourhoods'
   // Gates include cells that a slice, a region or a hidden series keeps out of sight, so say how many.
-  const partial = Boolean((slider && loaded?.filterBy) || (data === 'cells' && region)
-    || front.some((l) => styles[l.id]?.hidden) || (editing && types.length))
-  const overlapping = loaded?.distinct != null && front.reduce((n, l) => n + l.columns[0].length, 0) > loaded.distinct
+  const ignored = [
+    ...(slider && loaded?.filterBy ? [`The slice is ignored, so this includes ${what} at every value of ${titleOf(loaded.filterBy, available)}.`] : []),
+    ...(data === 'cells' && region ? ['The choice of regions is ignored.'] : []),
+    ...(front.some((l) => styles[l.id]?.hidden) ? ['Hidden series are included.'] : []),
+  ]
+  const partial = ignored.length > 0 || Boolean(editing && types.length)
   const unshown = useMemo(() => {
-    if (!partial || !inside || typeof inside === 'string' || !settled) return ''
-    if (overlapping) return `May include ${what} that are not shown`
+    if (!partial || !inside || typeof inside === 'string' || !ready) return ''
     const outline = show(vertices) as Point[]
+    const isNew = unseenRows(front)
     let seen = 0
     for (const { id, positions } of series) {
-      if (id.endsWith('//others')) continue
-      for (let i = 0; i < positions.length; i += 2) if (insideOutline(positions[i], positions[i + 1], outline)) seen++
+      const item = front.find((l) => l.id === id)
+      if (!item) continue
+      for (let i = 0; i < positions.length / 2; i++) {
+        if (insideOutline(positions[2 * i], positions[2 * i + 1], outline)
+          && isNew(item.sample, item.rows[keptOf[id]?.[i] ?? i])) seen++
+      }
     }
     return inside.inside > seen ? `Includes ${(inside.inside - seen).toLocaleString()} ${what} that are not shown` : ''
-  }, [inside, partial, settled, series, overlapping]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [inside, partial, ready, series]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const click = ([px, py]: Point) => {
+    if (!ready) return
     const point: Point = [fromPlot(scales[0], px), fromPlot(scales[1], py)]
     if (tool === 'rectangle' && vertices.length === 1) {
       setVertices(rectangle(vertices[0], point))
@@ -468,6 +557,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     setAxisSettings((all) => all.map((a, i) => (i < 2 ? { ...a, low: null, high: null, log: chosen.log[i] } : a)))
     setVertices(chosen.points as Point[])
     setEditing(chosen.path)
+    bind(`adjusting ${name}`, [`channel:${chosen.axes![0]}`, `channel:${chosen.axes![1]}`], { samples: same.map((s) => s.id), data: 'cells' })
   }
 
   const editDrawing = (name: string) => {
@@ -475,8 +565,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     stop()
     if (drawing.kind === 'spots') setSpots({ name, spots: drawing.parts.flat() })
     else {
-      set({ x: X, y: Y, in3d: false })
-      setDraw('points')
+      drawOnTissue()
+      bind(`adjusting ${name}`, [X, Y])
       const [first, ...rest] = drawing.parts.map((part) => part.map(([x, y]): Point => [x, y]))
       setVertices(first)
       setParts(rest)
@@ -486,7 +576,9 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
 
   const keepDrawing = async (name: string, kind: 'spots' | 'outlines', drawn: number[][][], known: string | null) => {
     if (project.drawings[name] && name !== known && !window.confirm(`Replace ${name}?`)) return false
-    onProject(await saveDrawing(name, { kind, parts: drawn, colour: project.drawings[known ?? name]?.colour ?? '' }))
+    const next = await saveDrawing(name, { kind, parts: drawn, colour: project.drawings[known ?? name]?.colour ?? '' })
+    stop()
+    onProject(next)
     setDrawings((all) => [...new Set([...all, name])])
     return true
   }
@@ -496,13 +588,13 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
     try {
       for (const sample of samples) {
         const own = sample.surfaces.find((x) => x.name === name)
-        if (own) onProject(await editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...change }))
+        if (own) recoloured(await editSurface(sample.id, name, { colour: own.colour, opacity: own.opacity, ...change }))
       }
     } catch (reason) { onError(describeError(reason)) }
   }
 
   const limits = colourRange.map((v) => String(Number(v.toPrecision(3))))
-  const colourTitle = colourBy === DENSITY ? '% of points in less crowded places' : (loaded?.titles[colourAt] ?? '')
+  const colourTitle = loaded?.titles[colourAt] ?? ''
   const visible = ordered.filter((l) => !styles[l.id]?.hidden)
   const listed = visible.filter((l) => !colourBy || styles[l.id]?.plain)
   const legend = colourBy || visible.length > 1 ? listed.map((l) => ({ name: l.name, colour: colourOf(l) })) : []
@@ -520,36 +612,54 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
   }
 
   const status = () => {
+    if (failed) return 'Not updated'
+    if (loaded && !ready) return 'Updating…'
     if (typeof inside === 'string') return inside
     if (inside) return `${inside.inside.toLocaleString()} of ${inside.total.toLocaleString()} ${what} (${((100 * inside.inside) / (inside.total || 1)).toFixed(1)}%)`
     if (!loaded) return ''
-    const sure = !overlapping || (!slider && !unseen && visible.length === ordered.length)
-    const number = overlapping && sure ? loaded.distinct! : shownCount
     const all = samples.reduce((n, s) => n + (data === 'cells' ? s.n_cells : s[data]!.count), 0)
     return [
-      `${number.toLocaleString()}${narrowed ? ` of ${all.toLocaleString()}` : ''} ${what}${sure ? '' : ', counting some more than once'}`,
-      ...(unseen ? [`${unseen.toLocaleString()} have no value to show on these axes`] : []),
+      `${shownCount.toLocaleString()}${narrowed ? ` of ${all.toLocaleString()}` : ''} ${what}`,
+      ...(unseen ? [`${unseen.toLocaleString()} ${curves && [axisSettings[0].low, axisSettings[0].high].some((v) => v !== null)
+        ? 'are outside the limits or have no value' : 'have no value to show on these axes'}`] : []),
     ].join('. ')
   }
   const pickedItem = picked && ordered.find((l) => l.id === picked.series)
-  const pickedRow = pickedItem ? (rows[pickedItem.id]?.[picked.index] ?? picked.index) : 0
+  const pickedRow = picked?.at ?? 0
   const axisNames = [names.x, names.y, names.z]
   const activeAxes = settings.in3d ? [0, 1, 2] : [0, 1]
-  const drawingOnly = tool === 'spots' || tool === 'outlines' || redrawing !== null
+  const waiting = !ready || (missed !== '' && missed !== lost) || (imageWaiting && onTissue)
+  const radii = data !== 'cells' ? [...new Set(samples.map((s) => s[data]!.radius))] : []
   const single = types.length === 1 ? types[0] : null
 
-  const exportCsv = () => {
-    const head = ['Series', ...loaded!.titles]
+  const drawnRows = visible.reduce((n, l) => n + (keptOf[l.id]?.length ?? l.rows.length), 0)
+  /** Save what is on the plot with each cell once, or everything behind each series. */
+  const exportCsv = (which: 'plotted' | 'rows') => {
+    const once = which === 'plotted'
+    const head = ['Series', 'Row in sample', ...loaded!.titles, ...(once ? [] : ['On the plot'])]
     const lines = [head.map(quote).join(',')]
-    for (const item of visible) {
-      const kept = rows[item.id]
-      const n = kept?.length ?? item.columns[0].length
-      for (let i = 0; i < n; i++) {
-        const row = kept ? kept[i] : i
-        lines.push([quote(item.name), ...item.columns.map((c) => (Number.isFinite(c[row]) ? c[row] : ''))].join(','))
+    const write = (series: string, item: Item, at: number) => lines.push([
+      quote(series), item.rows[at] + 1, ...item.columns.map((c) => (Number.isFinite(c[at]) ? c[at] : '')),
+      ...(once ? [] : [hasPlace(item, at) ? 'Yes' : 'No']),
+    ].join(','))
+    for (const sample of new Set(visible.map((l) => l.sample))) {
+      const own = visible.filter((l) => l.sample === sample)
+      // Which line each cell went on, so that one in several series gets all of their names.
+      const found = new Map<number, { names: string[]; item: Item; at: number }>()
+      for (const item of own) {
+        const kept = keptOf[item.id]
+        const n = kept?.length ?? item.rows.length
+        for (let i = 0; i < n; i++) {
+          const at = kept ? kept[i] : i
+          if (!once) write(item.name, item, at)
+          else if (!hasPlace(item, at)) continue
+          else if (own.length === 1) write(item.name, item, at)
+          else found.set(item.rows[at], { names: [...(found.get(item.rows[at])?.names ?? []), item.name], item, at })
+        }
       }
+      for (const { names: series, item, at } of found.values()) write(series.join('; '), item, at)
     }
-    saveText('CytoMAP plot.csv', lines.join('\n'))
+    saveText(once ? `CytoMAP plotted ${what}.csv` : 'CytoMAP rows of each series.csv', lines.join('\n'))
   }
 
   return (
@@ -562,10 +672,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               label="Samples to plot" chosen={samples.map((s) => String(s.id))}
               options={project.samples.map((s) => ({ id: String(s.id), label: s.name }))}
               onChange={(ids) => {
-                if (!ids.length) return
-                // Another sample may have its own shape for this gate, so do not adjust that too.
-                if (editing) stop()
-                set({ samples: ids.map(Number) })
+                if (ids.length) set({ samples: ids.map(Number) })
               }}
             />
           </details>
@@ -573,10 +680,11 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
         <details open>
           <summary>What to plot</summary>
           {KINDS.some(({ id }) => id !== 'cells' && shared(samples, id).ready) && (
-            <select aria-label="Rows to plot" value={data} onChange={(e) => { stop(); set({ data: e.target.value as DataType, colour: '' }) }}>
+            <select aria-label="Rows to plot" value={data} onChange={(e) => set({ data: e.target.value as DataType, colour: '' })}>
               {KINDS.filter(({ id }) => shared(samples, id).ready).map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
             </select>
           )}
+          {radii.length > 1 && <p className="hint">These samples have different radii: {radii.join(', ')}.</p>}
           <h3>Cell types</h3>
           <ul className="gates" aria-label="Cell types">
             {available.gates.map((path) => {
@@ -604,9 +712,15 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                       if (name) tryTo(renameGate(samples.map((s) => s.id), path, name))
                     }}
                     onRemove={() => {
-                      const inner = available.gates.filter((g) => key(g).startsWith(`${id}/`)).length
-                      const more = inner ? ` and the ${inner} inside it` : ''
-                      if (window.confirm(`Remove ${path.at(-1)}${more} from the chosen samples? The cells are kept.`))
+                      // Some may be in only one of the samples, and so not in the list here.
+                      const inner = [...new Set(samples.flatMap((s) => s.gates.map((g) => key(g.path))).filter((g) => g.startsWith(`${id}/`)))]
+                      const all = inner.slice(0, 10).map((g) => {
+                        const having = samples.filter((s) => s.gates.some((o) => key(o.path) === g))
+                        return `${g.slice(id.length + 1)}${having.length < samples.length ? ` (only in ${having.map((s) => s.name).join(', ')})` : ''}`
+                      })
+                      if (inner.length > 10) all.push(`${inner.length - 10} more`)
+                      const more = inner.length ? `, and everything inside it: ${all.join(', ')}` : ''
+                      if (window.confirm(`Remove ${path.at(-1)} from ${samples.length === 1 ? samples[0].name : `${samples.length} samples`}${more}? The cells are kept.`))
                         tryTo(removeGate(samples.map((s) => s.id), path))
                     }}
                   />
@@ -638,7 +752,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           <summary>Axes and colour</summary>
           <label>
             Draw as
-            <select value={settings.in3d ? 'points' : draw} disabled={settings.in3d} onChange={(e) => { stop(); setDraw(e.target.value as Draw) }}>
+            <select value={settings.in3d ? 'points' : draw} disabled={settings.in3d} onChange={(e) => setDraw(e.target.value as Draw)}>
               <option value="points">Points</option>
               <option value="histogram">Histogram</option>
               <option value="line">Smoothed line</option>
@@ -662,7 +776,6 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               <ColumnPicker
                 value={axisNames[i]} available={available}
                 onChange={(id) => {
-                  stop()
                   set({ [(['x', 'y', 'z'] as const)[i]]: id })
                   setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, low: null, high: null } : a)))
                 }}
@@ -683,7 +796,7 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               />
             </label>
           )}
-          <Toggle label="3D" checked={settings.in3d} onChange={(on) => { stop(); set({ in3d: on }) }} />
+          <Toggle label="3D" checked={settings.in3d} onChange={(on) => set({ in3d: on })} />
           {settings.in3d && (
             <div className="extent">
               {['Turn', 'Tilt'].map((name, i) => (
@@ -738,13 +851,14 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                     <th>{title}</th>
                     <td><NumberInput label={`${title} from`} placeholder="Auto" value={axisSettings[i].low} onChange={(low) => change({ low })} /></td>
                     <td><NumberInput label={`${title} to`} placeholder="Auto" value={axisSettings[i].high} onChange={(high) => change({ high })} /></td>
-                    <td><input type="checkbox" aria-label={`${title} log scale`} checked={axisSettings[i].log} onChange={(e) => change({ log: e.target.checked })} /></td>
+                    <td><input type="checkbox" aria-label={`${title} log scale`} disabled={drawingOnly && i < 2} checked={axisSettings[i].log} onChange={(e) => change({ log: e.target.checked })} /></td>
                     <td><input type="checkbox" aria-label={`Flip ${title.toLowerCase()}`} checked={axisSettings[i].reverse} onChange={(e) => change({ reverse: e.target.checked })} /></td>
                   </tr>
                 )
               })}
             </tbody>
           </table>
+          {drawingOnly && <p className="hint">Distances are measured in straight lines, so these axes cannot be logarithmic while you draw.</p>}
           {axisSettings.some((a) => a.log && [a.low, a.high].some((v) => v !== null && v <= 0)) && (
             <p className="hint">A log scale cannot show zero or less, so that limit is ignored.</p>
           )}
@@ -842,7 +956,10 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                 <span className="tools">
                   <ColourInput
                     label={`Colour of ${name}`} value={own.colour || OUTLINE_COLOUR}
-                    onChange={(colour) => tryTo(saveDrawing(name, { ...own, colour }))}
+                    onChange={(colour) => {
+                      onError(null)
+                      saveDrawing(name, { ...own, colour }).then(recoloured, (reason) => onError(describeError(reason)))
+                    }}
                   />
                   <button aria-label={`Edit ${name}`} title="Edit" onClick={() => editDrawing(name)}>✎</button>
                   <button aria-label={`Remove ${name}`} title="Remove" onClick={() => window.confirm(`Remove ${name}?`) && tryTo(removeDrawing(name))}>✕</button>
@@ -853,12 +970,12 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
           {drawings.some((d) => project.drawings[d]) && !onTissue && <p className="hint">Drawings are shown on X and Y.</p>}
           <p className="hint">Drawings are only for measuring distances. Use a gate to make a cell type.</p>
           <div className="buttons">
-            <button onClick={() => { set({ x: X, y: Y }); begin('spots') }}>Draw spots</button>
-            <button onClick={() => { set({ x: X, y: Y }); begin('outlines') }}>Draw outlines</button>
+            <button onClick={() => begin('spots')}>Draw spots</button>
+            <button onClick={() => begin('outlines')}>Draw outlines</button>
             <button onClick={() => { stop(); setSpots({ name: '', spots: [] }) }}>Type spots…</button>
           </div>
           <h3>Microscope image</h3>
-          <ImagePanel layer={image} onChange={setImage} onError={onError} />
+          <ImagePanel onChange={setImage} onWaiting={setImageWaiting} />
         </details>
       </section>
       <div className="stage">
@@ -892,7 +1009,8 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               {(closed || tool === 'spots' || tool === 'outlines') && (
                 <button
                   className="primary" onClick={() => setSaving(true)}
-                  disabled={!closed && (tool === 'spots' ? !vertices.length : vertices.length < 3 && !(parts.length && !vertices.length))}
+                  disabled={!ready || (question !== '' && !inside)
+                    || (!closed && (tool === 'spots' ? !vertices.length : vertices.length < 3 && !(parts.length && !vertices.length)))}
                 >
                   Save…
                 </button>
@@ -901,22 +1019,30 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
             </>
           ) : (
             <>
-              <button onClick={() => begin('polygon')} disabled={!complete}>Draw outline</button>
-              <button onClick={() => begin('rectangle')} disabled={!complete}>Draw rectangle</button>
-              <select className="button" aria-label="Save picture" value="" disabled={!complete} onChange={(e) => save(e.target.value as PictureKind)}>
+              <button onClick={() => begin('polygon')} disabled={!ready}>Draw outline</button>
+              <button onClick={() => begin('rectangle')} disabled={!ready}>Draw rectangle</button>
+              <select className="button" aria-label="Save picture" value="" disabled={waiting} onChange={(e) => save(e.target.value as PictureKind)}>
                 <option value="" hidden>Save picture…</option>
                 {Object.keys(PICTURES).map((kind) => <option key={kind} value={kind}>As {kind}</option>)}
               </select>
-              <button onClick={exportCsv} disabled={!complete}>Save as CSV</button>
+              <select
+                className="button" aria-label="Save as CSV" value="" disabled={!ready}
+                title="Once each, or every row behind each series with a note of whether it could be drawn"
+                onChange={(e) => exportCsv(e.target.value as 'plotted' | 'rows')}
+              >
+                <option value="" hidden>Save as CSV…</option>
+                <option value="plotted">{`The ${shownCount.toLocaleString()} ${what} on the plot, once each`}</option>
+                <option value="rows">{`All ${drawnRows.toLocaleString()} rows of the series, drawn or not`}</option>
+              </select>
             </>
           )}
           <p role="status">{status()}{unshown && <b> {unshown}</b>}</p>
         </div>
-        <div className="plot" ref={holder} data-ready={loaded?.request === request || undefined}>
+        <div className="plot" ref={holder} data-ready={ready || undefined}>
           {complete && box.width > 0 && (
             <PlotCanvas
               series={curves ? NO_POINTS : series} scales={scales} labels={titles} shapes={drawnShapes}
-              outlines={outlines} vertices={settled && !in3d ? show(corners) as Point[] : []} closed={closed} drawing={tool !== null && settled && !in3d} dark={dark}
+              outlines={outlines} vertices={settled && !in3d ? show(corners) as Point[] : []} closed={closed} drawing={tool !== null && ready && !in3d} dark={dark}
               size={box} showing={showing} axes={axes} onClick={click}
               angles={angles} onAngles={setAngles}
               picture={image && onTissue && !axisSettings[0].log && !axisSettings[1].log ? {
@@ -926,14 +1052,16 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
                   toPlot(scales[0], image.extent[2]), toPlot(scales[1], image.extent[3]),
                 ],
               } : null}
-              onPick={(id, index) => setPicked({ series: id, index })}
+              onPick={(id, index) => ready && setPicked({ series: id, at: keptOf[id]?.[index] ?? index })}
               onMoveVertex={(index, [x, y]) => {
+                if (!ready) return
                 const moved: Point = [fromPlot(scales[0], x), fromPlot(scales[1], y)]
                 setVertices((all) => all.map((v, i) => (i === index ? moved : v)))
               }}
             />
           )}
           {!complete && !failed && <p className="loading">Loading…</p>}
+          {complete && !ready && !failed && <p className="stale updating" aria-hidden>Updating the plot…</p>}
           {failed && (
             <p role="alert" className="stale">
               {complete ? 'This plot has not been updated. ' : ''}{failed} <button onClick={() => setAttempt((n) => n + 1)}>Try again</button>
@@ -993,24 +1121,28 @@ export function Explorer({ project, onProject, onError, showing }: Props) {
               : data === 'cells'
                 ? `Made ${parents.length ? `inside ${parents.map(key).join(' and ')}` : 'from all cells'} in ${samples.length === 1 ? samples[0].name : `${samples.length} samples`}.`
                 : `${parents.length ? `Made from neighbourhoods that contain ${parents.map(key).join(' or ')}. ` : ''}Can be used in any analysis of regions.`,
+            ...(drawingOnly ? [] : ignored),
             ...(unshown ? [`${unshown}.`] : []),
           ].join(' ')}
+          problem={!drawingOnly && typeof inside === 'string' ? `CytoMAP could not count the ${what} inside: ${inside}` : undefined}
           onClose={() => setSaving(false)}
           onSave={async (name) => {
             if (drawingOnly) {
               const kind = tool === 'spots' ? 'spots' : 'outlines'
               const drawn = kind === 'spots' ? [vertices] : [...parts, ...(vertices.length > 2 ? [vertices] : [])]
-              if (!await keepDrawing(name, kind, drawn, redrawing)) return
+              await keepDrawing(name, kind, drawn, redrawing)
             } else {
               const path = (parent: string[]) => key([...parent, name])
               const exists = data === 'cells'
                 ? (parents.length ? parents : [[]]).some((p) => samples.some((s) => s.gates.some((g) => key(g.path) === path(p))))
                 : project.models.some((m) => m.name === name)
               if (exists && name !== editing?.at(-1) && !window.confirm(`Replace ${name}?`)) return
-              onProject(await saveGate({ ...gate, samples: samples.map((s) => s.id), name, replace: exists }))
+              const next = await saveGate({ ...gate, samples: edit?.samples ?? ids, name, replace: exists })
+              // Finish before hearing about the change, which would stop it.
+              stop()
+              onProject(next)
               if (data === 'cells' && !single) set({ types: (parents.length ? parents : [[]]).map(path) })
             }
-            stop()
           }}
         />
       )}

@@ -39,6 +39,7 @@ def alpha_shape(
         fill = total <= largest_hole
         fill[open_gaps[open_gaps >= 0]] = False
         kept |= (gap_of >= 0) & fill[gap_of]
+    kept = _fill_flat(points, simplices, neighbours, sizes, kept)
     if not kept.any():
         raise ValueError(
             "No surface could be made. Try a larger radius or a smaller lowest region size"
@@ -119,6 +120,7 @@ def cut(surface: Surface, other: Surface, keep_inside: bool, cells: np.ndarray) 
         kept = inside(surface, middles) & (inside(other, middles) == keep_inside)
         sizes, _ = _measure(points, simplices)
         kept &= sizes > 0
+        kept = _fill_flat(points, simplices, neighbours, sizes, kept)
         if not kept.any():
             raise ValueError("Nothing is left of the surface")
         faces = _boundary(simplices, neighbours, kept)
@@ -223,6 +225,34 @@ def _drop_small(
     return kept & (total >= smallest)[region]
 
 
+def _fill_flat(
+    points: np.ndarray,
+    simplices: np.ndarray,
+    neighbours: np.ndarray,
+    sizes: np.ndarray,
+    kept: np.ndarray,
+) -> np.ndarray:
+    """Keep simplices that enclose nothing if they lie between two that are kept.
+
+    Evenly spaced points make many of these, which would otherwise leave faces inside the shape.
+    """
+    corners = points[simplices]
+    longest = np.linalg.norm(corners[:, 1:] - corners[:, :1], axis=2).max(axis=1)
+    flat = ~kept & (sizes <= 1e-9 * longest ** points.shape[1])
+    if not flat.any() or not kept.any():
+        return kept
+    region = _regions(flat, neighbours)
+    touched, total = np.zeros(region.max() + 1), np.zeros(region.max() + 1)
+    for corner in range(simplices.shape[1]):
+        beyond = neighbours[:, corner]
+        edge = flat & ~np.append(flat, False)[beyond]
+        area = _face_sizes(points, np.delete(simplices[edge], corner, axis=1))
+        np.add.at(total, region[edge], area)
+        np.add.at(touched, region[edge], area * np.append(kept, False)[beyond[edge]])
+    # More than half means on both sides.
+    return kept | (flat & (touched > 0.5001 * total)[region])
+
+
 def _boundary(simplices: np.ndarray, neighbours: np.ndarray, kept: np.ndarray) -> np.ndarray:
     outside = np.append(kept, False)[neighbours] == 0
     faces = []
@@ -234,10 +264,14 @@ def _boundary(simplices: np.ndarray, neighbours: np.ndarray, kept: np.ndarray) -
 
 
 def _edge_size(points: np.ndarray, faces: np.ndarray) -> float:
+    return float(_face_sizes(points, faces).sum())
+
+
+def _face_sizes(points: np.ndarray, faces: np.ndarray) -> np.ndarray:
     sides = points[faces[:, 1:]] - points[faces[:, :1]]
     if points.shape[1] == 2:
-        return float(np.linalg.norm(sides[:, 0], axis=1).sum())
-    return float(np.linalg.norm(np.cross(sides[:, 0], sides[:, 1]), axis=1).sum() / 2)
+        return np.asarray(np.linalg.norm(sides[:, 0], axis=1))
+    return np.asarray(np.linalg.norm(np.cross(sides[:, 0], sides[:, 1]), axis=1) / 2)
 
 
 def _above_odd_faces(surface: Surface, points: np.ndarray) -> np.ndarray:

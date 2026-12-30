@@ -35,6 +35,8 @@ export async function savePicture(
 ) {
   const canvas = deck?.getCanvas()
   if (!deck || !canvas) throw new Error('The plot is still being drawn. Try again in a moment')
+  // The drawing takes up changes on the next frame, and the key already has them.
+  for (let i = 0; i < 2; i++) await new Promise((next) => { requestAnimationFrame(next) })
   // Browsers clear the drawing after showing it, so draw it again just before copying.
   deck.redraw('Saving a picture')
   const ratio = canvas.width / canvas.clientWidth
@@ -62,18 +64,32 @@ export async function savePicture(
   await saveCanvas(name, kind, whole)
 }
 
+/** Split text into lines no wider than `limit`, unless one word is. */
+function wrapped(text: string, limit: number, wide: (text: string) => number): string[] {
+  const lines = ['']
+  for (const word of text.split(' ')) {
+    const longer = lines.at(-1) ? `${lines.at(-1)} ${word}` : word
+    if (lines.at(-1) && wide(longer) > limit) lines.push(word)
+    else lines[lines.length - 1] = longer
+  }
+  return lines
+}
+
 function drawKey(context: CanvasRenderingContext2D, key: Key, width: number, height: number, dark: boolean) {
   if (!key.bar && !key.items.length) return
   context.font = '12px sans-serif'
   context.textBaseline = 'middle'
   const wide = (text: string) => context.measureText(text).width
-  const room = Math.floor((height - 60) / 17)
+  const lines = key.bar ? wrapped(key.bar.title, 170, wide) : []
+  const bar = key.bar ? 142 + 16 * lines.length : 0
+  const room = Math.max(1, Math.floor((height - 60 - bar) / 17))
   const items = key.items.length > room
     ? [...key.items.slice(0, room - 1), { name: `and ${key.items.length - room + 1} more`, colour: '' }] : key.items
-  const across = 16 + (key.bar
-    ? Math.max(wide(key.bar.title), 22 + Math.max(wide(key.bar.low), wide(key.bar.high)))
-    : 16 + Math.max(...items.map((i) => wide(i.name))))
-  const down = 12 + (key.bar ? 154 : 17 * items.length)
+  const across = 16 + Math.max(
+    ...lines.map(wide), ...(key.bar ? [22 + wide(key.bar.low), 22 + wide(key.bar.high)] : []),
+    ...items.map((i) => 16 + wide(i.name)),
+  )
+  const down = 12 + bar + 17 * items.length
   const [left, top] = [width - across - 18, 18]
   context.fillStyle = dark ? '#0c0c0fcc' : '#ffffffd9'
   context.fillRect(left, top, across, down)
@@ -86,11 +102,10 @@ function drawKey(context: CanvasRenderingContext2D, key: Key, width: number, hei
     context.fillStyle = ink
     context.fillText(key.bar.high, left + 28, top + 12)
     context.fillText(key.bar.low, left + 28, top + 130)
-    context.fillText(key.bar.title, left + 8, top + 150)
-    return
+    lines.forEach((line, i) => context.fillText(line, left + 8, top + 150 + 16 * i))
   }
   items.forEach(({ name, colour }, i) => {
-    const y = top + 14 + 17 * i
+    const y = top + bar + 14 + 17 * i
     if (colour) {
       context.fillStyle = colour
       context.beginPath()

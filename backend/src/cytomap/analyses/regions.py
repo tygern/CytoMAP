@@ -20,11 +20,18 @@ from cytomap.analyses.base import (
     analysis,
 )
 from cytomap.analyses.common import (
+    ASSIGNED,
+    COVERAGE,
+    FOLD_NOTE,
     Layout,
     NormalisePer,
     OrderedText,
     Regions,
     Scale,
+    average_regions,
+    can_log,
+    coverage,
+    coverage_note,
     features,
     find_regions,
     log,
@@ -71,21 +78,24 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
         options.normalise_per,
     )
     labels = np.concatenate(found.labels)
-    standardised = options.counts == Normalisation.STANDARDISED
-    logged = options.scale == "Log" and not standardised
+    result = Result(notes=found.notes)
+    # Only the settings that something was chosen for describe what is drawn.
+    kinds = [str(options.counts)] * bool(options.cell_types)
+    kinds += [str(options.intensities)] * bool(options.channels)
+    logged = options.scale == "Log" and can_log(kinds, result.notes)
+    if logged and (below := int((data.values < 0).sum())):
+        result.notes.append(f"{below:,} values below 0 are blank, because they have no logarithm")
     values = log(data.values) if logged else data.values
     groups = [(s.name, data.sample_of_row == i) for i, s in enumerate(found.samples)]
     if options.layout == "All samples together":
         groups = [("All samples", np.ones(len(values), dtype=np.bool_))]
 
-    result = Result(notes=found.notes)
-    if standardised and options.scale == "Log":
-        result.notes.append("Standardised values can be negative, so the log scale was not used")
     order = order_numbers(options.region_order, range(1, found.model.n_clusters + 1))
     listed = order_numbers(options.row_order, range(1, len(data.names) + 1))
     down = [i - 1 for i in listed]
     values, names = values[:, down], [data.names[i] for i in down]
-    label = f"log({options.counts})" if logged else str(options.counts)
+    label = " or ".join(dict.fromkeys(kinds))
+    label = f"log({label})" if logged else label
     for name, rows in groups:
         blocks = [np.flatnonzero(rows & (labels == region)) for region in order]
         blocks = [block for block in blocks if len(block)]
@@ -107,7 +117,7 @@ def heatmap(context: Context, options: HeatmapOptions) -> Result:
 def _strip_heatmap(
     title: str, values: np.ndarray, labels: np.ndarray, names: list[str], found: Regions, label: str
 ) -> Figure:
-    centred = label == Normalisation.STANDARDISED
+    centred = Normalisation.STANDARDISED in label
     limits = None
     if label.startswith("log("):
         finite = values[np.isfinite(values)]
@@ -171,7 +181,7 @@ def interactions(context: Context, options: InteractionOptions) -> Result:
         context.progress(number / len(found.samples), f"Comparing regions in {sample.name}")
         if not isinstance(table, Neighbourhoods):
             raise ValueError("Region interactions need a model made from neighbourhoods")
-        shares = border_shares(table, labels, ids)
+        shares, alone = border_shares(table, labels, ids)
         percent = 100 * shares
         result.figures.append(
             plots.heatmap(
@@ -188,22 +198,41 @@ def interactions(context: Context, options: InteractionOptions) -> Result:
         result.figures.append(
             _network(sample.name, shares, sizes, names, colours, options.threshold)
         )
+        if alone.any():
+            result.notes.append(
+                f"{sample.name}: left out {alone.sum():,} of {sizes.sum():,} neighbourhoods with "
+                f"no other in a region within {table.radius:g}"
+            )
         result.tables.append(
             plots.matrix_table(f"{sample.name} (%)", percent, names, names, "Neighbour")
         )
+        rows = [
+            [name, int(size), int(size - lone), int(lone)]
+            for name, size, lone in zip(names, sizes, alone, strict=True)
+        ]
+        heading = ["Region", "Neighbourhoods", "Used, with others nearby", "Isolated, left out"]
+        result.tables.append(DataTable(f"{sample.name}: neighbourhoods used", heading, rows))
     return result
 
 
-def border_shares(table: Neighbourhoods, labels: np.ndarray, ids: list[int]) -> np.ndarray:
-    """Column = region, row = neighbour: average share of each region's nearby neighbourhoods."""
+def border_shares(
+    table: Neighbourhoods, labels: np.ndarray, ids: list[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average share of each region's nearby neighbourhoods that are in each region.
+
+    Columns are regions and rows are their neighbours. Neighbourhoods with no others nearby have no
+    surroundings to share out, so they are left out and counted for each region.
+    """
     index = np.full(int(max(labels.max(initial=0), max(ids))) + 1, -1)
     index[ids] = range(len(ids))
     region = index[labels]
     used = region >= 0
-    points, region = table.positions()[used], region[used]
+    # Whole-depth columns are all at one arbitrary depth, so only X and Y say how close they are.
+    points, region = table.positions()[used, : table.dimensions], region[used]
     tree = cKDTree(points)
     reach = table.radius * (1 + 1e-9)
     totals = np.zeros((len(ids), len(ids)))
+    alone = np.zeros(len(points), dtype=np.bool_)
     for start in range(0, len(points), 2000):
         rows = slice(start, start + 2000)
         pairs = cKDTree(points[rows]).sparse_distance_matrix(tree, reach, output_type="ndarray")
@@ -213,8 +242,11 @@ def border_shares(table: Neighbourhoods, labels: np.ndarray, ids: list[int]) -> 
         n = len(points[rows])
         near = np.bincount(i * len(ids) + region[j], minlength=n * len(ids)).reshape(n, -1)
         share = near / np.maximum(near.sum(axis=1, keepdims=True), 1)
+        alone[rows] = near.sum(axis=1) == 0
         np.add.at(totals.T, region[rows], share)
-    return totals / np.maximum(np.bincount(region, minlength=len(ids)), 1)
+    supported = np.bincount(region[~alone], minlength=len(ids))
+    shares = totals / np.where(supported == 0, np.nan, supported)
+    return shares, np.bincount(region[alone], minlength=len(ids))
 
 
 def _network(
@@ -226,7 +258,8 @@ def _network(
     threshold: float,
 ) -> Figure:
     # A border is shared, so use the larger of the two directions.
-    links = np.maximum(shares, shares.T)
+    known = np.nan_to_num(shares)
+    links = np.maximum(known, known.T)
     np.fill_diagonal(links, 0)
     links[links < threshold / 100] = 0
     place = _spring_layout(links)
@@ -312,23 +345,20 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
         context,
     )
     result = Result(notes=found.notes)
-    means = np.full((len(found.samples), len(data.names), n), np.nan)
     share = np.full((len(found.samples), n), np.nan)
     for s, labels in enumerate(found.labels):
-        values = data.values[data.sample_of_row == s]
-        for region in range(n):
-            rows = labels == region + 1
-            if labels.any():
-                share[s, region] = 100 * rows.sum() / (labels > 0).sum()
-            if rows.any():
-                # Averages leave out neighbourhoods without cells, which have no value.
-                means[s, :, region] = _nanmean(values[rows], 0)
-    region_mean = _nanmean(means, 0)
-    # Samples and regions count equally, however large they are.
-    overall = _nanmean(_nanmean(means, 2), 0)[:, None]
+        if labels.any():
+            inside = np.bincount(labels, minlength=n + 1)[1 : n + 1]
+            share[s] = 100 * inside / inside.sum()
+    averages = average_regions(
+        [data.values[data.sample_of_row == s] for s in range(len(found.samples))], found.labels, n
+    )
+    means, region_mean, fold = averages.each, averages.region, averages.fold
+    overall = averages.overall[:, None]
+    if options.fold_change:
+        result.notes.append(FOLD_NOTE)
     highest = np.where(np.isfinite(means), means, -np.inf).max(axis=(0, 2))[:, None]
     highest = np.where(np.isfinite(highest), highest, np.nan)
-    fold = region_mean / np.where(overall == 0, np.nan, overall)
 
     row_name = "cell" if model.data == "cells" else "neighbourhood"
     along = list(range(len(data.names)))
@@ -377,7 +407,7 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
             for s, sample in enumerate(found.samples)
         ]
         result.figures.append(
-            plots.figure("Region prevalence", traces, plots.ticks(model.names), "% of rows")
+            plots.figure("Region prevalence", traces, plots.ticks(model.names), ASSIGNED)
         )
         result.figures.append(
             plots.figure(
@@ -393,15 +423,21 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
                     for r in range(n)
                 ],
                 "",
-                "% of rows",
+                ASSIGNED,
                 barmode="stack",
             )
         )
         result.tables.append(
-            plots.matrix_table(
-                "Prevalence (%)", share, model.names, [s.name for s in found.samples], "Sample"
+            DataTable(
+                f"Prevalence ({ASSIGNED})",
+                ["Sample", *model.names, *COVERAGE],
+                [
+                    [sample.name, *own.tolist(), *rows]
+                    for sample, own, rows in zip(found.samples, share, coverage(found), strict=True)
+                ],
             )
         )
+        result.notes.append(coverage_note(found))
     result.tables.append(
         DataTable(
             "Mean of each region in each sample",
@@ -414,8 +450,3 @@ def statistics(context: Context, options: StatisticsOptions) -> Result:
         )
     )
     return result
-
-
-def _nanmean(values: np.ndarray, axis: int) -> np.ndarray:
-    known = np.isfinite(values).sum(axis=axis)
-    return np.where(known, np.nansum(values, axis=axis) / np.maximum(known, 1), np.nan)

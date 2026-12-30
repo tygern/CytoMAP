@@ -38,7 +38,7 @@ def test_points_are_arrow_float32(signed_in: TestClient) -> None:
         "/api/samples/0/points", json={"columns": [{"name": "X"}, {"name": "Y"}]}
     )
     table = pa.ipc.open_stream(response.content).read_all()
-    assert table.schema.types == [pa.float32(), pa.float32()]
+    assert table.schema.types == [pa.float32(), pa.float32(), pa.uint32()]
     assert table["c0"].to_pylist() == [1, 5, 20]
 
 

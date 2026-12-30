@@ -1,9 +1,9 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
   addProject, ApiError, cancelJob, describeError, fetchJob, fetchProject, importFlowJo, inspectCsv, listAnalyses,
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
-import { AnalysisForm, forgetSamples } from './AnalysisForm'
+import { AnalysisForm, forgetSamples, type Values } from './AnalysisForm'
 import { Explorer } from './Explorer'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
@@ -30,7 +30,7 @@ const HELP = {
 const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '') || '/'
 const fileName = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.cytomap$/, '')
 
-interface Tab { id: number; kind: 'plot' | 'form' | 'job'; title: string; analysis?: Analysis; job?: Job }
+interface Tab { id: number; kind: 'plot' | 'form' | 'job'; title: string; analysis?: Analysis; job?: Job; values?: Values }
 let nextTab = 1
 const newPlot = (): Tab => ({ id: nextTab, kind: 'plot', title: `Plot ${nextTab++}` })
 
@@ -42,18 +42,26 @@ export default function App() {
   const [browsing, setBrowsing] = useState<'open' | 'save' | null>(null)
   /** A workspace that could replace this one or be added to it. */
   const [choosing, setChoosing] = useState<FileEntry | null>(null)
-  /** Kept apart from the tabs, so that closing one loses nothing. */
-  const [running, setRunning] = useState<number | null>(null)
+  /** Analyses whose end has not been heard of. One runs at a time, but news of the last may still be on its way.
+   * Kept apart from the tabs, so that closing one loses nothing. */
+  const [unfinished, setUnfinished] = useState<number[]>([])
+  const watched = useRef(new Set<number>())
   const look = useLook()
   const [managing, setManaging] = useState(false)
   const [inspection, setInspection] = useState<CsvInspection | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notes, setNotes] = useState<string[]>([])
 
+  const follow = (id: number) => {
+    if (!watched.current.has(id)) setUnfinished((all) => (all.includes(id) ? all : [...all, id]))
+  }
+  /** Answers can arrive out of order, so never go back to an older one. */
+  const hear = (next: Project) => setProject((now) => (now && next.revision < now.revision ? now : next))
+
   /** Opening or changing the workspace may bring notes, which stay until they are dismissed. */
   const update = (next: Project) => {
-    setProject(next)
-    if (next.job) setRunning(next.job.id)
+    hear(next)
+    if (next.job) follow(next.job.id)
     if (next.warnings.length) setNotes(next.warnings)
   }
 
@@ -74,37 +82,39 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (running === null) return
-    let current = true
-    let timer = 0
-    const check = async () => {
-      try {
-        const job = await fetchJob(running)
-        // Get the new samples first, so that the result never refers to something unknown.
-        if (job.status !== 'running') {
-          const next = await fetchProject()
-          if (current) setProject(next)
+    for (const id of unfinished) {
+      if (watched.current.has(id)) continue
+      watched.current.add(id)
+      const show = (job: Job) => setTabs((all) => all.map((t) => (t.job?.id === id ? { ...t, job } : t)))
+      const finish = () => setUnfinished((all) => all.filter((other) => other !== id))
+      const check = async () => {
+        try {
+          const job = await fetchJob(id)
+          // Get the new samples first, so that the result never refers to something unknown.
+          if (job.status !== 'running') hear(await fetchProject())
+          show(job)
+          if (job.status !== 'running') finish()
+          else setTimeout(() => void check(), 300)
+        } catch (reason) {
+          if (reason instanceof ApiError && reason.status === 404) {
+            setTabs((all) => all.map((t) => (t.job?.id === id ? { ...t, job: { ...t.job, status: 'failed', message: reason.message } } : t)))
+            finish()
+            return
+          }
+          setError(describeError(reason))
+          setTimeout(() => void check(), 2000)
         }
-        if (!current) return
-        setTabs((all) => all.map((t) => (t.job?.id === running ? { ...t, job } : t)))
-        if (job.status !== 'running') setRunning(null)
-        else timer = window.setTimeout(() => void check(), 300)
-      } catch (reason) {
-        if (!current) return
-        setError(describeError(reason))
-        timer = window.setTimeout(() => void check(), 2000)
       }
+      void check()
     }
-    void check()
-    return () => { current = false; clearTimeout(timer) }
-  }, [running])
+  }, [unfinished])
 
   useEffect(() => {
-    if (!project?.unsaved && running === null) return
+    if (!project?.unsaved && !unfinished.length) return
     const warn = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [project?.unsaved, running])
+  }, [project?.unsaved, unfinished.length])
 
   const add = (tab: Tab) => { setTabs((all) => [...all, tab]); setActive(tab.id) }
   const close = (id: number) => {
@@ -154,7 +164,7 @@ export default function App() {
   }
 
   const save = async (folder: string, name: string, overwrite: boolean) => {
-    update(await saveProject({ folder, name, overwrite }))
+    update(await saveProject({ folder, name, overwrite, revision: project!.revision }))
     setBrowsing(null)
   }
 
@@ -243,11 +253,11 @@ export default function App() {
                 {tab.kind === 'plot' && <Explorer project={project} onProject={update} onError={setError} showing={tab.id === active} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
-                    analysis={tab.analysis!} project={project}
-                    onStarted={(job) => {
-                      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job } : t)))
+                    analysis={tab.analysis!} project={project} initial={tab.values}
+                    onStarted={(job, values) => {
+                      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'job', job, values } : t)))
                       setProject((now) => now && { ...now, job })
-                      setRunning(job.id)
+                      follow(job.id)
                     }}
                   />
                 )}
@@ -258,7 +268,7 @@ export default function App() {
                         className="again"
                         onClick={() => setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, kind: 'form', analysis: analysisOf(tab) } : t)))}
                       >
-                        Change settings
+                        {tab.values ? 'Change settings' : 'Run again…'}
                       </button>
                     )}
                     <Suspense fallback={<p className="loading">Loading…</p>}><JobView job={tab.job!} /></Suspense>

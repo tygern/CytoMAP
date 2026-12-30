@@ -10,41 +10,56 @@ export interface ImageLayer {
 }
 
 /** Choose a microscope image to show behind the cells, and how its channels look. */
-export function ImagePanel({ layer, onChange, onError }: {
-  layer: ImageLayer | null
+export function ImagePanel({ onChange, onWaiting }: {
   onChange: (layer: ImageLayer | null) => void
-  onError: (message: string | null) => void
+  /** Whether a different picture is on its way. */
+  onWaiting: (waiting: boolean) => void
 }) {
   const [path, setPath] = useState<string | null>(null)
   const [browsing, setBrowsing] = useState(false)
   const [channels, setChannels] = useState<(ImageDetails['channels'][number] & { shown: boolean })[]>([])
   const [extent, setExtent] = useState<ImageLayer['extent']>([0, 0, 1, 1])
   const [opacity, setOpacity] = useState(1)
-  const [url, setUrl] = useState<string | null>(null)
+  /** The last picture that arrived, and which file it is of. */
+  const [made, setMade] = useState<{ url: string; path: string; request: string } | null>(null)
+  const [failure, setFailure] = useState<{ request: string; message: string } | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
   const shown = channels.flatMap((c, index) =>
     (c.shown ? [{ index, colour: c.colour, low: c.low, high: c.high }] : []))
   const request = JSON.stringify([path, shown])
   useEffect(() => {
     if (!path || !shown.length) {
-      setUrl(null)
+      setMade(null)
       return
     }
+    setFailure(null)
     let current = true
     // Wait until the settings stop changing, since large images take a moment.
     const timer = setTimeout(() => {
       fetchImage({ path, channels: shown }).then(
-        (made) => (current ? setUrl(made) : URL.revokeObjectURL(made)),
-        (reason) => current && onError(describeError(reason)),
+        (url) => (current ? setMade({ url, path, request }) : URL.revokeObjectURL(url)),
+        (reason) => {
+          if (!current) return
+          // The old picture no longer matches the settings beside it.
+          setMade(null)
+          setFailure({ request, message: describeError(reason) })
+        },
       )
     }, 300)
     return () => { current = false; clearTimeout(timer) }
-  }, [request]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [request, attempt]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const url = made?.url
   useEffect(() => () => { if (url) URL.revokeObjectURL(url) }, [url])
+  // Another file has its own size, so never stretch the last one to fit it.
+  const ours = made !== null && made.path === path
   useEffect(() => {
-    onChange(url ? { url, extent, opacity } : null)
-  }, [url, extent, opacity]) // eslint-disable-line react-hooks/exhaustive-deps
+    onChange(ours ? { url: made.url, extent, opacity } : null)
+  }, [ours, made, extent, opacity]) // eslint-disable-line react-hooks/exhaustive-deps
+  const failed = failure?.request === request ? failure.message : null
+  const waiting = path !== null && shown.length > 0 && made?.request !== request && !failed
+  useEffect(() => { onWaiting(waiting) }, [waiting]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div>
@@ -52,7 +67,12 @@ export function ImagePanel({ layer, onChange, onError }: {
         <button onClick={() => setBrowsing(true)}>{path ? 'Change…' : 'Choose an image…'}</button>
         {path && <button onClick={() => { setPath(null); setChannels([]) }}>Remove</button>}
       </div>
-      {path && !layer && shown.length > 0 && <p className="hint">Preparing the image…</p>}
+      {waiting && <p className="hint">Preparing the image…</p>}
+      {failed && (
+        <p role="alert">
+          The image cannot be shown. {failed} <button onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+        </p>
+      )}
       {channels.map((channel, i) => {
         const change = (next: Partial<typeof channel>) =>
           setChannels((all) => all.map((c, j) => (j === i ? { ...c, ...next } : c)))

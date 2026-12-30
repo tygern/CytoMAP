@@ -937,6 +937,8 @@ export interface components {
              * @default false
              */
             overwrite: boolean;
+            /** Revision */
+            revision?: number | null;
         };
         /** ScanInfo */
         ScanInfo: {

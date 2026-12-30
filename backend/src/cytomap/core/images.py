@@ -138,8 +138,28 @@ def _range(pixels: np.ndarray) -> tuple[float, float]:
 
 
 def _shrink(pixels: np.ndarray, largest: int) -> np.ndarray:
-    every = max(1, -(-max(pixels.shape[:2]) // largest))
-    return pixels[::every, ::every]
+    return _averaged(pixels, max(1, -(-max(pixels.shape[:2]) // largest)))
+
+
+def _averaged(pixels: np.ndarray, every: int) -> np.ndarray:
+    """Average squares of ``every`` pixels, so that small bright spots fade but never vanish."""
+    if every == 1:
+        return pixels.astype(np.float32)
+
+    def added(values: np.ndarray) -> np.ndarray:
+        for axis in (0, 1):
+            starts = np.arange(0, values.shape[axis], every)
+            values = np.add.reduceat(values, starts, axis=axis, dtype=np.float32)
+        return values
+
+    if pixels.dtype.kind == "f":
+        known = np.isfinite(pixels)
+        if not known.all():
+            total, count = added(np.where(known, pixels, 0)), added(known)
+            return np.where(count > 0, total / np.maximum(count, 1), np.nan).astype(np.float32)
+    high, wide = (np.diff([*range(0, n, every), n]) for n in pixels.shape[:2])
+    area = np.outer(high, wide).reshape(len(high), len(wide), *[1] * (pixels.ndim - 2))
+    return added(pixels) / area.astype(np.float32)
 
 
 def _picture(path: Path) -> Image.Image:
@@ -247,7 +267,7 @@ def _tiff_channel(tiff: tifffile.TiffFile, number: int, largest: int) -> np.ndar
             pixels = pixels.sum(axis=axes.index("Z"), dtype=np.float32)
             axes.remove("Z")
         pixels = pixels if axes == ["Y", "X"] else pixels.T
-        return pixels[::every, ::every].astype(np.float32)
+        return _averaged(pixels, every)
     # Reading one page at a time needs far less memory for large images.
     total: np.ndarray | None = None
     for i, place in enumerate(np.ndindex(*lead)):
@@ -257,7 +277,7 @@ def _tiff_channel(tiff: tifffile.TiffFile, number: int, largest: int) -> np.ndar
         page = level.pages[i]
         if page is None:
             continue
-        part = _page(tiff, page)[tuple(chosen[len(lead) :])][::every, ::every].astype(np.float32)
+        part = _averaged(_page(tiff, page)[tuple(chosen[len(lead) :])], every)
         total = part if total is None else total + part
     if total is None:
         raise ValueError("The image has no such channel")
@@ -353,7 +373,7 @@ def _flatten(file: h5py.File, number: int, largest: int) -> np.ndarray:
     every = max(1, -(-max(size) // largest))
     total = np.zeros((-(-size[0] // every), -(-size[1] // every)), dtype=np.float32)
     for depth in range(data.shape[0]):
-        total += data[depth, : size[0], : size[1]][::every, ::every]
+        total += _averaged(data[depth, : size[0], : size[1]], every)
     return total
 
 

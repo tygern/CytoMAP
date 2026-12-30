@@ -18,7 +18,7 @@ from cytomap.project import Project
 def example() -> Sample:
     return Sample(
         name="Tissue é/1",
-        channels={"X": np.array([1.0, np.nan]), "c0": np.array([0.1, 2])},
+        channels={a: np.array([1.0, np.nan]) for a in "XYZ"} | {"c0": np.array([0.1, 2])},
         gates={("T",): np.array([True, False]), ("T", "Ki67+"): np.array([False, False])},
         group=2,
         annotation=1.5,
@@ -27,11 +27,13 @@ def example() -> Sample:
 
 def test_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "a.cytomap"
-    workspace.save(path, [example(), Sample(name="Empty", channels={"X": np.array([])})])
+    workspace.save(
+        path, [example(), Sample(name="Empty", channels={a: np.array([]) for a in "XYZ"})]
+    )
     loaded, empty = workspace.load(path).samples
     original = example()
     assert (loaded.name, loaded.group, loaded.annotation) == ("Tissue é/1", 2, 1.5)
-    assert list(loaded.channels) == ["X", "c0"]
+    assert list(loaded.channels) == ["X", "Y", "Z", "c0"]
     for name, values in original.channels.items():
         np.testing.assert_array_equal(loaded.channels[name], values)
     for gate, members in original.gates.items():

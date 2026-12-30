@@ -31,10 +31,10 @@ from cytomap.api.models import (
 from cytomap.api.plotting import plotting_routes
 from cytomap.core.sample import GatePath, Neighbourhoods, Sample
 from cytomap.io import csv_import, flowjo
-from cytomap.io.problems import explain
+from cytomap.io.problems import RESERVED, explain
 from cytomap.io.workspace import SUFFIX
 from cytomap.jobs import Busy, Jobs
-from cytomap.project import Project
+from cytomap.project import Conflict, Project
 
 COOKIE = "cytomap_session"
 
@@ -82,8 +82,18 @@ def create_app(
     def busy(_: Request, error: Busy) -> Response:
         return JSONResponse({"detail": str(error)}, 409)
 
+    @app.exception_handler(Conflict)
+    def conflict(_: Request, error: Conflict) -> Response:
+        """``can_replace`` tells the interface whether to offer to send ``overwrite``."""
+        return JSONResponse({"detail": str(error), "can_replace": error.can_replace}, 409)
+
     def find(sample_id: int) -> Sample:
         if (sample := project.samples.get(sample_id)) is None:
+            raise HTTPException(404, "That sample is no longer open")
+        return sample
+
+    def view(sample_id: int) -> Sample:
+        if (sample := project.view(sample_id)) is None:
             raise HTTPException(404, "That sample is no longer open")
         return sample
 
@@ -140,10 +150,10 @@ def create_app(
         name = request.name.strip().removesuffix(SUFFIX)
         if not name or name.startswith(".") or any(c in name for c in '/\\:*?"<>|'):
             raise ValueError('Choose a file name without / \\ : * ? " < > |')
+        if RESERVED.match(name):
+            raise ValueError(f"Windows keeps the name {name} for itself. Choose another")
         path = Path(request.folder) / f"{name}{SUFFIX}"
-        if path.exists() and path != project.path and not request.overwrite:
-            raise HTTPException(409, f"{path.name} already exists")
-        jobs.exclusively(lambda: project.save(path))
+        jobs.exclusively(lambda: project.save(path, request.overwrite, request.revision))
         return describe()
 
     @app.post("/api/import/csv/inspect")
@@ -202,7 +212,8 @@ def create_app(
 
     app.include_router(analysis_routes(project, jobs, describe))
     app.include_router(editing_routes(project, jobs, find, describe))
-    app.include_router(plotting_routes(jobs, find))
+    # Plots are drawn from copies, so they wait for each other but never for an analysis.
+    app.include_router(plotting_routes(Jobs(patience=-1), view))
 
     if static_dir is not None:
         app.mount("/", StaticFiles(directory=static_dir, html=True))
@@ -210,7 +221,11 @@ def create_app(
 
 
 def cookie_name(request: Request) -> str:
-    """Browsers share cookies between ports, so each running copy of CytoMAP needs its own name."""
+    """Browsers share cookies between ports, so each running copy of CytoMAP needs its own name.
+
+    Another program serving pages from this computer would be sent the cookie too, if the person
+    opened one of them in the same browser. Such a program can usually read their files anyway.
+    """
     return f"{COOKIE}_{request.url.port or 80}"
 
 

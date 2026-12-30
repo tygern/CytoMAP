@@ -51,6 +51,14 @@ _AS_COUNTS = {
 }
 
 
+Scaling = dict[str, list[list[float]]]
+
+
+_TOGETHER = (Normalisation.MAXIMUM, Normalisation.FOLD_CHANGE, Normalisation.STANDARDISED)
+"""These compare each row with all of the others."""
+_NEED_TOTALS = (Normalisation.RAW, Normalisation.DENSITY, Normalisation.CORRECTED_DENSITY)
+
+
 @dataclass
 class Prepared:
     values: Floats
@@ -62,6 +70,8 @@ class Prepared:
     """Cell types with everything they are inside, such as "T/Active"."""
     missing: list[tuple[str, str]] = field(default_factory=list)
     """Samples without one of the cell types, if that was allowed."""
+    scaling: Scaling | None = None
+    """What was subtracted from and divided into the values, if all samples shared it."""
 
     def find(self, name: str) -> int:
         """The column for a short or full name."""
@@ -92,11 +102,15 @@ def prepare(
     allow_missing: bool = False,
     rows: Sequence[NDArray[np.bool_]] | None = None,
     progress: Progress = silent,
+    scaling: Scaling | None = None,
 ) -> Prepared:
     """Gates and channels map to the weight each is multiplied by after normalising.
 
     With ``allow_missing``, a cell type that only some samples have counts as no cells in the
     others. ``rows`` chooses the rows to use in each sample, instead of ``drop_empty``.
+    That leaves out neighbourhoods with none of the chosen cell types and nothing measured in the
+    channels, and cells of other types. A value of 0 is still a measurement.
+    ``scaling`` repeats how the samples were normalised together an earlier time.
     """
     if not samples:
         raise ValueError("Choose at least one sample")
@@ -107,6 +121,7 @@ def prepare(
         as_counts = Normalisation.RAW  # The averages are worked out below.
     needs_size = Normalisation.CORRECTED_DENSITY in (counts, as_counts) and data != "cells"
 
+    gate_names = ["/".join(gate) for gate in gates]
     gate_parts, channel_parts, info_parts, rows_kept = [], [], [], []
     crowding: list[Floats] = []
     missing: list[tuple[str, str]] = []
@@ -122,25 +137,33 @@ def prepare(
             missing += [(sample.name, "/".join(g)) for g in absent]
             counted = {**counted, **{g: np.zeros(len(table)) for g in absent}}
         gate_values = _columns(sample, counted, list(gates), "cell type", len(table))
-        columns = {name: table.column(name) for name in table.column_names() if name in channels}
+        read = table.column
+        if isinstance(table, Neighbourhoods):
+            # MATLAB's slow scan normalised averages, so do the same unless a total is needed.
+            summed = not table.averaged or as_counts in _NEED_TOTALS
+            average = intensities == IntensityNormalisation.AVERAGE or not summed
+            read = table.average if average else table.total
+        columns = {name: read(name) for name in table.column_names() if name in channels}
         channel_values = _columns(sample, columns, list(channels), "channel", len(table))
         keep = np.ones(len(table), dtype=np.bool_)
         if rows is not None:
             keep = rows[number]
         elif drop_empty:
-            keep = np.any(gate_values != 0, axis=1)
-            if not (gates and data == "cells"):
-                keep |= np.any(channel_values != 0, axis=1)
-        if isinstance(table, Neighbourhoods) and intensities == IntensityNormalisation.AVERAGE:
-            columns = {name: table.average(name) for name in columns}
-            channel_values = _columns(sample, columns, list(channels), "channel", len(table))
+            if gates:
+                keep = np.any(gate_values != 0, axis=1)
+            if channels and data != "cells":
+                measured = np.isfinite(channel_values).any(axis=1)
+                keep = keep | measured if gates else measured
         info = _size_info(sample, table, needs_size, progress)[keep]
         gate_values, channel_values = gate_values[keep], channel_values[keep]
         crowding.append(_crowding(info[:, 0]))
         if per_sample:
-            gate_values = normalise(gate_values, info, counts, binary_above)
-            # Marker intensities have no natural "present", so more than 1 always means above 1.
-            channel_values = normalise(channel_values, info, as_counts, 1)
+            try:
+                gate_values = normalise(gate_values, info, counts, binary_above, gate_names)
+                # Marker intensities have no natural "present", so more than 1 means above 1.
+                channel_values = normalise(channel_values, info, as_counts, 1, list(channels))
+            except ValueError as error:
+                raise ValueError(f"{sample.name}: {error}") from None
         gate_parts.append(gate_values)
         channel_parts.append(channel_values)
         info_parts.append(info)
@@ -148,18 +171,28 @@ def prepare(
 
     gate_values, channel_values = np.concatenate(gate_parts), np.concatenate(channel_parts)
     info = np.concatenate(info_parts)
-    if not per_sample:
-        gate_values = normalise(gate_values, info, counts, binary_above)
-        channel_values = normalise(channel_values, info, as_counts, 1)
+    if not per_sample and len(gate_values):
+        if scaling is None:
+            scaling = {
+                "cell types": _fit(gate_values, counts, gate_names),
+                "channels": _fit(channel_values, as_counts, list(channels)),
+                "most cells": [[float(max(info[:, 0].max(initial=0), 1))]],
+            }
+        gate_values = normalise(
+            gate_values, info, counts, binary_above, fitted=scaling["cell types"]
+        )
+        channel_values = normalise(channel_values, info, as_counts, 1, fitted=scaling["channels"])
     if not len(gate_values):
         raise ValueError("There is nothing to analyse: every row is empty")
 
-    full = ["/".join(gate) for gate in gates]
+    full = list(gate_names)
     names = _short_names(list(gates), list(channels))
     weights = list(gates.values())
     parts = [gate_values * weights]
     if counts == Normalisation.COMPOSITION_AND_DENSITY and gates:
-        together = np.concatenate(crowding) if per_sample else _crowding(info[:, 0])
+        together = np.concatenate(crowding)
+        if scaling is not None and not per_sample:
+            together = 0.5 * info[:, 0] / scaling["most cells"][0][0]
         parts.append(together[:, None])
         names.append(CELL_COUNT)
         full.append(CELL_COUNT)
@@ -171,28 +204,35 @@ def prepare(
         row_in_sample=np.concatenate(rows_kept),
         full_names=full + list(channels),
         missing=missing,
+        scaling=None if per_sample else scaling,
     )
 
 
-def normalise(values: Floats, info: Floats, how: Normalisation, binary_above: float = 0) -> Floats:
-    """``info`` has the number of cells, size and size inside the tissue for each row."""
+def needs_scaling(counts: Normalisation, intensities: IntensityNormalisation) -> bool:
+    """Whether normalising depends on which rows are normalised together."""
+    together = (*_TOGETHER, Normalisation.COMPOSITION_AND_DENSITY)
+    return counts in together or _AS_COUNTS[intensities] in together
+
+
+def normalise(
+    values: Floats,
+    info: Floats,
+    how: Normalisation,
+    binary_above: float = 0,
+    names: Sequence[str] = (),
+    fitted: list[list[float]] | None = None,
+) -> Floats:
+    """``info`` has the number of cells, size and size inside the tissue for each row.
+
+    ``fitted`` is what to subtract and divide by, if not to be worked out from these values.
+    """
     if not values.size:
         return values
     size, inside = (np.where(column == 0, 1, column)[:, None] for column in info.T[1:])
-    with warnings.catch_warnings():
-        # A column without any values stays blank.
-        warnings.filterwarnings("ignore", "All-NaN|Mean of empty|Degrees of freedom")
-        return _normalise(values, info[:, :1], size, inside, how, binary_above)
-
-
-def _normalise(
-    values: Floats,
-    cells: Floats,
-    size: Floats,
-    inside: Floats,
-    how: Normalisation,
-    binary_above: float,
-) -> Floats:
+    cells = info[:, :1]
+    if how in _TOGETHER:
+        subtract, divide = np.array(_fit(values, how, names) if fitted is None else fitted)
+        return np.asarray((values - subtract) / divide)
     match how:
         case Normalisation.RAW:
             return values
@@ -203,20 +243,34 @@ def _normalise(
         case Normalisation.COMPOSITION | Normalisation.COMPOSITION_AND_DENSITY:
             # Somewhere without cells is not made of anything, which differs from being 0%.
             return values / np.where(cells == 0, np.nan, cells)
-        case Normalisation.MAXIMUM:
-            return values / _nonzero(np.nanmax(values, axis=0))
-        case Normalisation.FOLD_CHANGE:
-            return values / _nonzero(np.nanmean(values, axis=0))
-        case Normalisation.STANDARDISED:
-            centred = values - np.nanmean(values, axis=0)
-            if len(values) == 1:
-                return centred
-            # Rounding can leave a column that is the same everywhere with a tiny spread.
-            same = unvarying(values)
-            spread = np.where(same, 1, np.nanstd(values, axis=0, ddof=1))
-            return np.asarray(np.where(same & np.isfinite(values), 0, centred / spread))
-        case Normalisation.BINARY:
+        case _:
             return np.where(np.isnan(values), np.nan, values > binary_above)
+
+
+def _fit(values: Floats, how: Normalisation, names: Sequence[str] = ()) -> list[list[float]]:
+    """What to subtract from each column, and then divide it by. Infinity makes it all 0."""
+    n = values.shape[1]
+    if how not in _TOGETHER or not values.size:
+        return [[0.0] * n, [1.0] * n]
+    with warnings.catch_warnings():
+        # A column without any values stays blank.
+        warnings.filterwarnings("ignore", "All-NaN|Mean of empty|Degrees of freedom")
+        if how == Normalisation.STANDARDISED:
+            # Rounding can leave a column that is the same everywhere with a tiny spread.
+            same = unvarying(values) | (np.isfinite(values).sum(axis=0) == 1)
+            spread = np.where(same, np.inf, np.nanstd(values, axis=0, ddof=1))
+            return [np.nanmean(values, axis=0).tolist(), spread.tolist()]
+        largest = np.nanmax(np.abs(values), axis=0)
+        maximum = how == Normalisation.MAXIMUM
+        divide = np.nanmax(values, axis=0) if maximum else np.nanmean(values, axis=0)
+    if (bad := (largest > 0) & (divide <= 1e-9 * largest)).any():
+        which = [str(name) for name, wrong in zip(names, bad, strict=False) if wrong]
+        raise ValueError(
+            f"{'Fraction of maximum' if maximum else 'Fold change from mean'} means nothing for "
+            f"{', '.join(which) or 'these values'}, because the {'highest' if maximum else 'mean'} "
+            "is not above 0. Normalise another way, such as Standardised"
+        )
+    return [[0.0] * n, np.where(largest == 0, np.inf, divide).tolist()]
 
 
 def unvarying(values: Floats) -> NDArray[np.bool_]:
@@ -235,10 +289,6 @@ def _short_names(gates: list[GatePath], channels: list[str]) -> list[str]:
     last = [gate[-1] for gate in gates]
     names = ["/".join(gate) if last.count(gate[-1]) > 1 else gate[-1] for gate in gates]
     return [f"{name} (cell type)" if name in channels else name for name in names]
-
-
-def _nonzero(values: Floats) -> Floats:
-    return np.where(values == 0, 1, values)
 
 
 def _columns(

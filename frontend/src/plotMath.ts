@@ -212,6 +212,21 @@ export function countAlong(places: Float32Array, size: number, bars: number): Fl
   return counts
 }
 
+/** Finds rows that were not seen before. Cells can be in several series, but should be counted once. */
+export function unseenRows(items: { sample: number; rows: Uint32Array }[]) {
+  const seen = new Map<number, Uint8Array>()
+  for (const { sample, rows } of items) {
+    const size = (rows.at(-1) ?? -1) + 1
+    if (size > (seen.get(sample)?.length ?? -1)) seen.set(sample, new Uint8Array(size))
+  }
+  return (sample: number, row: number): boolean => {
+    const own = seen.get(sample)!
+    if (own[row]) return false
+    own[row] = 1
+    return true
+  }
+}
+
 const STEPS = 200
 /** The average of `values` along the plot, smoothed over a `width` between 0 and 1. Blank where there are too
  * few points nearby to say. */

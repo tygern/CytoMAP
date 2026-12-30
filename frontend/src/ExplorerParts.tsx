@@ -2,7 +2,7 @@
 import { useState, type ReactNode } from 'react'
 import { describeError } from './api'
 import { Modal } from './Modal'
-import { key, titleOf, type shared } from './widgets'
+import { key, titleOf, Toggle, type shared } from './widgets'
 
 export function ColumnPicker({ value, available, first, onChange }: {
   value: string
@@ -46,14 +46,19 @@ export function GateMenu({ name, adjust, onEdit, onRename, onRemove }: {
   )
 }
 
-export function SaveDialog({ title, about, initial, onClose, onSave }: {
+export function SaveDialog({ title, about, initial, problem, onClose, onSave }: {
   title: string; about: string; initial: string; onClose: () => void; onSave: (name: string) => Promise<void>
+  /** Something people should agree to before saving. */
+  problem?: string
 }) {
+  const [agreed, setAgreed] = useState(false)
   const [name, setName] = useState(initial)
   const [error, setError] = useState<string | null>(null)
   return (
     <Modal title={title} onClose={onClose}>
       <p>{about}</p>
+      {problem && <p role="alert">{problem}</p>}
+      {problem && <Toggle label="Save it anyway" checked={agreed} onChange={setAgreed} />}
       {error && <p role="alert">{error}</p>}
       <footer>
         <form onSubmit={(e) => {
@@ -61,7 +66,7 @@ export function SaveDialog({ title, about, initial, onClose, onSave }: {
           onSave(name.trim()).catch((reason) => setError(describeError(reason)))
         }}>
           <input autoFocus aria-label="Name" placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <button className="primary" disabled={!name.trim()}>Save</button>
+          <button className="primary" disabled={!name.trim() || (problem !== undefined && !agreed)}>Save</button>
         </form>
       </footer>
     </Modal>

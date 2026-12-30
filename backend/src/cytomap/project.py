@@ -3,14 +3,35 @@
 import copy
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import RLock
 from typing import Any
 
+import numpy as np
+
 from cytomap.core.model import Model
-from cytomap.core.sample import Drawing, Neighbourhoods, Sample, Table
+from cytomap.core.sample import AXES, Drawing, Neighbourhoods, Sample, Table
 from cytomap.io import workspace
+
+
+class Conflict(Exception):
+    """Saving would lose something that the person has not seen."""
+
+    def __init__(self, message: str, can_replace: bool = False) -> None:
+        super().__init__(message)
+        self.can_replace = can_replace
+        """Whether to go ahead if they ask for the file to be replaced."""
+
+
+@dataclass
+class Draft:
+    """A copy to work on, which nobody else sees until it is committed."""
+
+    samples: dict[int, Sample]
+    models: dict[str, Model]
+    drawings: dict[str, Drawing]
+    added: list[Sample] = field(default_factory=list)
 
 
 class Project:
@@ -22,6 +43,11 @@ class Project:
         self.path: Path | None = None
         self.unsaved = False
         self.revision = 0
+        self._opened_at = 0
+        """The revision when the current workspace took the place of another."""
+        self._on_disk: object = None
+        """What the file held when it was last opened or saved here."""
+        self._views: dict[int, tuple[int, Sample]] = {}
         self._next_id = 0
         self.add(samples)
 
@@ -64,53 +90,182 @@ class Project:
                 self.samples, self.models, self.drawings = order, models, drawings
             raise
 
-    def save(self, path: Path) -> None:
+    def draft(self) -> Draft:
+        """Columns must be replaced, not edited in place. Copying the lists of them is instant."""
         with self.lock:
-            workspace.save(path, list(self.samples.values()), self.models, self.drawings)
-            self.path = path
+            return Draft(
+                {key: copy_columns(sample) for key, sample in self.samples.items()},
+                {name: _copy_model(model) for name, model in self.models.items()},
+                dict(self.drawings),
+            )
+
+    def commit(self, draft: Draft, changed: bool) -> None:
+        """Make a checked draft current. Samples stay the same objects, with new contents."""
+        with self.lock:
+            changed = changed or altered(self.samples, draft.samples)
+            samples = {}
+            for key, sample in draft.samples.items():
+                samples[key] = self.samples.get(key, sample)
+                if samples[key] is not sample:
+                    vars(samples[key]).update(vars(sample))
+            self.samples, self.models, self.drawings = samples, draft.models, draft.drawings
+            if changed or draft.added:
+                self.changed()
+            self.add([copy_columns(sample) for sample in draft.added])
+
+    def view(self, sample_id: int) -> Sample | None:
+        """A copy for drawing, so that a change made meanwhile is seen as a whole or not at all."""
+        with self.lock:
+            for key in self._views.keys() - self.samples.keys():
+                del self._views[key]
+            if (sample := self.samples.get(sample_id)) is None:
+                return None
+            revision, view = self._views.get(sample_id, (-1, sample))
+            if view is not sample:
+                _keep_counts(view, sample)
+            if revision != self.revision:
+                view = copy_columns(sample)
+                self._views[sample_id] = self.revision, view
+            return view
+
+    def save(self, path: Path, overwrite: bool = False, seen: int | None = None) -> None:
+        """``seen`` is the revision that the person was looking at when they asked to save."""
+
+        def check() -> None:
+            if overwrite or not path.exists():
+                return
+            if self.path is None or not (path == self.path or _same_file(path, self.path)):
+                raise Conflict(f"{path.name} already exists", can_replace=True)
+            if workspace.fingerprint(path) != self._on_disk:
+                raise Conflict(
+                    f"{path.name} was changed by another program or another copy of CytoMAP "
+                    "since it was opened here",
+                    can_replace=True,
+                )
+
+        with self.lock:
+            if seen is not None and seen < self._opened_at:
+                raise Conflict("Another workspace has been opened since. Nothing was saved")
+            check()
+            contents = list(self.samples.values()), self.models, self.drawings
+            workspace.save(path, *contents, before_replacing=check)
+            self.path, self._on_disk = path, workspace.fingerprint(path)
             self.unsaved = False
 
     def open(self, path: Path) -> None:
+        on_disk = workspace.fingerprint(path)
         contents = workspace.load(path)
+        new = Project(contents.samples)
         with self.lock:
-            self.samples.clear()
-            self.add(contents.samples)
-            self.models = contents.models
-            self.drawings = contents.drawings
-            self.path = path
+            first = self._next_id
+            self.samples = {first + key: sample for key, sample in new.samples.items()}
+            self._next_id += len(new.samples)
+            self.models, self.drawings = contents.models, contents.drawings
+            self.path, self._on_disk = path, on_disk
             self.changed()
+            self._opened_at = self.revision
             self.unsaved = False
 
     def combine(self, path: Path) -> list[str]:
         """Add everything in another workspace, renaming whatever would clash. Returns notes."""
         contents = workspace.load(path)
-        notes = []
         with self.lock:
-            for model in contents.models.values():
-                old, model.name = model.name, _free_name(model.name, self.models)
-                if model.name != old:
-                    notes.append(f"{old} was added as {model.name}")
-                    for sample in contents.samples:
-                        for table in (sample, *sample.neighbourhoods.values()):
-                            table.labels = {
-                                model.name if k == old else k: v for k, v in table.labels.items()
-                            }
-                self.models[model.name] = model
+            models, notes = self._renamed(contents)
+            drawings = dict(self.drawings)
             for name, drawing in contents.drawings.items():
-                self.drawings[_free_name(name, self.drawings)] = drawing
+                drawings[_free_name(name, drawings)] = drawing
+            self.models, self.drawings = self.models | models, drawings
+            self.changed()
             self.add(contents.samples)
         return notes
 
     def import_models(self, path: str) -> list[str]:
         """Add the regions saved in another workspace, ready to use on these samples."""
-        added = []
-        for model in workspace.load(Path(path)).models.values():
-            model.name = _free_name(model.name, self.models)
-            self.models[model.name] = model
-            added.append(model.name)
-        if added:
-            self.changed()
-        return added
+        contents = workspace.load(Path(path))
+        with self.lock:
+            models, _ = self._renamed(contents)
+            self.models = self.models | models
+            if models:
+                self.changed()
+        return list(models)
+
+    def _renamed(self, contents: workspace.Contents) -> tuple[dict[str, Model], list[str]]:
+        """Give incoming regions names that nothing else has, wherever those names are used."""
+        incoming = contents.models
+        taken = {*self.models, *incoming}
+        for sample in contents.samples:
+            for table in (sample, *sample.neighbourhoods.values()):
+                taken |= {*table.column_names()}
+        names = {}
+        for name in incoming:
+            names[name] = _free_name(name, taken) if name in self.models else name
+            taken.add(names[name])
+        # Every name changes at once, or one might be renamed again because of another.
+        for sample in contents.samples:
+            for table in (sample, *sample.neighbourhoods.values()):
+                table.labels = {names.get(name, name): v for name, v in table.labels.items()}
+        for model in incoming.values():
+            model.name = names[model.name]
+            for key in ("within", "made_from"):
+                used = model.options.get(key)
+                if isinstance(used, str):
+                    model.options[key] = names.get(used, used)
+                elif isinstance(used, list):
+                    model.options[key] = [names.get(name, name) for name in used]
+        notes = [f"{old} was added as {new}" for old, new in names.items() if old != new]
+        return {model.name: model for model in incoming.values()}, notes
+
+
+def check_draft(draft: Draft) -> None:
+    """Refuse anything that could not be shown or saved, before any of it is committed."""
+    for sample in [*draft.samples.values(), *draft.added]:
+        if not isinstance(sample, Sample):
+            raise ValueError("Only samples can be added to the workspace")
+        if not isinstance(sample.name, str) or not sample.name.strip():
+            raise ValueError("A sample has no name")
+        check_lengths(sample)
+    for sample in draft.added:
+        if missing := [axis for axis in AXES if axis not in sample.channels]:
+            raise ValueError(f"{sample.name} has no {', '.join(missing)}")
+
+
+def _copy_model(model: Model) -> Model:
+    return replace(
+        model,
+        options=copy.deepcopy(model.options),
+        colours=list(model.colours),
+        names=list(model.names),
+    )
+
+
+def _keep_counts(view: Sample, sample: Sample) -> None:
+    """Keep what was counted in neighbourhoods for a plot, unless it has changed since."""
+    for scan, counted in view.neighbourhoods.items():
+        table = sample.neighbourhoods.get(scan)
+        if table is None or table.counts is not counted.counts:
+            continue
+        for path, values in list(counted.gates.items()):
+            if path not in table.gates and _same(view.gates, sample.gates, path):
+                table.gates[path] = values
+        for name, values in list(counted.channels.items()):
+            if name in table.channels or not _same(view.channels, sample.channels, name):
+                continue
+            if name in counted.measured:
+                table.measured[name] = counted.measured[name]
+            elif not counted.averaged and not np.isfinite(sample.channels[name]).all():
+                continue  # Still being counted.
+            table.channels[name] = values
+
+
+def _same(before: dict[Any, Any], after: dict[Any, Any], key: object) -> bool:
+    return key in before and key in after and before[key] is after[key]
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.samefile(b)
+    except OSError:
+        return False
 
 
 def copy_columns(sample: Sample) -> Sample:
@@ -150,6 +305,9 @@ def altered(before: dict[int, Sample], after: dict[int, Sample]) -> bool:
 
 
 def check_lengths(sample: Sample) -> None:
+    for hoods in sample.neighbourhoods.values():
+        if len(hoods.counts) != len(hoods):
+            raise ValueError(f"The neighbourhoods of {sample.name} have the wrong number of counts")
     for table in (sample, *sample.neighbourhoods.values()):
         for kind in (table.channels, table.gates, table.labels):
             for name, values in kind.items():

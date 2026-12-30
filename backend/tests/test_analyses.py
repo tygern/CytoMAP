@@ -111,7 +111,7 @@ CASES: list[tuple[str, dict[str, Any], int, int]] = [
     ("neighbourhoods.combine", {"models": ["Regions", "Left half"], "name": "Joined"}, 3, 0),
     ("regions.heatmap", {**BOTH, "model": "Regions", "channels": [CD3]}, 3, 0),
     ("regions.heatmap", {**BOTH, "model": "Regions", "counts": "Standardised", "layout": "All samples together", "even_regions": True, "region_order": "2"}, 1, 0),
-    ("regions.interactions", {"samples": SAMPLES, "model": "Regions"}, 6, 3),
+    ("regions.interactions", {"samples": SAMPLES, "model": "Regions"}, 6, 6),
     ("regions.statistics", {**BOTH, "model": "Regions", "channels": [CD3]}, 10, 5),
     ("simple_plots.cells_per_neighbourhood", {**BOTH}, 6, 0),
     ("simple_plots.density", {"samples": SAMPLES, "x": "CD3", "y": "CD19"}, 3, 0),
@@ -394,7 +394,7 @@ def test_points(app: App) -> None:
     assert response.status_code == 200, response.text
     table = pa.ipc.open_stream(response.content).read_all()
     hoods = app.project.samples[0].neighbourhoods["raster"]
-    assert table.num_rows == (hoods.gates[("B",)] > 0).sum() and table.num_columns == 4
+    assert table.num_rows == (hoods.gates[("B",)] > 0).sum() and table.num_columns == 5
     regions = {"columns": [{"name": "X"}], "region": {"model": "Regions", "regions": [1]}}
     response = app.client.post("/api/samples/0/points", json=regions)
     count = pa.ipc.open_stream(response.content).read_all().num_rows

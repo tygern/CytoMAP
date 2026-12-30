@@ -43,6 +43,12 @@ def bright_cells(context: Context, options: BrightCellOptions) -> Result:
   `set_gate(sample, ("Name",), inside)`. Both come from `cytomap.core.editing` and need one value for
   every cell, in the same order. Anything already counted from the old values is worked out again.
   Do not change the arrays themselves, since that could not be undone if your analysis stops.
+- To add a sample, use `context.add_samples([sample])`. It needs X, Y and Z, and appears once your
+  analysis has finished.
+- Everything you change is kept only if your analysis finishes. If it fails or is stopped, the
+  samples stay as they were. Plots show the old values until then.
+- For neighbourhoods, `table.average("CD3")` is the average over the cells that have a value, and
+  `table.total("CD3")` is their total.
 - Raise `ValueError("...")` to tell the person what to do differently.
 - Call `context.progress(0.5, "Half way")` in slow analyses, so that they can be followed and stopped.
 

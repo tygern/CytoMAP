@@ -52,7 +52,8 @@ Neighbourhoods and regions
 - All samples analysed together get neighbourhoods of the same shape. MATLAB decided for each sample
   between spheres and columns, so nearly identical sections could differ.
 - Cells without a value for a marker are left out of its averages, instead of counting as 0.
-- Neighbourhoods show distances and other channels as an average for each cell, not a sum.
+- Plots, gates and tables of neighbourhoods show the average of a channel for each cell. MATLAB's "Fast"
+  scan showed sums there, and its "Slow" scan showed averages.
 - "Present or absent" works. In MATLAB it did nothing, because of a spelling difference.
 - A column that is the same everywhere becomes zero when standardised, instead of undefined.
 - Self-organising maps, k-means and Gaussian mixtures come from different code, so regions will be
@@ -61,7 +62,17 @@ Neighbourhoods and regions
 - Regions are numbered by their average over all samples, not by the first sample.
 - The number of regions is chosen using at most 10,000 rows, and the gap statistic uses 20 references.
 - DBSCAN calls outliers region 0. Its regions cannot be applied to other samples.
-- Using earlier regions on new samples also reuses their settings and numbering.
+- Using earlier regions on new samples also reuses their settings, numbering and scale, so each
+  neighbourhood gets the same region whichever other samples are chosen. MATLAB worked out the scale
+  again each time.
+- Making neighbourhoods again clears the regions that cells got from the old ones.
+- A cell that measures 0 is clustered like any other. MATLAB left such cells out.
+- Cells outside every neighbourhood have no region, and depth is ignored for neighbourhoods that go
+  through the whole thickness. MATLAB used the nearest centre in 3D, however far away.
+- Fold change from the mean and fraction of the maximum are refused where the mean or maximum is not
+  above 0.
+- Region interactions leave out neighbourhoods with no others nearby, and say how many.
+- Merging samples clears the region of overlapping cells that had a different one in each sample.
 - Region interactions leave out region 0 unless asked.
 
 Statistics
@@ -69,12 +80,21 @@ Statistics
 - "Compare channels" normalises over all of the chosen cells. MATLAB normalised each cell type by
   itself, which removed the differences being compared.
 - Nearest neighbours are searched for within one sample, a cell is not its own neighbour, and expected
-  values come from each sample's own mixture.
+  values come from each sample's own mixture. If a cell may be its own neighbour, they allow for that;
+  otherwise rare types look attracted to themselves.
 - Ripley's clustering is two-dimensional and is compared with cells chosen at random from the same
-  tissue. It uses one window for all cell types unless changed.
+  area. It uses one window for all cell types unless changed. MATLAB had nothing to compare with.
 - Dispersion uses Clark-Evans, corrected for the tissue's edges, and a corrected Eberhardt index.
 - The volume of a thin section is its area times its thickness.
-- Cross-correlation is divided by the number of rows. Confidence regions are chi-square ellipses.
+- Cross-correlation is divided by the number of rows. Confidence regions are chi-square
+  ellipses, fitted to the rows being compared. MATLAB fitted them to the whole sample.
+- Spearman and Kendall p-values are exact for up to 9 rows, and are labelled as approximate above that.
+- Percentages of regions are of the rows that have a region, and the tables count the others.
+- Pseudospace keeps cells that are not of the chosen types, and leaves gaps where nothing was measured.
+- Bars are not stacked if their cell types overlap, because they would add up to more than the whole.
+- Areas, volumes and densities use each sample's scale, which can be set in **Samples**. MATLAB assumed
+  micrometres.
+- A running total is the real total. MATLAB rescaled it to fit the plot.
 - Samples without a value, or without regions, are left out of prevalence correlations.
 - Region statistics show the average for each cell unless "Sum" is chosen, which is what MATLAB showed.
 - P-values treat each row as independent, although neighbouring rows are not. They are not corrected for
@@ -85,7 +105,10 @@ Surfaces and distances
 
 - Distance to a surface is measured to its nearest edge. MATLAB measured to its nearest corner.
 - Cutting one surface with another follows both outlines exactly in 2D.
-- Random cells have no values except their position.
+- Random cells have no values except their position. Added cells join any drawn cell types that they
+  are inside.
+- Two cells in the same place are 0 apart. MATLAB left out distances of 0.
+- Spots typed with a Z of 0 are measured in 3D. MATLAB measured them in 2D.
 - Surfaces are made for each sample separately. MATLAB pooled the samples on the plot.
 
 Other
@@ -94,6 +117,14 @@ Other
   land in different places. They use at most 20,000 rows unless changed; the other rows stay blank.
   PHATE and TSCAN were written for CytoMAP, because the PHATE package's licence (GPL) does not suit
   CytoMAP's (MIT).
+- FlowJo import uses the file that the workspace refers to, or stops and lists them if it is missing
+  and several different files have its name. MATLAB looked beside the workspace first. Samples in no group get their own.
+- CSV rows with different values for the same marker stay separate cells. MATLAB could join them if some
+  files did not have that marker.
+- Equation results that are undefined, such as from dividing by zero, are blank.
+- Exported neighbourhoods say whether each channel is a total or an average.
+- Saving asks before replacing a file that another program, or another copy of CytoMAP, has changed.
+- Large images are averaged when they are made smaller, so small bright spots fade but do not vanish.
 - Removing a cell type keeps its cells. **Samples > Delete cells without a cell type** deletes them.
 - Making a sample from some cell types keeps every cell type of the cells it copies.
 - Figures are saved as pictures, not MATLAB `.fig` files.
@@ -101,6 +132,13 @@ Other
 - An analysis can be stopped between steps, but not in the middle of one, such as while t-SNE, UMAP or
   locally linear embedding is calculating.
 - If an analysis fails or is stopped, the samples are left as they were.
+
+Known limits
+
+- Two copies of CytoMAP that save the same file in the same instant are not kept apart.
+- Stopping an export leaves the files that it had already finished.
+- A page from another program on this computer, opened in the same browser, is sent CytoMAP's sign-in
+  cookie. Browsers share cookies between everything on one computer.
 
 ## Phase 0 results
 

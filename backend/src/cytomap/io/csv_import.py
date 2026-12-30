@@ -179,7 +179,8 @@ def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndar
 
     Files with the same columns are compared on all of them. Others can only be compared on the
     columns that they share, so different cells may look alike. Those are kept apart, and paired in
-    the order that they are listed. Also returns how many cells that affects.
+    the order that they are listed. Rows are never paired if a value known in both is different.
+    Also returns how many cells that affects.
     """
     kinds = _unique(tuple(sorted(table.columns)) for table in tables)
     kind_of_file = [kinds.index(tuple(sorted(table.columns))) for table in tables]
@@ -193,32 +194,83 @@ def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndar
         ends = np.cumsum([len(tables[i]) for i in files])[:-1]
         for i, part in zip(files, np.split(found, ends), strict=True):
             cells[i] = part
-        keys.append(rows.loc[np.unique(found, return_index=True)[1], shared])
+        keys.append(rows.loc[np.unique(found, return_index=True)[1]])
     if len(kinds) == 1:
         return np.concatenate(cells), 0
     start = np.cumsum([0, *(len(key) for key in keys)])
-    distinct = pd.concat(keys, ignore_index=True)
+    distinct = pd.concat([key[shared] for key in keys], ignore_index=True)
     place = distinct.groupby(shared, sort=False, dropna=False).ngroup().to_numpy()
     kind_of_cell = np.repeat(np.arange(len(keys)), np.diff(start))
     known = pd.DataFrame({"place": place, "kind": kind_of_cell})
     alike = known.groupby(["place", "kind"])["kind"]
     known["turn"] = alike.cumcount()
+    turn = known["turn"].to_numpy(copy=True)
+    corrected = _tell_apart(keys, kind_of_cell, place, turn)
+    known["turn"] = turn
     crowded = pd.Series(alike.transform("size") > 1).groupby(place).transform("any")
+    crowded |= np.isin(place, corrected)
     several = known.groupby("place")["kind"].transform("nunique") > 1
     final = known.groupby(["place", "turn"], sort=False).ngroup().to_numpy()
     matched = [final[start[kind_of_file[i]] + part] for i, part in enumerate(cells)]
     return np.concatenate(matched), int(np.unique(final[crowded & several]).size)
 
 
-def read_cells(path: Path) -> dict[str, np.ndarray]:
-    """Every numeric column of one file, with the positions called X, Y and Z."""
-    [file] = _inspect_sample(path, [path]).files
-    table = _read(file, [])
+def _tell_apart(
+    kinds: list[pd.DataFrame], kind_of_cell: np.ndarray, place: np.ndarray, turn: np.ndarray
+) -> np.ndarray:
+    """Correct the turns wherever they would join rows with different values of some column.
+
+    ``kinds`` hold every column of each kind of file, in the order that the rows are numbered.
+    Returns the places that were corrected.
+    """
+    start = np.cumsum([0, *(len(kind) for kind in kinds)])
+    count = Counter(column for kind in kinds for column in kind.columns)
+    joined = pd.DataFrame({"p": place, "t": turn}).groupby(["p", "t"]).ngroup().to_numpy()
+    wrong = np.zeros(len(place), dtype=np.bool_)
+    for column, held in count.items():
+        if not 1 < held < len(kinds):
+            continue  # Only in one kind of file, or compared already.
+        values = np.full(len(place), np.nan)
+        for i, kind in enumerate(kinds):
+            if column in kind:
+                values[start[i] : start[i + 1]] = kind[column]
+        known = ~np.isnan(values)
+        one = np.full(joined.max(initial=-1) + 1, np.nan)
+        one[joined[known]] = values[known]
+        wrong |= known & (values != one[joined])
+    places = np.unique(place[wrong])
+    doubtful = np.flatnonzero(np.isin(place, places))
+    for _, rows in pd.Series(doubtful).groupby(place[doubtful]):
+        cells: list[tuple[set[int], dict[str, float]]] = []
+        for row in rows:
+            kind_number = int(kind_of_cell[row])
+            found = kinds[kind_number].iloc[row - start[kind_number]].dropna().to_dict()
+            best, most = len(cells), -1
+            for number, (used, known_so_far) in enumerate(cells):
+                both = found.keys() & known_so_far.keys()
+                agrees = all(found[c] == known_so_far[c] for c in both)
+                if kind_number not in used and agrees and len(both) > most:
+                    best, most = number, len(both)
+            if best == len(cells):
+                cells.append((set(), {}))
+            cells[best][0].add(kind_number)
+            cells[best][1].update(found)
+            turn[row] = best
+    return places
+
+
+def read_cells(path: Path) -> tuple[dict[str, np.ndarray], list[str]]:
+    """Every numeric column of one file, with the positions called X, Y and Z, and any notes."""
+    source = _inspect_sample(path, [path])
+    [file] = source.files
+    notes = list(source.warnings)
+    table = _read(file, notes)
     positions = {guess_position(table.columns, axis): axis for axis in AXES}
-    return {
+    cells = {
         positions.get(name, name): table[name].to_numpy(dtype=np.float64, copy=True)
         for name in table.columns
     }
+    return cells, notes
 
 
 def _check_names(options: CsvOptions) -> None:
@@ -255,7 +307,7 @@ def _inspect_sample(source: Path, paths: list[Path]) -> CsvSample:
     name = (source.stem if source.is_file() else source.name).removeprefix("export_")
     prefix = _shared_prefix([path.stem for path in paths]) if len(paths) > 1 else ""
     warnings: list[str] = []
-    files = []
+    files: list[CsvFile] = []
     for path in paths:
         where = f"{name}/{path.name}"
         header, layout, notes = _layout(path)
@@ -269,7 +321,17 @@ def _inspect_sample(source: Path, paths: list[Path]) -> CsvSample:
             else:
                 columns[column] = index
         cell_type = path.stem.removeprefix(prefix) if len(paths) > 1 else "All"
-        files.append(CsvFile(path, cell_type or "All", columns, len(header), **layout))
+        cell_type = cell_type or "All"
+        if clash := next((f for f in files if f.cell_type == cell_type), None):
+            wanted, number = f"{cell_type} ({path.suffix[1:].lower()})", 2
+            new = wanted
+            while any(f.cell_type == new for f in files):
+                new, number = f"{wanted} {number}", number + 1
+            warnings.append(
+                f"{where}: called {new}, because {clash.path.name} is already called {cell_type}"
+            )
+            cell_type = new
+        files.append(CsvFile(path, cell_type, columns, len(header), **layout))
 
     every_column = _unique(column for file in files for column in file.columns)
     for file in files:

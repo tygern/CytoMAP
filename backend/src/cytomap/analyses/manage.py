@@ -24,21 +24,32 @@ from cytomap.analyses.base import (
     Result,
     SampleIds,
     analysis,
+    when,
     widget,
 )
-from cytomap.analyses.common import chosen_regions, members, new_name
+from cytomap.analyses.common import (
+    FOLD_NOTE,
+    average_regions,
+    chosen_regions,
+    members,
+    new_name,
+)
 from cytomap.analyses.spatial import OptionalModel, add_cells
 from cytomap.core.editing import merge, set_channel, set_gate, subset
 from cytomap.core.equations import evaluate, names_in
 from cytomap.core.neighbourhoods import fill_missing
+from cytomap.core.progress import Progress
 from cytomap.core.sample import AXES, CELL_COUNT, GatePath, GateShape, Neighbourhoods, Sample, Table
 from cytomap.io.csv_import import read_cells
+from cytomap.io.problems import RESERVED
 
 TYPES = "Cell types and channels"
 SAMPLES = "Samples"
 EXPORT = "Export"
 TYPE_MARK, CHANNEL_MARK = " (cell type)", " (channel)"
 """Added to names that a cell type and a channel share."""
+AVERAGE_MARK, TOTAL_MARK = " (average)", " (total)"
+"""Added to a channel's name to say which is meant for neighbourhoods."""
 
 
 class MergeTypesOptions(Options):
@@ -93,8 +104,9 @@ def equation(context: Context, options: EquationOptions) -> Result:
 
     Available functions are abs, sqrt, exp, log, log2, log10, round, floor, ceil, min, max, mean,
     median, std and sum. If a cell type and a channel are both called CD3, write [CD3 (cell type)]
-    or [CD3 (channel)]. In neighbourhoods, a cell type is its number of cells and a channel is its
-    total, which [Cells per neighbourhood] turns into an average.
+    or [CD3 (channel)]. In neighbourhoods, a cell type is its number of cells, [CD3 (average)] is a
+    channel's average over the cells that have a value, and [CD3] or [CD3 (total)] is its total.
+    Results that are not defined, such as from dividing by zero, are left blank.
     """
     name = new_name(options.name, ())
     if name in (*AXES, CELL_COUNT):
@@ -113,15 +125,7 @@ def equation(context: Context, options: EquationOptions) -> Result:
             raise ValueError(f"{sample.name} already uses the name {name}. Choose another")
         columns = {}
         for item in wanted:
-            found = find_column(sample, table, item)
-            if isinstance(table, Neighbourhoods):
-                paths, names = ([found], []) if isinstance(found, tuple) else ([], [found])
-                fill_missing(sample, table, paths, names, context.progress)
-            columns[item] = (
-                table.gates[found].astype(np.float64)
-                if isinstance(found, tuple)
-                else table.column(found)
-            )
+            columns[item] = _values_of(sample, table, item, context.progress)
         made.append((sample, table, evaluate(options.equation, columns, len(table))))
     rows = []
     for sample, table, values in made:
@@ -134,6 +138,31 @@ def equation(context: Context, options: EquationOptions) -> Result:
         rows.append([sample.name, name, *summary, len(values) - len(known)])
     columns_shown = ["Sample", "Channel", "Lowest", "Median", "Highest", "Undefined"]
     return Result(tables=[DataTable("New channel", columns_shown, rows)], notes=notes, changed=True)
+
+
+def _values_of(sample: Sample, table: Table, item: str, progress: Progress) -> np.ndarray:
+    """What a name in an equation stands for in every row."""
+    channels = {*sample.channels, *table.column_names()}
+    average = False
+    for mark in (AVERAGE_MARK, TOTAL_MARK):
+        plain = item.removesuffix(mark)
+        plain = plain if plain in channels else plain.removesuffix(CHANNEL_MARK)
+        if item.endswith(mark) and item not in channels and plain in channels:
+            if not isinstance(table, Neighbourhoods):
+                raise ValueError(f"Cells have only one value each, so write [{plain}]")
+            item, average = plain, mark == AVERAGE_MARK
+            found: str | GatePath = plain
+            break
+    else:
+        found = find_column(sample, table, item)
+    if isinstance(table, Neighbourhoods):
+        paths, names = ([found], []) if isinstance(found, tuple) else ([], [found])
+        fill_missing(sample, table, paths, names, progress)
+    if isinstance(found, tuple):
+        return table.gates[found].astype(np.float64)
+    if isinstance(table, Neighbourhoods):
+        return table.average(found) if average else table.total(found)
+    return table.column(found)
 
 
 def find_column(sample: Sample, table: Table, name: str) -> str | GatePath:
@@ -184,24 +213,40 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
         raise ValueError("Choose one sample: each file describes the cells of one sample")
     if (name,) in sample.gates:
         raise ValueError(f"{sample.name} already has a cell type called {name}")
-    incoming = read_cells(Path(options.file))
+    incoming, notes = read_cells(Path(options.file))
     shared = [c for c in sample.channels if c in incoming]
     if not {"X", "Y"} <= set(shared):
         raise ValueError("The file has no X and Y positions that match the sample")
-    known = pd.DataFrame({c: sample.channels[c] for c in shared}).round(6)
-    given = pd.DataFrame({c: incoming[c] for c in shared}).round(6).drop_duplicates()
-    place = known.reset_index().merge(given, on=shared, how="inner")["index"].to_numpy()
-    fresh = given.merge(known.drop_duplicates(), on=shared, how="left", indicator=True)
-    fresh = fresh[fresh["_merge"] == "left_only"]
-    if unplaced := int(given[["X", "Y"]].isna().any(axis=1).sum()):
+    if unplaced := int((np.isnan(incoming["X"]) | np.isnan(incoming["Y"])).sum()):
         raise ValueError(f"{unplaced:,} cells in the file have no position")
+    # Rounding is only for comparing: what is added keeps its exact values.
+    keys = [f"c{i}" for i in range(len(shared))]
+    known = pd.DataFrame(
+        {k: sample.channels[c].round(6) for k, c in zip(keys, shared, strict=True)}
+    )
+    given = pd.DataFrame({k: incoming[c].round(6) for k, c in zip(keys, shared, strict=True)})
+    given = given.drop_duplicates()
+    pairs = known.assign(cell=known.index).merge(given.assign(row=given.index), on=keys)
+    place, rows = pairs["cell"].to_numpy(), pairs["row"].to_numpy()
+    fresh = np.setdiff1d(given.index.to_numpy(), rows)
+    alike = pairs.assign(z=sample.channels["Z"][place]).groupby("row")
+    if "Z" not in shared and (alike["z"].nunique() > 1).any():
+        raise ValueError(
+            "The file has no Z positions, and some of its cells are above others in the sample, so "
+            "CytoMAP cannot tell which are meant. Add a Z column to the file"
+        )
+    if len(shared) < len(sample.channels) and (several := int((alike.size() > 1).sum())):
+        notes.append(
+            f"{several:,} cells in the file could each be one of several cells in the same place, "
+            "and all of those were marked"
+        )
     flags = np.zeros(len(sample), dtype=np.bool_)
     flags[place] = True
     set_gate(sample, (name,), flags)
     cleared = bool(len(fresh) and sample.neighbourhoods)
     missing = [c for c in sample.channels if c not in shared]
     if len(fresh):
-        added = {c: fresh[c].to_numpy(np.float64) for c in shared}
+        added = {c: incoming[c][fresh] for c in shared}
         if "Z" in missing:
             depths = np.unique(sample.channels["Z"])
             if len(depths) != 1:
@@ -210,7 +255,7 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
             missing.remove("Z")
         add_cells(sample, added, (name,))
     result = Result(
-        notes=[f"Marked {len(place):,} existing cells and added {len(fresh):,} new ones"],
+        notes=[f"Marked {len(place):,} existing cells and added {len(fresh):,} new ones", *notes],
         changed=True,
     )
     if len(fresh) and missing:
@@ -369,6 +414,11 @@ class ExportOptions(Options):
     layout: Annotated[
         Literal["One file per sample", "One file per cell type"], Field(title="Files")
     ] = "One file per sample"
+    channel_values: Annotated[
+        Literal["Total over the cells", "Average over the cells"],
+        Field(title="Channel values", json_schema_extra=when(data=["raster", "cell"])),
+    ] = "Total over the cells"
+    """The column names say which. An average leaves out cells that have no value."""
     include_types: Annotated[bool, Field(title="Add a column for each cell type")] = True
     folder: FolderPath
 
@@ -377,7 +427,8 @@ class ExportOptions(Options):
 def export(context: Context, options: ExportOptions) -> Result:
     """Save cells or neighbourhoods for use in other software.
 
-    For neighbourhoods, channels are totals over the cells inside.
+    For neighbourhoods, a channel is the total or the average over the cells inside, and a cell type
+    is its number of cells. Blank means that no cell inside has a value.
     """
     folder = checked_folder(options.folder)
     if not options.channels and not options.cell_types:
@@ -393,19 +444,35 @@ def export(context: Context, options: ExportOptions) -> Result:
             fill_missing(sample, table, paths, names, context.progress)
         rows = np.ones(len(table), dtype=np.bool_)
         columns: dict[str, np.ndarray] = {}
+
+        def put(
+            name: str, values: np.ndarray, mark: str = "", columns: dict[str, Any] = columns
+        ) -> None:
+            """Never in place of a column with the same name."""
+            name = plain = f"{name}{mark}" if name in columns else name
+            number = 2
+            while name in columns:
+                name, number = f"{plain} ({number})", number + 1
+            columns[name] = values
+
         for name in names:
             if name not in table.column_names():
                 raise ValueError(f"{sample.name} has no channel called {name}")
-            columns[name] = table.column(name)
+            if isinstance(table, Neighbourhoods) and name in sample.channels and name not in AXES:
+                if options.channel_values == "Average over the cells":
+                    put(f"{name}{AVERAGE_MARK}", table.average(name))
+                else:
+                    put(f"{name}{TOTAL_MARK}", table.total(name))
+            else:
+                put(name, table.column(name))
         if isinstance(table, Neighbourhoods):
             rows &= table.counts > 0
-            columns.setdefault(CELL_COUNT, table.counts)
+            if CELL_COUNT not in names:
+                put(CELL_COUNT, table.counts)
         if options.model:
             if options.model not in table.labels:
                 raise ValueError(f"{sample.name} has not been divided using {options.model}")
-            name = options.model
-            name = f"{name} (regions)" if name in columns else name
-            columns[name] = table.labels[options.model]
+            put(options.model, table.labels[options.model], " (regions)")
             if options.regions.strip():
                 model = context.model(options.model)
                 wanted = chosen_regions(options.regions, model, allow_outside=True)
@@ -415,9 +482,7 @@ def export(context: Context, options: ExportOptions) -> Result:
                 raise ValueError(f"{sample.name} has no cell type called {'/'.join(path)}")
         if options.include_types or options.data != "cells":
             for path in paths:
-                name = "/".join(path)
-                name = f"{name}{TYPE_MARK}" if name in columns else name
-                columns[name] = table.gates[path].astype(np.int64)
+                put("/".join(path), table.gates[path].astype(np.int64), TYPE_MARK)
         whole = pa.table(columns)
         if options.layout == "One file per cell type" and paths:
             for path in paths:
@@ -448,8 +513,7 @@ def checked_folder(folder: str) -> Path:
 def free_path(folder: Path, name: str) -> Path:
     """A file name that works on every computer and never replaces an existing file."""
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")[:150] or "Sample"
-    if re.fullmatch(r"(?i)con|prn|aux|nul|(com|lpt)\d", stem):
-        stem += "_"  # Windows keeps these names for itself.
+    stem = RESERVED.sub(r"\1_", stem, count=1) if RESERVED.match(stem) else stem
     path, number = folder / f"{stem}.csv", 2
     while path.exists():
         path, number = folder / f"{stem} ({number}).csv", number + 1
@@ -577,25 +641,15 @@ def enriched(context: Context, options: EnrichedOptions) -> Result:
     paths = [p for p in samples[0].gates if all(p in s.gates for s in samples)]
     if not paths:
         raise ValueError("These samples have no cell types in common")
-    means = np.full((len(samples), len(paths), model.n_clusters), np.nan)
-    for i, sample in enumerate(samples):
+    counted, labels = [], []
+    for sample in samples:
         table = sample.table(model.data)
         if isinstance(table, Neighbourhoods):
             fill_missing(sample, table, paths, [], context.progress)
-        values = np.column_stack([table.gates[p] for p in paths]).astype(np.float64)
-        for region in range(model.n_clusters):
-            rows = table.labels[model.name] == region + 1
-            if rows.any():
-                means[i, :, region] = values[rows].mean(axis=0)
-    average = pd.DataFrame(np.concatenate(means, axis=1).T)
-    region_mean = (
-        average.assign(region=np.tile(np.arange(model.n_clusters), len(samples)))
-        .groupby("region")
-        .mean()
-        .to_numpy()
-    )
-    overall = np.nanmean(region_mean, axis=0)
-    fold = region_mean / np.where(overall == 0, np.nan, overall)
+        counted.append(np.column_stack([table.gates[p] for p in paths]).astype(np.float64))
+        labels.append(table.labels[model.name])
+    averages = average_regions(counted, labels, model.n_clusters)
+    region_mean, fold = averages.region.T, averages.fold.T
     rows = []
     for region, name in enumerate(model.names):
         if np.isnan(region_mean[region]).all() or np.isnan(fold[region]).all():
@@ -617,4 +671,4 @@ def enriched(context: Context, options: EnrichedOptions) -> Result:
         "Most numerous",
         "Average in each row",
     ]
-    return Result(tables=[DataTable("Composition", heading, rows)])
+    return Result(tables=[DataTable("Composition", heading, rows)], notes=[FOLD_NOTE])

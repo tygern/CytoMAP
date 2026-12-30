@@ -13,7 +13,8 @@ const FIRST = [
   'Make neighbourhoods', 'Find regions or clusters', 'Name, colour and combine regions',
   'Make a surface around cells', 'Make surfaces around regions',
 ]
-const LAST = ['Merge samples', 'Make a sample from some cell types', 'Delete cells without a cell type']
+// Adding cells clears the neighbourhoods and their regions.
+const LAST = ['Add random cells', 'Merge samples', 'Make a sample from some cell types', 'Delete cells without a cell type']
 // These need a file, so the backend tests cover them.
 const SKIP = ['Add a cell type from a CSV file']
 const TYPED = {

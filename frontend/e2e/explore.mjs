@@ -1,6 +1,6 @@
 // Use every part of the plot: node e2e/explore.mjs [SCREENSHOT_FOLDER]
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { withApp } from './app.mjs'
@@ -123,29 +123,46 @@ try {
     await arrived
     await page.waitForTimeout(600)
     // Only the image is green without any blue. Cells hide some of it, so look at a patch.
-    const [x, y] = await at(0.5, 0.8)
-    const patch = await page.screenshot({ clip: { x: x - 20, y: y - 20, width: 40, height: 40 } })
-    const green = await page.evaluate(async (bytes) => {
-      const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
-      const context = new OffscreenCanvas(40, 40).getContext('2d')
-      context.drawImage(bitmap, 0, 0, 40, 40)
-      const { data } = context.getImageData(0, 0, 40, 40)
-      let found = 0
-      for (let i = 0; i < data.length; i += 4) if (data[i + 1] > 100 && data[i + 2] < 60) found++
-      return found / 1600
-    }, [...patch])
+    const greenness = async () => {
+      const [x, y] = await at(0.5, 0.8)
+      const patch = await page.screenshot({ clip: { x: x - 20, y: y - 20, width: 40, height: 40 } })
+      return page.evaluate(async (bytes) => {
+        const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
+        const context = new OffscreenCanvas(40, 40).getContext('2d')
+        context.drawImage(bitmap, 0, 0, 40, 40)
+        const { data } = context.getImageData(0, 0, 40, 40)
+        let found = 0
+        for (let i = 0; i < data.length; i += 4) if (data[i + 1] > 100 && data[i + 2] < 60) found++
+        return found / 1600
+      }, [...patch])
+    }
+    const green = await greenness()
     assert.ok(green > 0.25, `the image should show here, but only ${green} of the patch is green`)
     await shot('7-image')
+
+    // When another image cannot be drawn, the first one is not left in its place
+    await copyFile(picture, join(temporary, 'other.png'))
+    await page.route('**/api/image', (route) => route.fulfill({ status: 422, json: { detail: 'Broken on purpose' } }))
+    await button('Change…').click()
+    await page.getByRole('button', { name: /^other\.png/ }).click()
+    await pane.getByText('The image cannot be shown. Broken on purpose').waitFor()
+    await page.waitForTimeout(600)
+    const left = await greenness()
+    assert.ok(left < 0.05, `the first image should be gone, but ${left} of the patch is green`)
+    await page.unroute('**/api/image')
+    await button('Try again').click()
+    await pane.getByText('The image cannot be shown').waitFor({ state: 'detached' })
 
     // Three dimensions, and saving the points
     await pane.getByRole('checkbox', { name: '3D' }).check()
     await shot('8-3d')
     const download = page.waitForEvent('download')
-    await button('Save as CSV').click()
+    await pane.locator('.plot[data-ready]').waitFor()
+    await pane.getByLabel('Save as CSV').selectOption('plotted')
     const lines = (await readFile(await (await download).path(), 'utf8')).split('\n')
     assert.equal(lines.length, 20_001)
     console.log('every part of the plot works')
-  })
+  }, { expected: /422/ })
 } finally {
   await rm(temporary, { recursive: true, force: true })
 }

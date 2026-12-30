@@ -33,14 +33,20 @@ from cytomap.analyses.common import (
     numbers_in,
     region_groups,
 )
-from cytomap.analyses.spatial import make_cell_type
+from cytomap.analyses.spatial import distinct, make_cell_type
 from cytomap.core import clustering
 from cytomap.core.clustering import Algorithm, Criterion
 from cytomap.core.editing import set_neighbourhoods
 from cytomap.core.equations import evaluate, names_in
 from cytomap.core.model import Model
 from cytomap.core.neighbourhoods import Compatibility, cell_centred, raster_scan, thickness_of
-from cytomap.core.prepare import IntensityNormalisation, Normalisation, Prepared
+from cytomap.core.prepare import (
+    IntensityNormalisation,
+    Normalisation,
+    Prepared,
+    Scaling,
+    needs_scaling,
+)
 from cytomap.core.sample import Neighbourhoods, Sample, Table
 
 SECTION = "Neighbourhoods and regions"
@@ -195,7 +201,10 @@ class ClusterOptions(Options):
 
 
 def _values(
-    context: Context, samples: list[Sample], options: ClusterOptions
+    context: Context,
+    samples: list[Sample],
+    options: ClusterOptions,
+    scaling: Scaling | None = None,
 ) -> tuple[Prepared, np.ndarray]:
     """The values to compare, and which rows have all of them."""
     if options.data == "cells" and not options.channels:
@@ -211,6 +220,7 @@ def _values(
         context,
         options.normalise_per,
         drop_empty=True,
+        scaling=scaling,
     )
     if options.data == "cells":
         data.values = data.values[:, len(options.cell_types) :]
@@ -287,6 +297,7 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
         found.n_clusters,
         found.centres,
         found.mixture,
+        data.scaling,
     )
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = found.labels + 1
@@ -349,7 +360,13 @@ def _store(
         own = data.scatter(i, labels, len(table)).astype(np.int32)
         table.labels[model.name] = own
         if isinstance(table, Neighbourhoods):
-            sample.labels[model.name] = labels_for_cells(sample, table, own)
+            cells = labels_for_cells(sample, table, own)
+            sample.labels[model.name] = cells
+            if model.data == "cell" and (beyond := cells_beyond(sample, table)):
+                result.notes.append(
+                    f"{sample.name}: {beyond:,} cells are not in any neighbourhood, so they have "
+                    "no region"
+                )
         counts = np.bincount(own, minlength=model.n_clusters + 1)
         rows.append([sample.name, *counts[1:].tolist(), int(counts[0])])
         result.figures.append(region_map(sample.name, table, own, model))
@@ -358,13 +375,30 @@ def _store(
 
 
 def labels_for_cells(sample: Sample, table: Neighbourhoods, labels: np.ndarray) -> np.ndarray:
-    """Give each cell the region of the nearest neighbourhood."""
-    positions = sample.positions()
-    known = np.isfinite(positions).all(axis=1)
-    nearest = cKDTree(table.positions()).query(positions[known], workers=-1)[1]
+    """Give each cell the region of the nearest neighbourhood that it is inside.
+
+    Neighbourhoods that go through the whole thickness are at every depth.
+    """
+    known, distance, nearest = _nearest_neighbourhood(sample, table)
     result = np.zeros(len(sample), dtype=np.int32)
-    result[known] = labels[nearest]
+    result[known] = np.where(np.isfinite(distance), np.append(labels, 0)[nearest], 0)
     return result
+
+
+def cells_beyond(sample: Sample, table: Neighbourhoods) -> int:
+    """How many cells are outside every neighbourhood."""
+    return int(np.isinf(_nearest_neighbourhood(sample, table)[1]).sum())
+
+
+def _nearest_neighbourhood(
+    sample: Sample, table: Neighbourhoods
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    positions = sample.positions()[:, : table.dimensions]
+    known = np.isfinite(positions).all(axis=1)
+    tree = cKDTree(table.positions()[:, : table.dimensions])
+    limit = table.radius if table.radius > 0 else np.inf
+    distance, nearest = tree.query(positions[known], distance_upper_bound=limit, workers=-1)
+    return known, distance, nearest
 
 
 def region_map(title: str, table: Table, labels: np.ndarray, model: Model) -> Figure:
@@ -431,12 +465,19 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
     samples = context.choose(options.samples)
     settings = {k: v for k, v in model.options.items() if k != "samples"}
     used = ClusterOptions.model_validate(settings | {"samples": options.samples})
-    data, usable = _values(context, samples, used)
+    together = used.normalise_per == "Dataset"
+    counts = Normalisation.RAW if used.data == "cells" else used.counts
+    if together and model.scaling is None and needs_scaling(counts, used.intensities):
+        raise ValueError(
+            f"{model.name} was made by an earlier version, which did not keep how it normalised "
+            "the samples together. Find the regions again to use them on more samples"
+        )
+    data, usable = _values(context, samples, used, model.scaling if together else None)
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = clustering.predict(model, data.values[usable])
     result = Result(changed=True)
-    if used.normalise_per == "Dataset":
-        result.notes.append("Values were normalised across the samples chosen this time")
+    if together:
+        result.notes.append("Values were normalised as they were for the original samples")
     _store(context, model, samples, data, labels, result)
     return result
 
@@ -485,7 +526,7 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
     check_name(name, context.samples.values())
     unchanged = np.array_equal(becomes, np.arange(old.n_clusters + 1))
     if unchanged:
-        new.centres, new.mixture = old.centres, old.mixture
+        new.centres, new.mixture, new.scaling = old.centres, old.mixture, old.scaling
         new.options = old.options
     result = Result(changed=True)
     tables = [t for s in context.samples.values() for t in (s, *s.neighbourhoods.values())]
@@ -535,13 +576,14 @@ def combine(context: Context, options: CombineOptions) -> Result:
     if len(kinds) > 200:
         raise ValueError(f"That would make {len(kinds)} regions, which is too many")
     names = [
-        " + ".join(
-            m.names[c - 1] if m.n_clusters > 1 or len(m.names) == 1 else m.name
-            for m, c in zip(models, kind, strict=True)
-            if c
-        )
-        for kind in kinds
+        " + ".join(m.names[c - 1] for m, c in zip(models, kind, strict=True) if c) for kind in kinds
     ]
+    if len(set(names)) < len(names):  # Different results often have a "Region 1".
+        names = [
+            " + ".join(f"{m.name} {m.names[c - 1]}" for m, c in zip(models, kind, strict=True) if c)
+            for kind in kinds
+        ]
+    names = distinct(names)
     new = Model(name, "Combined", data, {"made_from": options.models}, len(kinds), names=names)
     result = Result(changed=True)
     for (sample, table), code in zip(tables, codes, strict=True):

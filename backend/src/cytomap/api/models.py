@@ -113,6 +113,8 @@ class SaveRequest(BaseModel):
     folder: str
     name: str
     overwrite: bool = False
+    revision: int | None = None
+    """The project's revision on screen, so that a workspace opened since is not saved instead."""
 
 
 class PositionColumns(BaseModel):
