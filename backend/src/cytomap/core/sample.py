@@ -208,8 +208,6 @@ class Sample(Table):
     """Cell types from files that did not say which of several similar cells they meant."""
     id: str = field(default_factory=lambda: uuid4().hex)
     """Stays the same when the sample is renamed, changed or saved."""
-    made_from: list[str] = field(default_factory=list)
-    """The ids of the samples that this is a copy of, until it is in the workspace."""
 
     @property
     def n_cells(self) -> int:

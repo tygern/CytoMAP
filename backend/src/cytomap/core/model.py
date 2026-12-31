@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from cytomap.core.sample import DataType, Input, Inputs, Sample
+from cytomap.core.sample import DataType, Inputs, Sample
 
 _ONLY_NAMES = {
     "samples", "axes", "cell_types", "channels", "within", "within_model", "made_from",
@@ -44,9 +44,6 @@ class Model:
     """How the neighbourhoods were made, if it uses their density inside the tissue."""
     trained_from: dict[str, Inputs] = field(default_factory=dict)
     """What it used in each sample that it was found from, by id, even if its regions have gone."""
-    called: dict[str, list[Input]] = field(default_factory=dict)
-    """What samples, by id, call the things in ``uses`` now, in that order. Others use the same
-    names as this does. Empty if the sample was merged from some that did not agree."""
     came_from: dict[str, str] = field(default_factory=dict)
     """The signature that each model it is within or made from had at the time."""
     outdated: str = ""

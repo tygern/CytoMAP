@@ -351,14 +351,12 @@ def test_renaming_a_cell_type_in_one_sample_leaves_saved_regions_alone() -> None
     )
     app.project.models["R"] = Model("R", "k-means", "cells", {"cell_types": [T]}, 2)
     rename = {"samples": [0], "path": ["T"], "name": "B"}
-    found = app.client.post("/api/gates/rename", json=rename).json()
-    assert not found["warnings"]
+    assert app.client.post("/api/gates/rename", json=rename).status_code == 409
     assert app.project.models["R"].options["cell_types"] == [T]
-    # Now T means the same everywhere that it exists, but B already meant something else.
+    # B already means something else here.
     rename = {"samples": [1], "path": ["T"], "name": "B"}
     assert app.client.post("/api/gates/rename", json=rename).status_code == 422
 
-    app.client.post("/api/gates/rename", json={"samples": [0], "path": ["B"], "name": "T"})
     rename = {"samples": [0, 1], "path": ["T"], "name": "New"}
     assert app.client.post("/api/gates/rename", json=rename).json()["warnings"] == []
     assert app.project.models["R"].options["cell_types"] == [{"path": ["New"]}]
@@ -825,7 +823,7 @@ def old_file(
             for hoods in entry.get("neighbourhoods", {}).values():
                 hoods.pop("own", None)
                 hoods.pop("mode", None)
-            for key in ("inputs", "guesses", "called", "trained_from", "shown", "measures"):
+            for key in ("inputs", "guesses", "trained_from", "shown", "measures"):
                 entry.pop(key, None)
         change(manifest)
 

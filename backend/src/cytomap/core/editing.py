@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from cytomap.core.gating import cells_in_shape
-from cytomap.core.provenance import before_rows_change, carry_over, rename_inputs, renaming
+from cytomap.core.provenance import carry_over, rename_inputs, renaming
 from cytomap.core.sample import (
     AXES,
     GatePath,
@@ -223,13 +223,12 @@ def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
         unchecked=set(sample.unchecked),
         runs=dict(sample.runs),
         guesses=set(sample.guesses),
-        made_from=[sample.id],
         shapes=dict(sample.shapes),
         group=sample.group,
         annotation=sample.annotation,
         microns=sample.microns,
     )
-    carry_over(kept, before_rows_change(sample))
+    carry_over(kept, sample)
     return kept
 
 
@@ -340,6 +339,5 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
                     f"{model} in each sample, so they now have none. Find the regions again"
                 )
         merged = subset(merged, first, name)
-    merged.made_from = [i for s in samples for i in s.made_from or [s.id]]
-    carry_over(merged, *(before_rows_change(s) for s in samples))
+    carry_over(merged, *samples)
     return merged, notes

@@ -34,7 +34,7 @@ from cytomap.core.provenance import (
     mark_outdated,
     measured_alike,
     remember,
-    rename_called,
+    rename_in_models,
     rename_inputs,
     renaming,
     set_regions,
@@ -50,7 +50,7 @@ from cytomap.core.sample import (
     Sample,
 )
 from cytomap.jobs import Jobs
-from cytomap.project import Project
+from cytomap.project import Conflict, Project
 
 
 def editing_routes(
@@ -104,11 +104,14 @@ def editing_routes(
             samples = find_all(request.samples)
             if clash := [s.name for s in samples if new in s.gates and new != old]:
                 raise ValueError(f"{clash[0]} already has a cell type called {'/'.join(new)}")
-            moved = renaming(Input("cells", "gate", old), Input("cells", "gate", new))
-            for sample in samples:
-                if old in sample.gates and new != old:
-                    rename_gate(sample, old, new)
-                    rename_called(project.models, sample, moved)
+            if new == old:
+                return
+            having = [sample for sample in samples if old in sample.gates]
+            names = Input("cells", "gate", old), Input("cells", "gate", new)
+            outdated = rename_in_models(project.models, project.samples.values(), having, *names)
+            for sample in having:
+                rename_gate(sample, old, new)
+            must_agree(request.agreed, outdated)
 
         return change(work, request.revision)
 
@@ -131,8 +134,12 @@ def editing_routes(
         def work() -> list[str]:
             samples = find_all(request.samples)
             notes: list[str] = []
+            outdated: list[str] = []
             old = Input(request.data, "channel", (request.name,))
-            moved = renaming(old, Input(request.data, "channel", (new or "",)))
+            now = Input(request.data, "channel", (new or "",))
+            if new:
+                everyone = project.samples.values()
+                outdated = rename_in_models(project.models, everyone, samples, old, now)
             if request.data != "cells":
                 for sample in samples:
                     table = sample.table(request.data, stale=True)
@@ -156,15 +163,14 @@ def editing_routes(
                         if new or k != request.name
                     }
                     if new:
-                        rename_inputs(sample, moved)
-                        rename_called(project.models, sample, moved)
+                        rename_inputs(sample, renaming(old, now))
+                must_agree(request.agreed, outdated)
                 return notes
             for sample in samples:
                 if request.name not in sample.channels:
                     continue
                 if new:
                     rename_channel(sample, request.name, new)
-                    rename_called(project.models, sample, moved)
                 else:
                     lost = remove_channel(sample, request.name)
                     if lost:
@@ -172,6 +178,7 @@ def editing_routes(
                             f"{sample.name}: {', '.join(lost)} kept the same cells, but can no "
                             f"longer be adjusted without {request.name}"
                         )
+            must_agree(request.agreed, outdated)
             return notes
 
         return change(work, request.revision)
@@ -252,6 +259,16 @@ def checked_name(name: str) -> str:
     if "/" in name or "[" in name or "]" in name:
         raise ValueError("Names cannot contain / [ or ]")
     return name
+
+
+def must_agree(agreed: bool, outdated: list[str]) -> None:
+    """Ask before a new name puts regions out of date. Raising this undoes the whole change."""
+    if outdated and not agreed:
+        raise Conflict(
+            "These regions use the old name, so a new one in only some samples puts them out of "
+            f"date, along with anything found from them: {', '.join(outdated)}",
+            can_replace=True,
+        )
 
 
 def draw_gate(samples: list[Sample], gate: NewGate, name: str) -> None:

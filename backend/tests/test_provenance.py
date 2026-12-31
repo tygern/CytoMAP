@@ -281,7 +281,7 @@ def test_every_kind_of_provenance_is_saved(tmp_path: Path) -> None:
         assert loaded.trained_from == model.trained_from and list(loaded.trained_from) == [
             before.id
         ]
-        assert loaded.called == model.called and loaded.shown == model.shown == [1, 2]
+        assert loaded.shown == model.shown == [1, 2]
         assert loaded.came_from == model.came_from and loaded.signature == model.signature
         assert loaded.measures == model.measures and loaded.mode == model.mode
 
@@ -524,11 +524,14 @@ def test_settings_that_had_no_effect_are_not_kept() -> None:
 # What a model was found from stays with it
 
 
-def rename(app: App, sample: int, old: str, new: str) -> list[str]:
-    body = {"samples": [sample], "path": [old], "name": new}
-    response = app.client.post("/api/gates/rename", json=body)
-    assert response.status_code == 200, response.text
-    return list(response.json()["warnings"])
+def rename(
+    app: App, samples: list[int], old: str, new: str, kind: str = "gate", agreed: bool = False
+) -> Any:
+    body: dict[str, Any] = {"samples": samples, "agreed": agreed}
+    if kind == "gate":
+        return app.client.post("/api/gates/rename", json=body | {"path": [old], "name": new})
+    body |= {"name": old, "new_name": new, "data": "cell" if kind == "own" else "cells"}
+    return app.client.post("/api/channels", json=body)
 
 
 def models_only(app: App, folder: Path, *samples: Sample) -> App:
@@ -586,7 +589,7 @@ def test_neighbourhoods_remember_what_chose_their_centres(tmp_path: Path) -> Non
     scan(app, centres=centres)
     divide(app, "R", **own)
     gate(app, "Anchor", -2, 1.7)
-    rename(app, 0, "Anchor", "Start")
+    rename(app, [0], "Anchor", "Start")
     app = reopened(app, tmp_path)
     [sample] = app.project.samples.values()
     assert current(app) == {"R"} and not sample.warnings
@@ -664,34 +667,58 @@ def test_separate_reductions_are_different_measurements(tmp_path: Path) -> None:
     assert refused_on(app, "R", list(app.project.samples)[1])
 
 
-def test_a_new_name_given_to_one_sample_at_a_time_is_followed(tmp_path: Path) -> None:
+def test_a_new_name_in_only_some_samples_asks_first(tmp_path: Path) -> None:
     x, m = [0, 1, 2, 3, 50, 51, 52, 53], [1] * 4 + [7] * 4
-    app = App(*(cells(n, X=x, M=m, gates={"T": [1] * 4 + [0] * 4}) for n in "AB"))
-    chosen = {"cell_types": [{"path": ["T"]}]}
-    divide(app, "R", **ON_M, **chosen, n_clusters=1)
-    divide(app, "Sub", **ON_M, within_model="R", n_clusters=1)
-    assert not rename(app, 0, "T", "CD3")
-    # Something else with the old name is not what the model used.
-    body = {"name": "T", "samples": [0], "vertices": box(49, 60)}
-    axes = {"x": {"name": "X"}, "y": {"name": "Y"}}
-    assert app.client.post("/api/gates", json=body | axes).status_code == 200
-    app = reopened(app, tmp_path)
-    [a, b] = app.project.samples
-    assert app.project.models["R"].options["cell_types"][0]["path"] == ["T"]
-    assert not refused_on(app, "R", a) and app.project.samples[a].labels["R"].tolist()[0] == 1
-    assert not refused_on(app, "R", b) and not rename(app, b, "T", "CD3")
-    assert app.project.models["R"].options["cell_types"][0]["path"] == ["CD3"]
-    app = reopened(app, tmp_path)
-    assert current(app) == {"R", "Sub"} and not refused(app, "R")
+    app = App(*(cells(n, X=x, M=m, N=m, gates={"All": [1] * 8}) for n in "AB"))
     for sample in app.project.samples.values():
-        assert sample.labels["R"].tolist() == [1] * 4 + [0] * 4
+        sample.gates["All", "T"] = np.arange(8) < 4
+    divide(app, "R", **ON_M, cell_types=[{"path": ["All", "T"]}], n_clusters=1)
+    divide(app, "Sub", **named("N"), within_model="R", n_clusters=1)
+    divide(app, "Other", **named("N"))
+    asked = rename(app, [0], "All", "Every")
+    assert asked.status_code == 409 and asked.json()["can_replace"]
+    assert asked.json()["detail"].endswith(": R")
+    assert ("All", "T") in app.project.samples[0].gates and current(app) == {"R", "Sub", "Other"}
 
-    [a, b] = app.project.samples
-    for number in (a, b):
-        body = {"samples": [number], "name": "M", "new_name": "CD4"}
-        assert app.client.post("/api/channels", json=body).status_code == 200
-    assert app.project.models["R"].options["channels"][0]["name"] == "CD4"
-    assert not refused(app, "R")
+    assert rename(app, [0], "All", "Every", agreed=True).status_code == 200
+    app = reopened(app, tmp_path)
+    assert current(app) == {"Other"}
+    models = app.project.models
+    assert models["R"].outdated == "it uses All/T, which was renamed Every/T in A"
+    assert models["Sub"].outdated == "it came from R, which is out of date"
+    # There is nothing more to lose.
+    assert rename(app, list(app.project.samples)[1:], "All", "Whole").status_code == 200
+
+
+def test_centres_can_have_another_name_in_each_sample(tmp_path: Path) -> None:
+    gates = {"Anchor": [1, 0] * 4}
+    app = App(*(cells(n, X=range(8), M=range(8), gates=gates) for n in "AB"))
+    scan(app, centres=[{"path": ["Anchor"]}])
+    divide(app, "D", **(named("M") | {"data": "cell"}))
+    assert rename(app, [0], "Anchor", "Start").status_code == 200
+    app = reopened(app, tmp_path)
+    assert current(app) == {"D"} and not refused(app, "D")
+
+
+@pytest.mark.parametrize("kind", ["gate", "channel", "own"])
+def test_a_new_name_like_the_others_leaves_their_regions_alone(kind: str) -> None:
+    app = App(*(cells(n, X=range(8), M=[1, 9] * 4, gates={"T": [1] * 8}) for n in "AB"))
+    scan(app)
+    for number, name in enumerate(("Old", "New")):
+        if kind == "own":
+            equation(app, name, "[M (average)]", data="cell", samples=[number])
+        else:
+            old = "T" if kind == "gate" else "M"
+            assert rename(app, [number], old, name, kind).status_code == 200
+        on_it = {"data": "cell" if kind == "own" else "cells", "samples": [number]}
+        if kind == "gate":
+            divide(app, f"On {name}", **on_it, cell_types=[{"path": [name]}],
+                   channels=[{"name": "M"}])  # fmt: skip
+        else:
+            divide(app, f"On {name}", **on_it, channels=[{"name": name}])
+    assert rename(app, [0], "Old", "New", kind).status_code == 409
+    assert rename(app, [0], "Old", "New", kind, agreed=True).status_code == 200
+    assert current(app) == {"On New"} and not refused_on(app, "On New", 0)
 
 
 def test_only_values_of_the_cells_that_were_used_matter(tmp_path: Path) -> None:
@@ -813,11 +840,6 @@ def named(name: str, **more: Any) -> dict[str, Any]:
     return {"data": "cells", "channels": [{"name": name}], "intensities": "Sum"} | more
 
 
-def called(app: App, sample: int, old: str, new: str) -> None:
-    body = {"samples": [sample], "name": old, "new_name": new}
-    assert app.client.post("/api/channels", json=body).status_code == 200
-
-
 def reduce(app: App, *samples: int) -> None:
     channels = [{"name": "M"}, {"name": "N"}]
     app.ok("embeddings.reduce", samples=list(samples), data="cells", channels=channels,
@@ -892,19 +914,6 @@ def test_values_made_for_neighbourhoods_matter_after_another_scan(tmp_path: Path
     assert not current(app) and refused(app, "R")
 
 
-def test_a_name_from_before_another_scan_can_be_used_again() -> None:
-    app = App(cells(X=[0, 1, 2, 3, 50, 51, 52, 53], M=[1] * 4 + [7] * 4), two_markers("B"))
-    scan(app)
-    equation(app, "E", "[M (average)]", data="cell")
-    divide(app, "R", data="cell", channels=[{"name": "E"}])
-    body = {"samples": [0], "data": "cell", "name": "E", "new_name": "F"}
-    assert app.client.post("/api/channels", json=body).status_code == 200
-    assert not refused_on(app, "R", 0)
-    scan(app, samples=[0])
-    equation(app, "E", "[M (average)]", data="cell", samples=[0])
-    assert current(app) == {"R"} and not refused_on(app, "R", 0)
-
-
 def test_ties_go_the_same_way_after_a_new_order(tmp_path: Path) -> None:
     a = cells("A", X=range(8), M=[1] * 4 + [7] * 4)
     app = App(a, cells("B", X=range(8), M=[1, 4, 4, 4, 4, 4, 4, 7]))
@@ -943,21 +952,14 @@ def test_old_neighbourhoods_of_another_sample_do_not_matter() -> None:
     assert current(app) == {"D", "E", "Both"}
 
 
-@pytest.mark.parametrize("together", [False, True])
-def test_names_can_be_exchanged(tmp_path: Path, together: bool) -> None:
+def test_names_can_be_exchanged(tmp_path: Path) -> None:
     app = App(two_markers("A"), two_markers("B"))
     both = [{"name": "M"}, {"name": "N"}]
     divide(app, "R", data="cells", channels=both, order_equation="[M] - 2 * [N]",
            order_by="An equation", intensities="Sum")  # fmt: skip
     before = app.project.samples[0].labels["R"]
-    renames = [("M", "Temp"), ("N", "M"), ("Temp", "N")]
-    steps = [(i, *names) for i in (0, 1) for names in renames]
-    if together:
-        steps = [(i, *names) for names in renames for i in (0, 1)]
-    for i, old, new in steps:
-        called(app, i, old, new)
-        options = app.project.models["R"].options
-        assert options["channels"][0]["name"] != options["channels"][1]["name"]
+    for old, new in [("M", "Temp"), ("N", "M"), ("Temp", "N")]:
+        assert rename(app, [0, 1], old, new, "channel").status_code == 200
         assert current(app) == {"R"} and not refused(app, "R")
         for sample in app.project.samples.values():
             np.testing.assert_array_equal(sample.labels["R"], before)
@@ -984,30 +986,6 @@ def test_adding_a_workspace_checks_what_is_already_here(tmp_path: Path) -> None:
     assert "R is out of date" in " ".join(answer["warnings"]) and not current(app)
 
 
-def test_new_samples_know_what_models_call_things(tmp_path: Path) -> None:
-    gates = {"T": [1] * 8 + [0] * 8, "ROI": [1, 1, 1, 0] * 4}
-    app = App(*(cells(n, X=np.arange(16) * 10, M=[1, 9] * 8, gates=gates) for n in "AB"))
-    divide(app, "R", **named("M", cell_types=[{"path": ["T"]}]))
-    rename(app, 0, "T", "CD3")
-    body = {"name": "T", "samples": [0], "vertices": box(75, 155), "replace": True}
-    assert (
-        app.client.post(
-            "/api/gates", json=body | {"x": {"name": "X"}, "y": {"name": "Y"}}
-        ).status_code
-        == 200
-    )
-    app.ok("manage.new_sample", samples=[0], cell_types=[{"path": ["ROI"]}], name="Part")
-    app.ok("manage.merge_samples", samples=[0, 2], name="Alike")
-    app.ok("manage.merge_samples", samples=[0, 1], name="Mixed")
-    app = reopened(app, tmp_path)
-    [_, _, part, alike, mixed] = app.project.samples
-    before = app.project.samples[part].labels["R"]
-    assert not refused_on(app, "R", part) and not refused_on(app, "R", alike)
-    np.testing.assert_array_equal(app.project.samples[part].labels["R"], before)
-    done = app.run("neighbourhoods.apply_model", model="R", samples=[mixed])
-    assert done["status"] == "failed" and "different names" in done["message"]
-
-
 def test_cells_without_a_depth_are_counted_when_shown(tmp_path: Path) -> None:
     app = App(cells(X=[0, 1, 2], Z=[np.nan, np.nan, 0], gates={"T": [0, 1, 1]}))
     assert "2 cells have no Z position" in app.project.samples[0].warnings[0]
@@ -1020,7 +998,7 @@ def test_cells_without_a_depth_are_counted_when_shown(tmp_path: Path) -> None:
 def test_a_guess_belongs_to_its_cell_type(tmp_path: Path) -> None:
     sample, _ = add(tmp_path, cells(X=[0, 0, 20], M=[1, 2, 3]), "X,Y,Z\n0,0,0\n")
     app = App(sample)
-    rename(app, 0, "New", "CD3")
+    rename(app, [0], "New", "CD3")
     (tmp_path / "t.csv").write_text("X,Y,Z\n20,0,0\n")
     app.ok("manage.add_type", file=str(tmp_path / "t.csv"), name="New")
     app = reopened(app, tmp_path)
@@ -1070,10 +1048,10 @@ class Watched:
             for name in "AB"
         ]  # fmt: skip
         self.app = App(*samples)
-        self.names: dict[int, dict[str, Any]] = {
-            n: {name: name for name in LETTERS} for n in self.app.project.samples
-        }
-        """What each sample calls what was called this at first. None if its cells do not agree."""
+        self.names = {n: {name: name for name in LETTERS} for n in self.app.project.samples}
+        """What each sample calls what was called this at first."""
+        self.called: dict[str, dict[str, str]] = {}
+        """What models call these."""
         self.app.ok(
             "neighbourhoods.cell_types_from_values",
             channel="Keep",
@@ -1083,19 +1061,17 @@ class Watched:
             self.draw(n, "T", 60)
             self.draw(n, "C", 60)
         self.stale: set[str] = set()
-        self.seen: dict[tuple[str, int, str], Any] = {}
-        """What each held when regions were found or used there."""
+        self.seen: dict[tuple[str, int, Any], Any] = {}
+        """What each held when regions were found or used there. Centres are lists of types."""
         self.trained: dict[str, list[int]] = {}
         self.parents: dict[str, dict[str, Any]] = {}
         self.scans: dict[int, Any] = {}
         """The cells that were at the centres, or None for all of them."""
-        self.centres: dict[int, str] = {}
+        self.centres: dict[int, tuple[str, ...]] = {}
         """Which types those were."""
         self.chosen: set[tuple[str, int]] = set()
         """Models, and the samples where they were found from chosen centres."""
         self.old_scans: set[int] = set()
-        self.apart: set[tuple[str, int]] = set()
-        """Models, and samples that already had other names for what those were found from."""
         self.runs: dict[int, bytes] = {}
         """Everything that the run which made P placed."""
         self.reduce(True)
@@ -1115,27 +1091,27 @@ class Watched:
         table = sample.neighbourhoods.get("cell") if model in SCANNED else sample
         return None if table is None else table.labels.get(model)
 
-    def held(self, number: int, model: str, what: str) -> Any:
+    def held(self, number: int, model: str, what: Any) -> Any:
         sample = self.sample(number)
         if what == "scale":
             return sample.microns
-        if what in ("C", "CT"):
-            chosen = [self.names[number].get(each, each) for each in what]
-            return np.any([sample.gates[(name,)] for name in chosen], axis=0)
+        if isinstance(what, tuple):
+            return np.any([sample.gates[(name,)] for name in what], axis=0)
         if what == "E":
             table = sample.neighbourhoods.get("cell")
-            return table and table.channels.get(self.names[number][what])
+            return table and table.channels.get(self.called[model][what])
         if what == "T":
-            return sample.gates[(self.names[number]["T"],)]
+            return sample.gates.get((self.called[model]["T"],))
         if what == "P 1":
             return sample.channels.get(what)
         if what in "MN":
-            values = sample.channels[self.names[number][what]]
-            return values[self.held(number, model, "T")] if model == "Typed" else values
+            values = sample.channels.get(self.called[model][what])
+            typed = self.held(number, model, "T") if model == "Typed" else slice(None)
+            return None if values is None or typed is None else values[typed]
         table = sample.neighbourhoods.get("cell") if model in SCANNED else sample
         return table.labels.get(what, 0) if table else 0
 
-    def matches(self, key: tuple[str, int, str]) -> bool:
+    def matches(self, key: tuple[str, int, Any]) -> bool:
         model, number, what = key
         now = self.held(number, model, what)
         if now is None:  # It has gone along with the regions, so far.
@@ -1175,9 +1151,7 @@ class Watched:
             centred = name in SCANNED and self.scans.get(number) is not None
             chosen = [self.centres[number]] if centred else []
             for what in DIRECT[name] + chosen:
-                needs = {what, "T"} if name == "Typed" else {what}
-                known = all(self.names[number][k] is not None for k in needs & {*LETTERS})
-                if known and (held := self.held(number, name, what)) is not None:
+                if (held := self.held(number, name, what)) is not None:
                     self.seen[name, number, what] = np.copy(held)
 
     def forget(self, number: int, *models: str) -> None:
@@ -1185,10 +1159,7 @@ class Watched:
         for key in list(self.seen):
             model, n, what = key
             kept = number in self.trained[model] and what not in DIRECT
-            if what in (
-                "C",
-                "CT",
-            ):  # It may only have been used on these centres, not found from them.
+            if isinstance(what, tuple):  # Maybe only used on these centres, not found from them.
                 kept &= (model, n) in self.chosen
             if n == number and model in models and not kept:
                 del self.seen[key]
@@ -1225,15 +1196,13 @@ class Watched:
 
     def make_own(self, number: int, times: int) -> None:
         name, m = self.names[number]["E"], self.names[number]["M"]
-        if m is not None:
-            text = f"[{m} (average)] * {times}"
-            equation(self.app, name, text, data="cell", samples=[number])
+        text = f"[{m} (average)] * {times}"
+        equation(self.app, name, text, data="cell", samples=[number])
 
     def scan(self, number: int, some: bool) -> None:
-        both = some and self.names[number]["T"] is not None and self.random.integers(2)
-        self.centres[number] = "CT" if both else "C"
-        paths = [self.names[number].get(each, each) for each in self.centres[number]]
-        centres = [{"path": [name]} for name in paths] if some else []
+        both = some and self.random.integers(2)
+        self.centres[number] = ("C", self.names[number]["T"]) if both else ("C",)
+        centres = [{"path": [name]} for name in self.centres[number]] if some else []
         scan(self.app, samples=[number], centres=centres)
         self.scans[number] = np.copy(self.held(number, "", self.centres[number])) if some else None
         self.old_scans.discard(number)
@@ -1244,15 +1213,15 @@ class Watched:
         self.expected()
         first = list(self.names)[:2]
         parents = [p for p in DIRECT[name] if p in DIRECT]
-        calls = [{k: self.names[n][k] for k in "MNTE"} for n in first]
-        used = {"D": "T", "High": "", "Both": ""}.get(name, DIRECT[name])
-        differ = any(calls[0][k] != calls[1][k] for k in used if k in LETTERS)
-        if differ or any(self.labels(n, p) is None for n in first for p in parents):
+        calls = [{k: self.names[n][k] for k in DIRECT[name] if k in LETTERS} for n in first]
+        if calls[0] != calls[1] or any(self.labels(n, p) is None for n in first for p in parents):
             return False
-        (n, m, t), options = (calls[0][k] for k in "NMT"), {"name": name}
+        (n, m, t), options = (calls[0].get(k) for k in "NMT"), {"name": name}
         channels = {"R": [m], "Sub": [n], "Typed": [n], "Deep": [n], "Mix": ["D", m]}
-        channels |= {"Axis": ["P 1"], "Own": [calls[0]["E"]]}
+        channels |= {"Axis": ["P 1"], "Own": [calls[0].get("E")]}
+        called, self.called[name] = self.called.get(name, {}), calls[0]
         if name == "Own" and any(self.held(n, name, "E") is None for n in first):
+            self.called[name] = called
             return False
         if name == "High":
             x = {"kind": "label", "name": "D"}
@@ -1278,6 +1247,7 @@ class Watched:
             done = self.app.run("neighbourhoods.cluster", **options)
             assert (done["status"] == "done") == allowed or "Not enough" in done["message"], done
             if done["status"] != "done":
+                self.called[name] = called
                 return False
         if name == "Axis":
             self.trained_run = self.runs[first[0]]
@@ -1287,29 +1257,15 @@ class Watched:
         self.parents[name] = {parent: self.identity(parent) for parent in parents}
         for number in self.names:
             self.look(name, number)
-        self.apart = {(model, n) for model, n in self.apart if model != name}
-        letters = [k for k in used if k in LETTERS]
-        for number, names in self.names.items():
-            if [names[k] for k in letters] != [calls[0][k] for k in letters]:
-                self.apart.add((name, number))
         self.chosen = {(model, n) for model, n in self.chosen if model != name}
-        self.chosen |= {
-            (name, n) for n in first if {(name, n, "C"), (name, n, "CT")} & {*self.seen}
-        }
+        self.chosen |= {key[:2] for key in self.seen if key[0] == name and key[1] in first
+                        and isinstance(key[2], tuple)}  # fmt: skip
         return True
 
     def use(self, name: str, number: int) -> None:
         """Use a model on one sample, which must work only if everything means the same there."""
-        if (name, number) in self.apart:  # Names are all that it could go by.
-            return
-        if name == "Own" and number not in self.trained[name]:
-            [channel] = self.app.project.models[name].options["channels"]
-            if channel["name"] != self.names[number]["E"]:
-                return
-        used = [w for w in DIRECT[name] if w in LETTERS]
         fits = name not in self.expected()
-        fits &= all(self.names[number][w] is not None for w in used)
-        fits &= name != "Own" or self.held(number, name, "E") is not None
+        fits &= all(self.held(number, name, w) is not None for w in self.called[name])
         fits &= all(self.labels(number, p) is not None for p in DIRECT[name] if p in DIRECT)
         if name in SCANNED:
             fits &= number in self.scans and number not in self.old_scans
@@ -1319,29 +1275,73 @@ class Watched:
         if fits:
             self.look(name, number)
 
-    def rename(self, number: int, letter: str, new: str = "") -> None:
-        sample, old = self.sample(number), self.names[number][letter]
+    def columns(self, number: int, letter: str) -> Any:
+        """Everything of the kind that the letter is, by name."""
+        sample = self.sample(number)
+        if letter == "T":
+            return {path[0]: gate for path, gate in sample.gates.items()}
         table = sample.neighbourhoods.get("cell")
-        if old is None or (letter == "E" and (table is None or old not in table.channels)):
+        return sample.channels if letter in "MN" else table.channels if table else {}
+
+    def rename(self, number: int, letter: str, everywhere: bool, new: str = "") -> None:
+        old = self.names[number][letter]
+        having = [n for n in self.names if old in self.columns(n, letter)]
+        if number not in having:
             return
-        taken = {*sample.channels, *(path[0] for path in sample.gates)}
-        taken |= {*table.channels} if table else set()
-        new = new or next(letter + end for end in ("", "x", "y", "z") if letter + end not in taken)
-        path, body = "/api/channels", {"samples": [number], "name": old, "new_name": new}
+        some = having if everywhere else [number]
+        if not new:
+            taken = {name for n in some for k in "MTE" for name in self.columns(n, k)}
+            theirs = [names[letter] for names in self.names.values()]  # The same as others have.
+            names = [*theirs[:: 1 if self.random.integers(2) else len(theirs)],
+                     *(letter + end for end in ("", "x", "y", "z", "xx", "yy"))]  # fmt: skip
+            new = next(name for name in names if name not in taken)
+        follows = some == having and not any(new in self.columns(n, letter) for n in self.names)
+        using = {name for name, called in self.called.items() if called.get(letter) == old}
+        if letter in "MN":
+            using |= {name for name, called in self.called.items() if old in called.values()}
+        if using:
+            self.expected()
+
+        path, body = "/api/channels", {"samples": some, "name": old, "new_name": new}
         if letter == "E":
             body["data"] = "cell"
         if letter == "T":
-            path, body = "/api/gates/rename", {"samples": [number], "path": [old], "name": new}
-        assert self.app.client.post(path, json=body).status_code == 200
-        self.names[number][letter] = new
+            path, body = "/api/gates/rename", {"samples": some, "path": [old], "name": new}
+        response = self.app.client.post(path, json=body)
+        asks = not follows and bool(using - self.stale)
+        assert response.status_code == (409 if asks else 200), (letter, old, new, response.text)
+        if asks:
+            assert response.json()["can_replace"] and old in self.columns(number, letter)
+            assert set(DIRECT) - current(self.app) == self.stale
+            response = self.app.client.post(path, json=body | {"agreed": True})
+            assert response.status_code == 200, response.text
+        if follows:
+            for name in using:
+                self.called[name] = {
+                    k: new if v == old else v for k, v in self.called[name].items()
+                }
+        else:
+            self.stale |= using
+        for n in self.names if follows else some:
+            for k in "MN" if letter in "MN" else letter:
+                if self.names[n][k] == old:
+                    self.names[n][k] = new
+            if letter == "T":
+
+                def moved(what: Any) -> Any:
+                    if not isinstance(what, tuple):
+                        return what
+                    return tuple(new if name == old else name for name in what)
+
+                self.centres[n] = moved(self.centres.get(n, ()))
+                self.seen = {(m, i, moved(w) if i == n else w): v
+                             for (m, i, w), v in self.seen.items()}  # fmt: skip
 
     def change(self) -> str:
         number = int(self.random.choice(list(self.names)))
         letter = str(self.random.choice(["M", "N"]))
         actual, t = self.names[number][letter], self.names[number]["T"]
         choice = int(self.random.integers(32))
-        if choice in (0, 1, 5, 15, 16, 18, 24, 25) and None in self.names[number].values():
-            return ""
         if choice == 0:
             equation(self.app, actual, f"11 - [{actual}]", samples=[number])
         elif choice == 1:
@@ -1349,7 +1349,7 @@ class Watched:
         elif choice == 2:
             equation(self.app, "Other", f"[X] * {self.random.integers(9)}")
         elif choice in (3, 4):
-            self.rename(number, str(self.random.choice([*LETTERS])))
+            self.rename(number, str(self.random.choice([*LETTERS])), bool(self.random.integers(3)))
         elif choice == 5:
             self.draw(number, t, float(self.random.choice([60, 61, 90.5])))
         elif choice == 6:
@@ -1369,7 +1369,6 @@ class Watched:
             self.app.ok("manage.new_sample", samples=[number], cell_types=[{"path": ["Most"]}])
             made = max(self.app.project.samples)
             self.names[made] = dict(self.names[number])
-            self.apart |= {(name, made) for name, n in self.apart if n == number}
             if number in self.runs:
                 self.runs[made] = self.runs[number]
             for name in DIVIDED:
@@ -1416,20 +1415,24 @@ class Watched:
     def exchange(self, number: int) -> None:
         """Two channels take each other's names, one at a time."""
         m, n = (self.names[number][k] for k in "MN")
-        self.rename(number, "M", "Between")
-        self.rename(number, "N", m)
-        self.rename(number, "M", n)
+        everywhere = bool(self.random.integers(4))
+        if any({names["M"], names["N"]} != {m, n} for names in self.names.values()):
+            return
+        for old, new in ((m, "Between"), (n, m), ("Between", n)):
+            letter = next(k for k in "MN" if self.names[number][k] == old)
+            self.rename(number, letter, everywhere, new)
 
     def merge(self) -> None:
         some = [int(n) for n in self.random.choice(list(self.names), 2, replace=False)]
         if len({self.sample(n).microns for n in some}) > 1:
             return
+        a, b = (self.names[n] for n in some)
+        if {a["M"], a["N"]} != {b["M"], b["N"]}:  # Channels that only one has would be left out.
+            return
         self.expected()
         self.app.ok("manage.merge_samples", samples=some, name="Merged")
         made = max(self.app.project.samples)
-        a, b = (self.names[n] for n in some)
-        self.names[made] = {k: a[k] if a[k] == b[k] else None for k in LETTERS} | {"E": "E"}
-        self.apart |= {(name, made) for name, n in self.apart if n in some}
+        self.names[made] = dict(a)
         alike = self.runs.get(some[0]) == self.runs.get(some[1])
         assert ("P 1" in self.sample(made).channels) == (alike and some[0] in self.runs)
         if alike and some[0] in self.runs:
@@ -1447,17 +1450,12 @@ class Watched:
     folder: Path
 
     def check_names(self) -> None:
-        """Models use the new name of something once every sample does."""
-        for letter in "MNT":
-            called = {names[letter] for names in self.names.values()} - {None}
-            for name, inputs in DIRECT.items() if len(called) == 1 else ():
-                if letter in inputs and name not in {model for model, _ in self.apart}:
-                    options = self.app.project.models[name].options
-                    used = [c["name"] for c in options["channels"]]
-                    used += ["/".join(c["path"]) for c in options["cell_types"]]
-                    assert called <= {*used}, (name, used, called)
-        for model in self.app.project.models.values():
-            used = [c["name"] for c in model.options.get("channels", [])]
+        """Models use the names that things have now."""
+        for name, called in self.called.items():
+            options = self.app.project.models[name].options
+            used = [c["name"] for c in options.get("channels", [])]
+            used += ["/".join(c["path"]) for c in options.get("cell_types", [])]
+            assert {*called.values()} <= {*used}, (name, used, called)
             assert len(used) == len({*used})
 
     def check_imported(self) -> None:
@@ -1485,11 +1483,7 @@ class Watched:
         now = current(self.app)
         assert current(app) == now | {f"{name} (2)" for name in now}
         first = list(app.project.samples)[0]
-        app.client.post(
-            "/api/channels", json={"samples": [first], "name": "P 1", "new_name": "P"}
-        )  # fmt: skip
-        assert current(app) == now | {f"{name} (2)" for name in now}
-        equation(app, "P", "[X] * 3", samples=[first])
+        equation(app, "P 1", "[X] * 3", samples=[first])
         assert current(app) == (now - {"Axis"}) | {f"{name} (2)" for name in now}
 
 
@@ -1513,7 +1507,6 @@ def test_only_what_could_differ_is_out_of_date(seed: int, tmp_path: Path) -> Non
             watched.centres = {again[n]: types for n, types in watched.centres.items()}
             watched.scans = {again[n]: scan for n, scan in watched.scans.items()}
             watched.runs = {again[n]: run for n, run in watched.runs.items()}
-            watched.apart = {(m, again[n]) for m, n in watched.apart}
             watched.chosen = {(m, again[n]) for m, n in watched.chosen}
             watched.old_scans = {again[n] for n in watched.old_scans}
             watched.trained = {m: [again[n] for n in some] for m, some in watched.trained.items()}

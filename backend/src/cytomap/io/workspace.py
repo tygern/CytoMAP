@@ -155,7 +155,6 @@ class _SavedModel(_Saved):
     runs: list[str] = []
     mode: str = ""
     trained_from: dict[str, list[_SavedInput]] = {}
-    called: dict[str, list[_SavedInput]] = {}
     came_from: dict[str, str] = {}
 
 
@@ -527,10 +526,6 @@ def _load_table(
 def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> dict[str, Any]:
     entry = {each.name: getattr(model, each.name) for each in fields(Model)}
     entry["trained_from"] = {key: _save_inputs(i) for key, i in model.trained_from.items()}
-    entry["called"] = {
-        key: [each for name in names for each in _save_inputs({name: ""})]
-        for key, names in model.called.items()
-    }
     if model.centres is not None:
         entry["centres"] = _save_array(archive, f"{place}-centres", model.centres)
     if model.mixture is not None:
@@ -544,10 +539,6 @@ def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> di
 def _load_model(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Model:
     model = Model(**_known(Model, entry))
     model.trained_from = {k: _load_inputs(v) for k, v in entry.get("trained_from", {}).items()}
-    model.called = {
-        key: [name for each in names for name in _load_inputs([each])]
-        for key, names in entry.get("called", {}).items()
-    }
     if entry.get("centres") is not None:
         model.centres = _load_array(archive, entry["centres"])
     if entry.get("mixture") is not None:

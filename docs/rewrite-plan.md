@@ -152,6 +152,8 @@ Other
   from changes, even if it is changed back. They keep their labels, with a warning wherever they are used,
   but cannot be used on more samples until they are found or drawn again. Adding cells does not count: new
   cells have no region.
+- A cell type or channel has one name in every sample. Giving it a new one in only some of them puts the regions
+  that use it out of date, after asking.
 - Regions cannot be used where the same name means something else, such as a principal component of cells
   instead of neighbourhoods, or where neighbourhoods measured the space inside the tissue another way.
 - Only one browser window uses CytoMAP at a time. Opening another takes over, and the first offers to take it back.

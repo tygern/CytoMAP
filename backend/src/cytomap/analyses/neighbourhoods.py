@@ -55,7 +55,6 @@ from cytomap.core.prepare import (
     Scaling,
 )
 from cytomap.core.provenance import (
-    as_called,
     centred_on,
     check_measured,
     mark_outdated,
@@ -494,11 +493,10 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
                     f"{model.name} was found from densities of {kinds[0]}, but those of "
                     f"{sample.name} are for {kinds[1]}. Find regions in samples of one kind"
                 )
-    seen = [as_called(sample, model) for sample in samples]
     measured = model.measures, model.runs, model.mode
-    for sample in seen:
+    for sample in samples:
         check_measured(f"{model.name} was found from", measured, sample, model.data, model.options)
-    data, usable = _values(context, seen, used, model.scaling if together else None)
+    data, usable = _values(context, samples, used, model.scaling if together else None)
     labels = np.zeros(len(data.values), dtype=np.int32)
     labels[usable] = np.array([0, *model.shown])[clustering.predict(model, data.values[usable])]
     result = Result(changed=True)

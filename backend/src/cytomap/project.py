@@ -15,8 +15,8 @@ from cytomap.core.model import Model
 from cytomap.core.provenance import (
     mark_outdated,
     parents,
+    rename_in_model,
     rename_inputs,
-    rename_parents,
     settle,
     within,
 )
@@ -150,8 +150,9 @@ class Project:
         """Make a checked draft current. Samples stay the same objects, with new contents."""
         with self.lock:
             changed = changed or altered(self.samples, draft.samples)
-            settle(self.samples, draft.samples, draft.added, draft.models)
-            mark_outdated([*draft.samples.values(), *draft.added], draft.models)
+            every = [*draft.samples.values(), *draft.added]
+            settle(self.samples.values(), every, draft.models)
+            mark_outdated(every, draft.models)
             samples = {}
             for key, sample in draft.samples.items():
                 samples[key] = self.samples.get(key, sample)
@@ -269,7 +270,6 @@ class Project:
             sample.id = fresh.get(sample.id, sample.id)
         for model in contents.models.values():
             model.trained_from = {fresh.get(k, k): v for k, v in model.trained_from.items()}
-            model.called = {fresh.get(k, k): v for k, v in model.called.items()}
 
     def _renamed(self, contents: workspace.Contents) -> tuple[dict[str, Model], list[str]]:
         """Give incoming regions names that nothing else has, wherever those names are used."""
@@ -304,7 +304,7 @@ class Project:
                 table.origins = {names.get(name, name): o for name, o in table.origins.items()}
         for model in incoming.values():
             model.name = names[model.name]
-            rename_parents(model, moved)
+            rename_in_model(model, moved)
         notes = [f"{old} was added as {new}" for old, new in names.items() if old != new]
         notes += [model.warning for model in incoming.values() if model.outdated]
         return {model.name: model for model in incoming.values()}, notes

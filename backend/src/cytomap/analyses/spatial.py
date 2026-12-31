@@ -1,6 +1,7 @@
 """Measure where cells are compared with each other, and with drawings, regions and surfaces."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -36,7 +37,7 @@ from cytomap.analyses.common import (
 from cytomap.core import distances as measure
 from cytomap.core import surfaces
 from cytomap.core.editing import inside_shape, set_channel, set_gate, set_neighbourhoods
-from cytomap.core.provenance import before_rows_change, carry_over
+from cytomap.core.provenance import carry_over
 from cytomap.core.sample import GatePath, Neighbourhoods, Sample, Surface
 
 SECTION = "Distances and patterns"
@@ -444,7 +445,13 @@ def add_cells(sample: Sample, channels: dict[str, np.ndarray], gate: tuple[str, 
     Neighbourhoods are cleared, since their totals would not include the new cells.
     """
     old, extra = len(sample), len(next(iter(channels.values())))
-    before = before_rows_change(sample)
+    # Dictionaries of columns are changed below, but not the columns in them.
+    before = replace(
+        sample,
+        channels=dict(sample.channels),
+        gates=dict(sample.gates),
+        labels=dict(sample.labels),
+    )
     for name, values in sample.channels.items():
         sample.channels[name] = np.concatenate([values, channels.get(name, np.full(extra, np.nan))])
     for path, member in sample.gates.items():
