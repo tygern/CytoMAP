@@ -913,6 +913,8 @@ export interface components {
         ProjectInfo: {
             /** Path */
             path: string | null;
+            /** Suggested */
+            suggested: string | null;
             /** Instance */
             instance: string;
             /** Unsaved */
@@ -1053,6 +1055,8 @@ export interface components {
             channels: string[];
             /** Labels */
             labels: string[];
+            /** Outdated */
+            outdated: string;
         };
         /** ShownChannel */
         ShownChannel: {

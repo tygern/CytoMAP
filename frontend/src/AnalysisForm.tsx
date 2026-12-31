@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { describeError, runAnalysis, type Analysis, type Job, type Model, type Project } from './api'
 import { ask, differences, listed, Outdated } from './edits'
 import { FileBrowser } from './FileBrowser'
-import { CheckList, chosenSamples, holding, key, meaningOf, mixedNote, NumberInput, NumbersChanged, outdatedNote, shared, Toggle } from './widgets'
+import { CheckList, chosenSamples, holding, key, meaningOf, mixedNote, NumberInput, NumbersChanged, outdatedNote, sameNumbers, shared, Toggle, type Meaning } from './widgets'
 
 /** The parts of a JSON schema that analyses use, plus hints about which control to show. */
 interface Field {
@@ -24,8 +24,8 @@ interface Field {
 type Values = Record<string, unknown>
 /** What a result was made from, with the names of its samples in case they are removed. */
 export interface Submitted { values: Values; samples: { id: number; name: string }[]; seen: Seen }
-/** For each option that is a set of regions, which it was and what its regions were called, in order. */
-type Seen = Record<string, { model: string; names: string[] }>
+/** For each option that is a set of regions, what its numbers stood for when people last looked. */
+type Seen = Record<string, Meaning>
 type CellType = { path: string[]; weight?: number; group?: number | null }
 type Channel = { name: string; weight?: number }
 type Row = Record<string, string>
@@ -89,15 +89,15 @@ export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, o
     if (remembered.get(analysis.id)?.instance !== project.instance) for (const name of ['samples', 'replace']) delete last[name]
     return { ...start, ...last }
   })
-  const namesOf = (name: unknown) => project.models.find((m) => m.name === name)?.names ?? []
+  const meaning = (name: unknown) => meaningOf(`label:${String(name ?? '')}`, project.models)
   /** What the regions were when their numbers were last looked at. */
   const [seen, setSeen] = useState<Seen>(() => {
     const before = initial?.seen ?? (fresh ? undefined : remembered.get(analysis.id)?.seen)
     // Rows that nobody changed start as the regions are now, so there is nothing to compare.
     const untouched = 'groups' in values && values.groups === undefined
     return Object.fromEntries(fields.filter(([, f]) => f.widget === 'model').map(([name]) => {
-      const model = String(values[name] ?? '')
-      return [name, !untouched && before?.[name]?.model === model ? before[name] : { model, names: namesOf(model) }]
+      const now = meaning(values[name])
+      return [name, !untouched && before?.[name]?.column === now.column ? before[name] : now]
     }))
   })
   /** Lists that lost everything in them, where people chose to go on with nothing. */
@@ -110,9 +110,10 @@ export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, o
   const usesSamples = fields.some(([name]) => name === 'samples')
   const samples = usesSamples ? chosenSamples(project, values.samples as number[]) : project.samples
   const model = project.models.find((m) => m.name === values.model)
-  const available = shared(samples, String(values.data ?? model?.data ?? 'cells'))
+  const scan = String(values.data ?? model?.data ?? 'cells')
+  const available = shared(samples, scan)
   const change = (name: string, value: unknown) => {
-    if (name in seen) setSeen((old) => ({ ...old, [name]: { model: String(value), names: namesOf(value) } }))
+    if (name in seen) setSeen((old) => ({ ...old, [name]: meaning(value) }))
     setEmptied((all) => all.filter((n) => n !== name))
     setValues((old) => {
       const next = { ...old, [name]: value }
@@ -136,12 +137,12 @@ export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, o
   const numbered = (name: string) => (name === 'within_model' ? ['within_regions'] : ['groups', 'regions', 'region', 'region_order', 'divide_by'])
     .filter((n) => n in chosen && (n === 'groups' || (chosen[n] ?? '') !== ''))
   const shuffled = visible.map(([name]) => name).filter((name) => {
-    const now = namesOf(chosen[name])
-    return seen[name]?.model && seen[name].model === chosen[name] && now.length > 0 && numbered(name).length > 0
-      && JSON.stringify(now) !== JSON.stringify(seen[name].names)
+    const [now, before] = [meaning(chosen[name]), seen[name]]
+    // Rows also have the names that the regions will get.
+    return before?.column === now.column && now.version !== undefined && numbered(name).length > 0
+      && (!sameNumbers(before, now) || (numbered(name).includes('groups') && before.names.join('\n') !== now.names.join('\n')))
   })
-  const look = (name: string) =>
-    setSeen((old) => ({ ...old, [name]: { model: String(chosen[name]), names: namesOf(chosen[name]) } }))
+  const look = (name: string) => setSeen((old) => ({ ...old, [name]: meaning(chosen[name]) }))
   const startAgain = (name: string) => {
     look(name)
     const defaults = fields.filter(([other]) => numbered(name).includes(other)).map(([other, field]) => [other, field.default])
@@ -210,11 +211,6 @@ export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, o
   }
   const run = async () => {
     setError(null)
-    if (starting || from !== undefined) return
-    if (shuffled.length) {
-      setError('Check the regions first, since they have changed')
-      return
-    }
     const gone = visible.find(([name]) => lost.includes(name))
     if (gone) {
       setError(`Everything chosen for ${gone[1].title ?? gone[0]} is gone. Choose again, or tick “${nothing(gone[0])}”`)
@@ -238,7 +234,7 @@ export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, o
       return
     }
     const body = Object.fromEntries(Object.entries(sending).filter(([, value]) => value !== undefined))
-    if (fieldsOf(analysis).some(([name, field]) => name === 'names' && field.hidden)) body.names = seen.model.names
+    if (fieldsOf(analysis).some(([name, field]) => name === 'names' && field.hidden)) body.names = model?.names
     // Remember the choices that were really used, not those that are gone and may come back.
     const used = { ...values, ...Object.fromEntries(visible.filter(([, f]) => CHOICES.has(f.widget ?? '')).map(([name]) => [name, sending[name]])) }
     const named = (widgets: string[]) => visible.filter(([, f]) => widgets.includes(f.widget ?? ''))
@@ -429,9 +425,11 @@ export function AnalysisForm({ analysis, project, initial, fresh, from, onUse, o
             {shuffled.includes(name) && (
               <NumbersChanged
                 about="wrote these settings" clear="Start again from the current regions" onClear={() => startAgain(name)} onKeep={() => look(name)}
-                before={[`label:${String(chosen[name])}`, ...seen[name].names].join('\n')} now={meaningOf(`label:${String(chosen[name])}`, project.models)}
+                before={seen[name]} now={meaning(chosen[name])}
               />
             )}
+            {name === (fields.some(([n]) => n === 'data') ? 'data' : 'model') && samples.map((s) => s[scan as 'raster' | 'cell']?.outdated)
+              .filter(Boolean).map((note) => <p key={note} role="note" className="notes">{note}</p>)}
             {(lost.includes(name) || emptied.includes(name)) && (
               <Toggle
                 label={nothing(name)} checked={emptied.includes(name)}

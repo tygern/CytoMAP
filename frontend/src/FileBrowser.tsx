@@ -135,7 +135,7 @@ export function FileBrowser({ mode, folder, initialName = '', onClose, onOpen, o
           <form onSubmit={(event) => { event.preventDefault(); void save() }}>
             <input
               autoFocus aria-label="File name" placeholder="File name"
-              value={name} onChange={(event) => setName(event.target.value)}
+              value={name} readOnly={busy} onChange={(event) => setName(event.target.value)}
             />
             <button className="primary" disabled={!name.trim() || !listing || busy}>
               {busy ? 'Saving…' : 'Save'}

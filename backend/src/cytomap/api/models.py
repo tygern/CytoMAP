@@ -36,6 +36,8 @@ class ScanInfo(BaseModel):
     radius: float
     channels: list[str]
     labels: list[str]
+    outdated: str
+    """Why they must be made again before using them, or empty."""
 
 
 class SurfaceInfo(BaseModel):
@@ -60,7 +62,7 @@ class ModelInfo(BaseModel):
     outdated: str
     """Why it must be found or drawn again before relying on it, or empty."""
     version: str
-    """Differs if it was found again and would find other regions."""
+    """Differs if a region number means other cells than before, whatever the regions are called."""
 
 
 class DrawingInfo(BaseModel):
@@ -100,6 +102,8 @@ class NoteInfo(BaseModel):
 
 class ProjectInfo(BaseModel):
     path: str | None
+    suggested: str | None
+    """Where to offer to save it, if it came from a file but no longer holds the same."""
     instance: str
     """Changes when another workspace is opened in place of this one."""
     unsaved: bool

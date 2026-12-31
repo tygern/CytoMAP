@@ -61,7 +61,7 @@ Neighbourhoods and regions
   between spheres and columns, so nearly identical sections could differ.
 - Cells without a value for a marker are left out of its averages, instead of counting as 0. A neighbourhood
   where no cell has a value is blank, even in scans that otherwise repeat MATLAB's averages.
-- The automatic distance for DBSCAN is the same whatever order the cells are listed in.
+- The automatic distance for DBSCAN is the same whatever order the cells and channels are listed in.
 - Plots, gates and tables of neighbourhoods show the average of a channel for each cell. MATLAB's "Fast"
   scan showed sums there, and its "Slow" scan showed averages.
 - "Present or absent" works. In MATLAB it did nothing, because of a spelling difference.
@@ -158,10 +158,11 @@ Other
   what is different first.
 - Adding a cell type marks one cell for each row of the file. If several fit equally well, it picks one and
   says so.
-- Opening a workspace from an earlier version brings some results up to date and lists what changed. The
-  file stays as it was until it is saved. Some things cannot be checked, so correct results can be marked
-  too: all regions found from densities, those drawn on a marker's total, combined regions that were changed
-  in place, and columns of only 0 and 1. Changes made before the file was opened cannot be noticed.
+- A workspace from an earlier version opens as a new one, with its cells, channels, cell types, surfaces and
+  drawings. Its neighbourhoods and regions are left out, and listed, because those versions did not keep
+  enough about how they were found. The file itself does not change.
+- Analyses do not use neighbourhoods after the cells at their centres have changed, until they are made again.
+- Principal components and similar channels cannot be compared, or merged, if separate runs made them.
 - Exported neighbourhoods say whether each channel is a total or an average.
 - Saving asks before replacing a file that another program, or another copy of CytoMAP, has changed.
 - Large images are averaged when they are made smaller, so small bright spots fade but do not vanish.

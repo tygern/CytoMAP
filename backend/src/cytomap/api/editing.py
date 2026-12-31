@@ -31,10 +31,10 @@ from cytomap.core.editing import (
 from cytomap.core.gating import cells_in_polygon, cells_in_shape
 from cytomap.core.model import Model
 from cytomap.core.provenance import (
-    follow,
     mark_outdated,
-    measured_in,
+    measured_alike,
     remember,
+    rename_called,
     rename_inputs,
     renaming,
     set_regions,
@@ -100,15 +100,15 @@ def editing_routes(
         old = tuple(request.path)
         new = (*old[:-1], checked_name(request.name))
 
-        def work() -> list[str]:
+        def work() -> None:
             samples = find_all(request.samples)
             if clash := [s.name for s in samples if new in s.gates and new != old]:
                 raise ValueError(f"{clash[0]} already has a cell type called {'/'.join(new)}")
-            changed = [s for s in samples if old in s.gates and new != old]
-            for sample in changed:
-                rename_gate(sample, old, new)
-            was, now = Input("cells", "gate", old), Input("cells", "gate", new)
-            return follow(project.models, project.samples.values(), changed, was, now)
+            moved = renaming(Input("cells", "gate", old), Input("cells", "gate", new))
+            for sample in samples:
+                if old in sample.gates and new != old:
+                    rename_gate(sample, old, new)
+                    rename_called(project.models, sample, moved)
 
         return change(work, request.revision)
 
@@ -132,10 +132,10 @@ def editing_routes(
             samples = find_all(request.samples)
             notes: list[str] = []
             old = Input(request.data, "channel", (request.name,))
-            now = Input(request.data, "channel", (new or "",))
+            moved = renaming(old, Input(request.data, "channel", (new or "",)))
             if request.data != "cells":
                 for sample in samples:
-                    table = sample.table(request.data)
+                    table = sample.table(request.data, stale=True)
                     if request.name in table.labels or (
                         isinstance(table, Neighbourhoods) and request.name not in table.own
                     ):
@@ -150,24 +150,21 @@ def editing_routes(
                         table.runs[new] = run
                     if isinstance(table, Neighbourhoods):
                         table.own = (table.own - {request.name}) | ({new} if new else set())
-                        if request.name in table.unchecked:
-                            table.unchecked = (table.unchecked - {request.name}) | (
-                                {new} if new else set()
-                            )
                     table.channels = {
                         (new or k) if k == request.name else k: v
                         for k, v in table.channels.items()
                         if new or k != request.name
                     }
                     if new:
-                        rename_inputs(sample, renaming(old, now))
-                if new:
-                    notes += follow(project.models, project.samples.values(), samples, old, now)
+                        rename_inputs(sample, moved)
+                        rename_called(project.models, sample, moved)
                 return notes
-            changed = [sample for sample in samples if request.name in sample.channels]
-            for sample in changed:
+            for sample in samples:
+                if request.name not in sample.channels:
+                    continue
                 if new:
                     rename_channel(sample, request.name, new)
+                    rename_called(project.models, sample, moved)
                 else:
                     lost = remove_channel(sample, request.name)
                     if lost:
@@ -175,8 +172,6 @@ def editing_routes(
                             f"{sample.name}: {', '.join(lost)} kept the same cells, but can no "
                             f"longer be adjusted without {request.name}"
                         )
-            if new:
-                notes += follow(project.models, project.samples.values(), changed, old, now)
             return notes
 
         return change(work, request.revision)
@@ -265,6 +260,7 @@ def draw_gate(samples: list[Sample], gate: NewGate, name: str) -> None:
         raise ValueError("Gates on cells need a channel on each axis")
     parents: list[GatePath] = [tuple(p) for p in gate.parents] or [()]
     shape = GateShape((gate.x.name, gate.y.name), gate.vertices, gate.log)
+    measured_alike(samples, "cells", {"axes": list(shape.axes)})
     for sample in samples:
         inside = inside_shape(sample, shape)
         for parent in parents:
@@ -296,6 +292,7 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
     if gate.parents:
         options["cell_types"] = [{"path": list(path)} for path in gate.parents]
     parents = [ColumnRef(kind="gate", path=path) for path in gate.parents]
+    measures, runs, mode = measured_alike(samples, gate.data, options)
     found = []
     for sample in samples:
         table = sample.table(gate.data)
@@ -311,7 +308,6 @@ def draw_region(project: Project, samples: list[Sample], gate: NewGate, name: st
     for sample in project.samples.values():
         for table in (sample, *sample.neighbourhoods.values()):
             table.labels.pop(name, None)
-    measures, runs, mode = measured_in(samples[0], gate.data, options)
     for i, axis in enumerate((gate.x, gate.y)):
         if axis.kind != "channel":  # Something else can have the same name.
             measures[i], runs[i] = axis.kind, ""

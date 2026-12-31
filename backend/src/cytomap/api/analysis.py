@@ -156,7 +156,7 @@ def _check_result(result: Result) -> None:
         )
 
 
-def describe_model(model: Model, samples: Iterable[Sample]) -> ModelInfo:
+def describe_model(model: Model, samples: Iterable[Sample], version: str) -> ModelInfo:
     settings = model.options
     if "samples" in settings:
         settings = settings | {"samples": model.trained_names(samples)}
@@ -170,7 +170,7 @@ def describe_model(model: Model, samples: Iterable[Sample]) -> ModelInfo:
         settings=settings,
         reusable=not model.outdated and (model.centres is not None or model.mixture is not None),
         outdated=model.outdated,
-        version=model.signature,
+        version=version,
     )
 
 

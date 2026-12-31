@@ -16,12 +16,15 @@ export function SampleTable({ project, onProject, onClose }: {
   /** What people typed that is not saved, by sample and field. It stays in its box. */
   const [unsaved, setUnsaved] = useState<Record<string, { id: number; name: string; what: string; typed: string }>>({})
   const waiting = useRef(new Set<Promise<boolean>>())
+  const newest = useRef(project)
+  useLayoutEffect(() => { newest.current = project }, [project])
   /** Make a change. Answers whether it was made. `what` was typed, and stays if not. */
-  const act = (action: (revision: number) => Promise<Project>, what?: string, about?: Chosen) => {
+  const act = (action: (revision: number) => Promise<Project>, what?: string, about?: Chosen, seen = project) => {
     const work = async () => {
       setError(null)
       try {
-        onProject(await edit(project, action, { about }))
+        newest.current = await edit(seen, action, { about })
+        onProject(newest.current)
         return true
       } catch (reason) {
         if (reason instanceof Outdated) onProject(reason.project)
@@ -53,14 +56,20 @@ export function SampleTable({ project, onProject, onClose }: {
       }}
     />
   )
-  const close = async () => {
-    // Leaving a box saves it, so find out whether that worked before hiding the answer.
+  /** Leaving a box saves it, so wait to hear whether everything worked. */
+  const settled = async () => {
     while (waiting.current.size) {
-      if ((await Promise.all(waiting.current)).includes(false)) return
+      if ((await Promise.all(waiting.current)).includes(false)) return false
       // Something typed meanwhile may be sent next.
       await new Promise((next) => { setTimeout(next) })
     }
-    leaving.current()
+    return true
+  }
+  const close = async () => { if (await settled()) leaving.current() }
+  const sort = async () => {
+    if (!await settled()) return
+    const { current: now } = newest
+    void act((revision) => orderSamples(now.samples.toSorted((a, b) => a.group - b.group).map((s) => s.id), revision), undefined, undefined, now)
   }
   /** Asks about what is still not saved by the time that everything has been answered. */
   const leaving = useRef(() => {})
@@ -133,7 +142,7 @@ export function SampleTable({ project, onProject, onClose }: {
           </table>
           <p className="hint">A value can be anything you measured for the whole sample, such as tumour growth. Leave it blank if you have none.</p>
           <p className="hint">µm per unit is how many micrometres there are in one unit of the positions. It only affects areas, volumes and densities. Distances and radii stay in the units of the positions.</p>
-          <button onClick={() => void act((revision) => orderSamples(samples.toSorted((a, b) => a.group - b.group).map((s) => s.id), revision))}>
+          <button onClick={() => void sort()}>
             Sort by group
           </button>
         </fieldset>

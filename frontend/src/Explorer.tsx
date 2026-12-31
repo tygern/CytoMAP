@@ -15,7 +15,7 @@ import {
 import { PICTURES, savePicture, saveText, type Key, type PictureKind } from './saving'
 import { sharedDeck } from './SharedDrawing'
 import {
-  CheckList, chosenSamples, ColourInput, columnOf, followRegions, holding, key, meaningOf, mixedNote, NumberInput, outdatedNote, readNumber, NumbersChanged,
+  CheckList, chosenSamples, ColourInput, columnOf, holding, key, meaningOf, mixedNote, NumberInput, outdatedNote, readNumber, NumbersChanged, sameNumbers, type Meaning,
   SavedInput, shared, titleOf, Toggle,
 } from './widgets'
 
@@ -82,8 +82,8 @@ interface Settings {
   types: string[]
   model: string
   regions: number[]
-  /** What all of the regions were called when some were chosen, to follow those if the order changes. */
-  names: string[]
+  /** What the numbers of the regions stood for when they were chosen. */
+  meaning?: Meaning
   x: string
   y: string
   z: string
@@ -100,13 +100,13 @@ interface Props {
   showing: boolean
   /** Spots being typed. */
   spots: SpotsDraft | null
-  onSpots: (draft: SpotsDraft | null) => void
+  onSpots: (next: (draft: SpotsDraft | null) => SpotsDraft | null) => void
 }
 
 /** A plot of cells or neighbourhoods, with its own choice of samples and axes. */
 export function Explorer({ project, onProject, onError, showing, spots, onSpots }: Props) {
   const [settings, setSettings] = useState<Settings>(() => ({
-    samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [], names: [],
+    samples: [project.samples[0].id], data: 'cells', types: [], model: '', regions: [],
     x: X, y: Y, z: Z, in3d: false, colour: '', filterBy: '',
   }))
   const [loaded, setLoaded] = useState<Loaded | null>(null)
@@ -131,7 +131,7 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
   const [styles, setStyles] = useState<Record<string, Style>>({})
   const [order, setOrder] = useState<string[]>([])
   /** With what its numbers stood for. See `meaningOf`. */
-  const [slider, setSlider] = useState<{ middle: number; width: number; meaning: string } | null>(null)
+  const [slider, setSlider] = useState<{ middle: number; width: number; meaning: Meaning } | null>(null)
   /** Text in the number boxes that is not a number. */
   const [drafts] = useState(() => new Map<string, string>())
   const [tool, setTool] = useState<Tool | null>(null)
@@ -187,8 +187,8 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
   }
   const types = settings.types.filter((t) => typeNames.includes(t))
   const model = project.models.find((m) => m.name === settings.model && available.labels.includes(m.name))
-  const regions = model ? followRegions(settings.regions, settings.names, model.names) : []
-  const region = model && regions?.length ? { model: model.name, regions } : null
+  const { regions } = settings
+  const region = model && regions.length ? { model: model.name, regions } : null
   const set = (change: Partial<Settings>) => setSettings((old) => ({ ...old, ...change }))
   const wantedAxes = settings.in3d ? [names.x, names.y, names.z] : [names.x, names.y]
   /** The scales that can be set now. Histograms make their own vertical one. */
@@ -198,21 +198,24 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
   const scaleName = (i: number) => (i === 3 ? 'Colour' : ['Horizontal', 'Vertical', 'Depth'][i])
   const scaleColumns = [names.x, names.y, names.z, names.colour]
   const limited = ({ low, high }: AxisSettings) => low !== null || high !== null
-  /** Limits that were set for something else, such as regions that have changed since. */
+  /** Numbers that were chosen for something else, such as regions that have changed since. */
   const doubtful = [
+    ...(region ? [{
+      what: 'regions to plot', column: `label:${region.model}`, meaning: settings.meaning,
+      keep: (meaning: Meaning) => set({ meaning, regions: regions.filter((r) => r <= meaning.names.length) }), clear: () => set({ regions: [] }),
+    }] : []),
     ...scaled.filter((i) => limited(axisSettings[i])).map((i) => ({
-      what: `${scaleName(i).toLowerCase()} limits`, column: scaleColumns[i], meaning: axisSettings[i].meaning ?? '',
-      keep: (meaning: string) => setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, meaning } : a))),
+      what: `${scaleName(i).toLowerCase()} limits`, column: scaleColumns[i], meaning: axisSettings[i].meaning,
+      keep: (meaning: Meaning) => setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, meaning } : a))),
       clear: () => setAxisSettings((all) => all.map((a, j) => (j === i ? { ...a, low: null, high: null } : a))),
     })),
     ...(slider && names.filterBy ? [{
       what: 'slice', column: names.filterBy, meaning: slider.meaning,
-      keep: (meaning: string) => setSlider((old) => old && { ...old, meaning }), clear: () => setSlider(null),
+      keep: (meaning: Meaning) => setSlider((old) => old && { ...old, meaning }), clear: () => setSlider(null),
     }] : []),
-  ].filter(({ column, meaning }) => meaningOf(column, project.models) !== meaning)
+  ].filter(({ column, meaning }) => !sameNumbers(meaning, meaningOf(column, project.models)))
   /** Why it is not clear what to plot. */
-  const unsure = regions === null ? `The regions of ${model!.name} have changed. Choose again which to plot.`
-    : doubtful.length ? `The ${doubtful.map(({ what }) => what).join(' and ')} may now mean something else. Check them beside the plot.` : ''
+  const unsure = doubtful.length ? `The ${doubtful.map(({ what }) => what).join(' and ')} may now mean something else. Check them beside the plot.` : ''
   const narrowed = types.length > 0 || region !== null
 
   const wanted = {
@@ -655,7 +658,7 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
   const editDrawing = (name: string) => {
     const drawing = project.drawings[name]!
     stop()
-    if (drawing.kind === 'spots') onSpots(spotsDraft(project, name, drawing.parts.flat()))
+    if (drawing.kind === 'spots') onSpots(() => spotsDraft(project, name, drawing.parts.flat()))
     else {
       drawOnTissue()
       bind(`adjusting ${name}`, [X, Y], { saved: savedDrawing(project, name) })
@@ -885,12 +888,11 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
           {model?.outdated && <p className="hint">{outdatedNote(model)}</p>}
           {model && (
             <CheckList
-              label="Regions to plot" chosen={(regions ?? []).map(String)}
+              label="Regions to plot" chosen={regions.map(String)}
               options={model.names.map((n, i) => ({ id: String(i + 1), label: n }))}
-              onChange={(ids) => set({ regions: ids.map(Number), names: model.names })}
+              onChange={(ids) => set({ regions: ids.map(Number), meaning: region ? settings.meaning : meaningOf(`label:${model.name}`, project.models) })}
             />
           )}
-          {regions === null && <p role="note" className="hint">{unsure}</p>}
           {narrowed && <Toggle label="Show the rest in grey" checked={grey} onChange={setGrey} />}
         </details>
         <details open>
@@ -1134,7 +1136,7 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
           <div className="buttons">
             <button onClick={() => begin('spots')}>Draw spots</button>
             <button onClick={() => begin('outlines')}>Draw outlines</button>
-            <button onClick={() => { stop(); onSpots(spotsDraft(project, '', [])) }}>Type spots…</button>
+            <button onClick={() => { stop(); onSpots(() => spotsDraft(project, '', [])) }}>Type spots…</button>
           </div>
           <h3>Microscope image</h3>
           <ImagePanel onChange={setImage} onWaiting={setImageWaiting} />
@@ -1165,7 +1167,7 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
                 <button onClick={() => { setParts([...parts, vertices]); setVertices([]); setTool('outlines') }}>Add another</button>
               )}
               {tool === 'spots' && vertices.length > 0 && (
-                <button onClick={() => { onSpots(spotsDraft(project, '', vertices)); stop() }}>Edit positions…</button>
+                <button onClick={() => { onSpots(() => spotsDraft(project, '', vertices)); stop() }}>Edit positions…</button>
               )}
               {tool && vertices.length > 0 && <button onClick={() => setVertices(vertices.slice(0, -1))}>Undo</button>}
               {(closed || tool === 'spots' || tool === 'outlines') && (
@@ -1206,7 +1208,7 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
           const now = meaningOf(column, project.models)
           return (
             <NumbersChanged
-              key={what} about={`chose the ${what}`} before={meaning} now={now} clear={`Clear the ${what}`} onKeep={() => keep(now)} onClear={clear}
+              key={what} about={`chose the ${what}`} before={meaning ?? now} now={now} clear={`Clear the ${what}`} onKeep={() => keep(now)} onClear={clear}
             />
           )
         })}
@@ -1252,7 +1254,7 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
                 </div>
               )}
               {colourModel && colourModel.names.slice(0, LISTED).map((n, i) => (
-                <button key={n + i} title="Show only this region" onClick={() => set({ model: colourModel.name, regions: regions?.length === 1 && regions[0] === i + 1 ? [] : [i + 1], names: colourModel.names })}>
+                <button key={n + i} title="Show only this region" onClick={() => set({ model: colourModel.name, regions: region?.model === colourModel.name && regions.length === 1 && regions[0] === i + 1 ? [] : [i + 1], meaning: meaningOf(colourBy, project.models) })}>
                   <i style={{ background: colourModel.colours[i] }} />{n}
                 </button>
               ))}
@@ -1282,8 +1284,12 @@ export function Explorer({ project, onProject, onError, showing, spots, onSpots 
       </div>
       {spots && (
         <SpotsDialog
-          draft={spots} saved={project.drawings[spots.editing]?.parts.flat()} project={project} onChange={onSpots} onClose={() => onSpots(null)}
-          onSave={async (name, typed) => { if (await keepDrawing(name, 'spots', [typed], spots.editing || null)) onSpots(null) }}
+          draft={spots} saved={project.drawings[spots.editing]?.parts.flat()} project={project} onChange={(next) => onSpots(() => next)} onClose={() => onSpots(() => null)}
+          onSave={async (name, typed) => {
+            if (!await keepDrawing(name, 'spots', [typed], spots.editing || null)) return
+            // Whatever was typed while it was being saved stays, to be saved next.
+            onSpots((now) => (now === spots ? null : now && { ...now, editing: name, known: typed }))
+          }}
         />
       )}
       {saving && (

@@ -38,7 +38,7 @@ from cytomap.core.sample import (
     Table,
 )
 from cytomap.io.problems import explain
-from cytomap.io.upgrade import RULES, upgrade
+from cytomap.io.upgrade import RULES, correct_cells, leave_out
 
 SUFFIX = ".cytomap"
 NUMBERS = "biuf"
@@ -77,7 +77,7 @@ class _Saved(BaseModel):
 
 class _SavedInput(_Saved):
     place: Literal["cells", "raster", "cell"]
-    kind: Literal["channel", "gate", "label", "scale"]
+    kind: Literal["channel", "gate", "label", "scale", "centres"]
     name: list[str]
     among: list[list[str]] = []
     content: str
@@ -90,7 +90,6 @@ class _SavedTable(_Saved):
     labels: _Names = []
     inputs: dict[str, list[_SavedInput]] = {}
     runs: dict[str, str] = {}
-    unchecked: _Names = []
 
 
 class _SavedShape(_Saved):
@@ -106,11 +105,11 @@ class _SavedHoods(_SavedTable):
     radius: float
     dimensions: Literal[2, 3]
     averaged: bool
-    mode: str = ""
+    mode: str
     centres: list[_SavedInput] = []
     outdated: str = ""
     measured: _Names = []
-    own: _Names = []
+    own: _Names
 
 
 class _SavedSurface(_Saved):
@@ -136,7 +135,8 @@ class _SavedSample(_SavedTable):
     shapes: list[_SavedShape] = []
     neighbourhoods: dict[Literal["raster", "cell"], _SavedHoods] = {}
     surfaces: dict[str, _SavedSurface] = {}
-    notes: list[str] = []
+    unchecked: _Names = []
+    guesses: list[list[str]] = []
 
 
 class _SavedModel(_Saved):
@@ -154,9 +154,8 @@ class _SavedModel(_Saved):
     measures: list[str] = []
     runs: list[str] = []
     mode: str = ""
-    trained_on: dict[str, float] = {}
     trained_from: dict[str, list[_SavedInput]] = {}
-    renamed: dict[str, list[_Two[_SavedInput]]] = {}
+    called: dict[str, list[_SavedInput]] = {}
     came_from: dict[str, str] = {}
 
 
@@ -179,8 +178,9 @@ class Contents:
     models: dict[str, Model] = field(default_factory=dict)
     drawings: dict[str, Drawing] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
-    """What was brought up to date in the samples of an older file."""
+    """What was left out or corrected in an older file."""
     older: bool = False
+    """Whether it came from a version that did not keep enough about its regions to use them."""
 
 
 def check(
@@ -311,16 +311,16 @@ def load(path: Path) -> Contents:
             newer = manifest["format_version"] > FORMAT_VERSION
             if newer:
                 raise ValueError("Unknown format")
+            rules = manifest.get("rules", 1)
+            older = rules < RULES
+            notes = leave_out(manifest, path.name) if older else []
             _check_manifest(manifest)
             models = {
                 entry["name"]: _load_model(archive, entry) for entry in manifest.get("models", [])
             }
             samples = [_load_sample(archive, entry) for entry in manifest["samples"]]
-            notes = []
-            rules = manifest.get("rules", 1)
-            older = rules < RULES
             if older:
-                notes = upgrade(samples, models, rules)
+                notes += correct_cells(samples, rules)
             mark_outdated(samples, models)
             return Contents(
                 samples=samples,
@@ -391,7 +391,8 @@ def _save_sample(archive: zipfile.ZipFile | None, place: str, sample: Sample) ->
         ],
         "neighbourhoods": hoods,
         "surfaces": surfaces,
-        "notes": sample.notes,
+        "unchecked": sorted(sample.unchecked & sample.channels.keys()),
+        "guesses": [list(path) for path in sorted(sample.guesses)],
     }
 
 
@@ -401,7 +402,8 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
         group=entry["group"],
         annotation=entry["annotation"],
         microns=float(entry.get("microns", 1)),
-        notes=list(entry.get("notes", [])),
+        unchecked=set(entry.get("unchecked", [])),
+        guesses={tuple(path) for path in entry.get("guesses", [])},
         **_load_table(archive, entry)[0],
     )
     sample.id = entry.get("id") or sample.id
@@ -419,11 +421,9 @@ def _load_sample(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Sample:
             **columns,
             counts=extra["counts"],
             effective_size=extra.get("effective"),
-            # Older files did not say, but such channels have no counterpart in the cells.
-            own=set(saved.get("own", set(columns["channels"]) - set(sample.channels))),
+            own=set(saved["own"]),
             measured={name: extra[f"m{i}"] for i, name in enumerate(saved.get("measured", []))},
-            **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged")},
-            mode=saved.get("mode", ""),
+            **{k: saved[k] for k in ("size", "flat", "radius", "dimensions", "averaged", "mode")},
             centres=_load_inputs(saved.get("centres", [])),
             outdated=saved.get("outdated", ""),
         )
@@ -477,7 +477,6 @@ def _save_table(
             if name in table.labels
         },
         "runs": {name: run for name, run in table.runs.items() if name in table.channels},
-        "unchecked": sorted(table.unchecked & table.channels.keys()),
     }
 
 
@@ -516,7 +515,6 @@ def _load_table(
             "labels": {name: column(f"l{i}") for i, name in enumerate(entry.get("labels", []))},
             "origins": {name: _load_inputs(i) for name, i in entry.get("inputs", {}).items()},
             "runs": dict(entry.get("runs", {})),
-            "unchecked": set(entry.get("unchecked", [])),
         },
         {
             name: column(name)
@@ -529,9 +527,9 @@ def _load_table(
 def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> dict[str, Any]:
     entry = {each.name: getattr(model, each.name) for each in fields(Model)}
     entry["trained_from"] = {key: _save_inputs(i) for key, i in model.trained_from.items()}
-    entry["renamed"] = {
-        key: [_save_inputs({used: "", now: ""}) for used, now in names.items()]
-        for key, names in model.renamed.items()
+    entry["called"] = {
+        key: [each for name in names for each in _save_inputs({name: ""})]
+        for key, names in model.called.items()
     }
     if model.centres is not None:
         entry["centres"] = _save_array(archive, f"{place}-centres", model.centres)
@@ -546,9 +544,9 @@ def _save_model(archive: zipfile.ZipFile | None, place: str, model: Model) -> di
 def _load_model(archive: zipfile.ZipFile, entry: dict[str, Any]) -> Model:
     model = Model(**_known(Model, entry))
     model.trained_from = {k: _load_inputs(v) for k, v in entry.get("trained_from", {}).items()}
-    model.renamed = {
-        key: {Input(*used): Input(*now) for used, now in (_load_inputs(p) for p in pairs)}
-        for key, pairs in entry.get("renamed", {}).items()
+    model.called = {
+        key: [name for each in names for name in _load_inputs([each])]
+        for key, names in entry.get("called", {}).items()
     }
     if entry.get("centres") is not None:
         model.centres = _load_array(archive, entry["centres"])

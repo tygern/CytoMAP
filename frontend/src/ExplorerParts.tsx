@@ -3,7 +3,7 @@ import { useState, type ReactNode } from 'react'
 import { describeError, type Model, type Project } from './api'
 import { sourceOf, workspaceName, type Source } from './edits'
 import { Modal } from './Modal'
-import { key, titleOf, Toggle, type shared } from './widgets'
+import { key, readNumber, titleOf, Toggle, type shared } from './widgets'
 
 export function ColumnPicker({ value, available, models, first, onChange }: {
   value: string
@@ -57,6 +57,7 @@ export function SaveDialog({ title, about, initial, problem, onClose, onSave }: 
   const [agreed, setAgreed] = useState(false)
   const [name, setName] = useState(initial)
   const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
   return (
     <Modal title={title} onClose={onClose}>
       <p>{about}</p>
@@ -66,23 +67,27 @@ export function SaveDialog({ title, about, initial, problem, onClose, onSave }: 
       <footer>
         <form onSubmit={(e) => {
           e.preventDefault()
-          onSave(name.trim()).catch((reason) => setError(describeError(reason)))
+          setBusy(true)
+          onSave(name.trim()).catch((reason) => setError(describeError(reason))).finally(() => setBusy(false))
         }}>
-          <input autoFocus aria-label="Name" placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <button className="primary" disabled={!name.trim() || (problem !== undefined && !agreed)}>Save</button>
+          <input autoFocus aria-label="Name" placeholder="Name" value={name} readOnly={busy} onChange={(e) => setName(e.target.value)} />
+          <button className="primary" disabled={busy || !name.trim() || (problem !== undefined && !agreed)}>Save</button>
         </form>
       </footer>
     </Modal>
   )
 }
 
-/** Read one spot from each line, as X, Y and perhaps Z. */
+/** Read one spot from each line, as X, Y and perhaps Z, separated by tabs, semicolons, commas or spaces. Many countries
+ * write 1,5 for one and a half, so refuse any line that could be read in two ways. */
 export function readSpots(text: string): number[][] {
-  const spots = text.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
-    const spot = line.split(/[\s,;]+/).filter(Boolean).map(Number)
-    if (spot.length < 2 || spot.length > 3 || !spot.every(Number.isFinite)) {
-      throw new Error(`“${line}” should be two or three numbers, such as 120.5, 80`)
-    }
+  const spots = text.split('\n').filter((line) => line.trim()).map((line) => {
+    const mark = ['\t', ';', ','].find((c) => line.includes(c))
+    const parts = mark === '\t' ? line.trimEnd().split(mark) : line.trim().split(mark ?? /\s+/)
+    const spot = parts.map((part) => readNumber(part) ?? Number.NaN)
+    const unclear = mark === ',' && /,\S/.test(line) && /,\s/.test(line)
+    if (unclear || spot.length < 2 || spot.length > 3 || spot.some(Number.isNaN))
+      throw new Error(`“${line.trim().replaceAll('\t', ' | ')}” should be two or three numbers, such as 120.5, 80. Write decimals with a point, not a comma`)
     return spot
   })
   if (!spots.length) throw new Error('Type at least one spot')

@@ -186,9 +186,9 @@ def test_import_notes_name_the_sample_as_it_is_here(app: App, tmp_path: Path) ->
     # Two folders can be called the same, and so can what is said about their samples.
     again = {**body, "samples": [{**choice, "name": "C"}]}
     more = app.client.post("/api/import/csv", json=again).json()["notes"]
-    assert any(note["text"].startswith("C: 2 cells are in the same place") for note in more)
+    assert any(note["text"].startswith("C: some cells in the same place") for note in more)
     texts = [note["text"] for note in added["notes"]]
-    assert any(text.startswith("A (2): 2 cells are in the same place") for text in texts)
+    assert any(text.startswith("A (2): some cells in the same place") for text in texts)
     assert any(text.startswith("A (2): G/G_All.csv: ignored 'Note'") for text in texts)
 
 
@@ -209,3 +209,94 @@ def test_samples_say_which_channels_to_check(app: App) -> None:
     first, second = state(app)["samples"]
     assert (first["unchecked"], second["unchecked"]) == (["M"], [])
     assert first["warnings"] and not second["warnings"]
+
+
+def halves(app: App, algorithm: str, order: str, samples: list[int] | None = None) -> None:
+    options = {"channels": [{"name": "M"}], "algorithm": algorithm, "name": "Halves"}
+    options |= {"order_by": "An equation", "order_equation": order, "data": "cells"}
+    options |= {"number": "Choose myself", "n_clusters": 2, "reach": 0.3, "min_points": 2}
+    app.ok("neighbourhoods.cluster", **options, replace=True, samples=samples or [0, 1])
+
+
+def version(app: App, name: str = "Halves") -> str:
+    return next(model["version"] for model in state(app)["models"] if model["name"] == name)
+
+
+@pytest.fixture
+def split() -> App:
+    """Each sample has ten cells, in two groups that are far apart."""
+    samples = [tissue(), tissue("B")]
+    for sample in samples:
+        sample.channels["M"] = np.where(np.arange(10) < 3, 0.0, 50.0) + np.arange(10)
+        sample.gates[("High",)] = ~sample.gates[("Low",)]
+    return App(*samples)
+
+
+@pytest.mark.parametrize("algorithm", ["k-means", "Gaussian mixture", "DBSCAN"])
+def test_region_numbers_that_mean_other_cells_have_another_version(
+    split: App, algorithm: str
+) -> None:
+    halves(split, algorithm, "[M]")
+    seen = version(split)
+    halves(split, algorithm, "0 - [M]")
+    assert version(split) != (again := seen)
+    groups = [{"name": f"Region {i}", "regions": str(3 - i), "colour": "#000000"} for i in (1, 2)]
+    seen = version(split)
+    swap = {"model": "Halves", "name": "Halves", "replace": True, "samples": None}
+    split.ok("neighbourhoods.annotate", **swap, groups=groups)
+    assert version(split) not in {seen, ""}
+    assert algorithm == "DBSCAN" or version(split) == again  # Back as they were.
+    seen = version(split)
+    halves(split, algorithm, "0 - [M]", [1])
+    assert version(split) != seen
+
+
+@pytest.mark.parametrize("algorithm", ["k-means", "DBSCAN"])
+def test_region_numbers_that_mean_the_same_keep_their_version(
+    split: App, algorithm: str, tmp_path: Path
+) -> None:
+    halves(split, algorithm, "[M]", [0])
+    seen = version(split)
+
+    def same() -> None:
+        assert version(split) == seen
+
+    names = [{"name": n, "regions": str(i), "colour": "#123456"} for i, n in enumerate("PQ", 1)]
+    rename = {"model": "Halves", "name": "Halves", "replace": True, "samples": None}
+    split.ok("neighbourhoods.annotate", **rename, groups=names)
+    same()
+    halves(split, algorithm, "[M]", [0])  # The same regions, found again.
+    same()
+    if algorithm == "k-means":
+        split.ok("neighbourhoods.apply_model", samples=[1], model="Halves")
+        same()
+    split.ok("manage.new_sample", samples=[0], cell_types=[{"path": ["Low"]}], name="Part")
+    same()
+    split.ok("manage.merge_samples", samples=[0, 1])
+    same()
+    split.project.save(tmp_path / "kept.cytomap")
+    more = tmp_path / "more.csv"
+    more.write_text("X,Y,Z,M\n30,30,30,1\n")
+    split.ok("manage.add_type", samples=[0], file=str(more), name="Added")
+    assert split.project.samples[0].n_cells == 11
+    same()
+    split.client.delete("/api/samples/0")
+    same()
+    opened = {"path": str(tmp_path / "kept.cytomap"), "discard": True}
+    split.client.post("/api/project/open", json=opened)
+    if algorithm == "k-means":
+        same()
+    seen = version(split)
+    split.client.get("/api/project")
+    same()
+
+
+def test_raster_regions_keep_their_version_when_used_again(split: App) -> None:
+    scan = {"radius": 2}
+    split.ok("neighbourhoods.neighbourhoods", **scan)
+    options = {"channels": [{"name": "M"}], "algorithm": "k-means", "name": "R", "data": "raster"}
+    split.ok("neighbourhoods.cluster", **options, number="Choose myself", n_clusters=2)
+    seen = version(split, "R")
+    split.ok("neighbourhoods.neighbourhoods", **scan)
+    split.ok("neighbourhoods.apply_model", model="R")
+    assert version(split, "R") == seen

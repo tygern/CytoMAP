@@ -777,3 +777,42 @@ def test_logarithms_do_not_tie_negative_values_to_arrange_by(channels: list[str]
     )  # fmt: skip
     assert column(result["tables"][0], "T").index(1) == 0
     assert any("logarithms were not used" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_the_dbscan_distance_does_not_depend_on_the_order_of_channels(seed: int) -> None:
+    random = np.random.default_rng(seed)
+    across = np.repeat(np.r_[0:200, 202:402], 10).astype(float)
+    marker, rare = random.normal(40, 0.4, 4000), random.random(4000) < 0.075
+    marker += np.where(across < 201, -1, 1) * random.uniform(10, 30, 4000) * rare
+    values = np.column_stack([across, marker])
+    reach = clustering.suggest_reach(values, 10)
+    assert clustering.suggest_reach(values[:, ::-1], 10) == pytest.approx(reach)
+    sizes = np.bincount(DBSCAN(eps=reach, min_samples=10).fit_predict(values) + 1)[1:]
+    assert min(np.sort(sizes)[-2:]) > 1800
+
+
+def test_a_sampled_dbscan_distance_is_close_and_does_not_depend_on_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    random = np.random.default_rng(1)
+    values = np.concatenate([random.normal(at, 1, (3000, 3)) for at in (0, 8)])
+    exact = clustering.suggest_reach(values, 10)
+    monkeypatch.setattr(clustering, "SAMPLED", 2000)
+    reach = clustering.suggest_reach(values, 10)
+    assert reach == pytest.approx(exact, rel=0.1)
+    moved = values[random.permutation(len(values))][:, [2, 0, 1]]
+    assert clustering.suggest_reach(moved, 10) == pytest.approx(reach, rel=1e-9)
+
+
+def test_values_below_0_are_neither_logged_nor_tied() -> None:
+    app = App(cells(gates={"T": [0, 0, 1, 0, 0, 0]}, X=range(6), V=[0, -1, -3, 1, 2, 3]))
+    result = app.ok(
+        "statistics.pseudospace", data="cells", cell_types=kinds("T"), channels=named("V"),
+        intensities="Average per cell", scale="Log", log_order=True, sort_channels=named("V"),
+        smoothing=1,
+    )  # fmt: skip
+    table = result["tables"][0]
+    assert column(table, "T").index(1) == 0
+    assert column(table, "V") == pytest.approx([-1, -1 / 3, 0, 1 / 3, 2 / 3, 1])
+    assert len([note for note in result["notes"] if "below 0" in note]) == 2

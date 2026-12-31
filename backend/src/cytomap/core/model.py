@@ -37,18 +37,16 @@ class Model:
     flat: bool | None = None
     """Whether it was found from densities of areas, not volumes. None if it did not use either."""
     measures: list[str] = field(default_factory=list)
-    """What each of its channels or axes was, such as "own" or "total". See ``measures_in``."""
+    """What each of its channels or axes was, such as "own" or "total". See ``measured_in``."""
     runs: list[str] = field(default_factory=list)
     """Which run made each of its channels or axes, if that matters. See ``Table.runs``."""
     mode: str = ""
     """How the neighbourhoods were made, if it uses their density inside the tissue."""
-    trained_on: dict[str, float] = field(default_factory=dict)
-    """The id of each sample that it was found from, and its micrometres per unit at the time."""
     trained_from: dict[str, Inputs] = field(default_factory=dict)
-    """What it used of the cells in each of those samples, even if their regions have gone since."""
-    renamed: dict[str, dict[Input, Input]] = field(default_factory=dict)
-    """What samples, by id, call something now that this still has the old name for, because not
-    every sample has the new one."""
+    """What it used in each sample that it was found from, by id, even if its regions have gone."""
+    called: dict[str, list[Input]] = field(default_factory=dict)
+    """What samples, by id, call the things in ``uses`` now, in that order. Others use the same
+    names as this does. Empty if the sample was merged from some that did not agree."""
     came_from: dict[str, str] = field(default_factory=dict)
     """The signature that each model it is within or made from had at the time."""
     outdated: str = ""
@@ -57,10 +55,14 @@ class Model:
     colours: list[str] = field(default_factory=list)
     """One for each region, starting from region 1."""
     names: list[str] = field(default_factory=list)
+    shown: list[int] = field(default_factory=list)
+    """The number that each region first found has now, or 0 if it was left out. ``centres`` and
+    ``mixture`` keep their order, so that ties are always settled the same way."""
 
     def __post_init__(self) -> None:
         self.colours = self.colours or region_colours(self.n_clusters)
         self.names = self.names or [f"Region {i + 1}" for i in range(self.n_clusters)]
+        self.shown = self.shown or list(range(1, self.n_clusters + 1))
 
     @property
     def signature(self) -> str:
@@ -79,6 +81,7 @@ class Model:
         numbers = {"centres": self.centres} | (self.mixture or {})
         parts = [self.algorithm, self.data, self.n_clusters, self.scaling, settings]
         parts += [types, names, weights, self.measures, self.runs, self.mode, self.flat]
+        parts += [self.shown]
         parts += [list(self.came_from.values())]
         parts += [[k, v.dtype.str, v.tolist()] for k, v in numbers.items() if v is not None]
         text = json.dumps(parts, sort_keys=True, default=str)
@@ -87,9 +90,7 @@ class Model:
     def trained_names(self, samples: Iterable[Sample]) -> list[str]:
         """What the samples that it was found from are called now."""
         now = {sample.id: sample.name for sample in samples}
-        if not self.trained_on:  # Earlier versions only kept what they were called then.
-            return list(self.options.get("samples") or [])
-        return list(dict.fromkeys(now.get(each, ELSEWHERE) for each in self.trained_on))
+        return list(dict.fromkeys(now.get(each, ELSEWHERE) for each in self.trained_from))
 
     @property
     def warning(self) -> str:

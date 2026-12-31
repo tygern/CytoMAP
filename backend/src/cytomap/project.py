@@ -16,7 +16,7 @@ from cytomap.core.provenance import (
     mark_outdated,
     parents,
     rename_inputs,
-    rename_used,
+    rename_parents,
     settle,
     within,
 )
@@ -70,6 +70,8 @@ class Project:
         self.models: dict[str, Model] = {}
         self.drawings: dict[str, Drawing] = {}
         self.path: Path | None = None
+        self.suggested: Path | None = None
+        """An older file whose cells were opened as a new workspace, which should not replace it."""
         self.unsaved = False
         self.revision = 0
         self.instance = uuid4().hex
@@ -148,8 +150,7 @@ class Project:
         """Make a checked draft current. Samples stay the same objects, with new contents."""
         with self.lock:
             changed = changed or altered(self.samples, draft.samples)
-            settle(self.samples, draft.samples, draft.models)
-            settle({}, dict(enumerate(draft.added)), draft.models)
+            settle(self.samples, draft.samples, draft.added, draft.models)
             mark_outdated([*draft.samples.values(), *draft.added], draft.models)
             samples = {}
             for key, sample in draft.samples.items():
@@ -197,14 +198,14 @@ class Project:
             contents = list(self.samples.values()), self.models, self.drawings
             workspace.save(path, *contents, before_replacing=check)
             self.path, self._on_disk = path, workspace.fingerprint(path)
-            self.unsaved = False
+            self.unsaved, self.suggested = False, None
 
     def open(
         self, path: Path, check: Callable[["Project"], object] = lambda new: None
     ) -> list[str]:
         """``check`` may refuse the new contents before they take the place of the old ones.
 
-        Returns notes about results that were brought up to date.
+        Returns notes. What an older file holds becomes a new workspace, without its regions.
         """
         on_disk = workspace.fingerprint(path)
         contents = workspace.load(path)
@@ -214,12 +215,12 @@ class Project:
             self.samples = {first + key: sample for key, sample in new.samples.items()}
             self._next_id += len(new.samples)
             self.models, self.drawings = contents.models, contents.drawings
-            self.path, self._on_disk = path, on_disk
+            self.path, self._on_disk = (None, None) if contents.older else (path, on_disk)
+            self.suggested = path if contents.older else None
             self.changed()
             self.instance = uuid4().hex
-            self.unsaved = False
-        stale = [m.warning for m in contents.models.values() if m.outdated and contents.older]
-        notes = _update_notes(path, [*contents.notes, *stale]) + _sample_warnings(contents)
+            self.unsaved = contents.older
+        notes = [*contents.notes, *_sample_warnings(contents)]
         self.notes = [Note(text) for text in notes]
         return notes
 
@@ -229,7 +230,6 @@ class Project:
         """Add everything in another workspace, renaming whatever would clash. Returns notes."""
         contents = workspace.load(path)
         _checked(contents, check, path)
-        updated = _update_notes(path, contents.notes)
         with self.lock:
             self._own_ids(contents)
             models, notes = self._renamed(contents)
@@ -239,7 +239,8 @@ class Project:
             self.models, self.drawings = self.models | models, drawings
             self.changed()
             self.add(contents.samples)
-        return [*updated, *_sample_warnings(contents), *notes]
+            notes += mark_outdated(self.samples.values(), self.models)
+        return [*contents.notes, *_sample_warnings(contents), *notes]
 
     def import_models(self, path: str) -> tuple[list[str], list[str]]:
         """Add the regions saved in another workspace, ready to use on these samples.
@@ -247,6 +248,11 @@ class Project:
         Returns their names and any notes.
         """
         contents = workspace.load(Path(path))
+        if contents.older:
+            raise ValueError(
+                f"{Path(path).name} was saved by an earlier version, which did not keep enough "
+                "about its regions to use them here. Find them again in this version first"
+            )
         with self.lock:
             models, notes = self._renamed(contents)
             self.models = self.models | models
@@ -262,9 +268,8 @@ class Project:
         for sample in contents.samples:
             sample.id = fresh.get(sample.id, sample.id)
         for model in contents.models.values():
-            model.trained_on = {fresh.get(k, k): v for k, v in model.trained_on.items()}
             model.trained_from = {fresh.get(k, k): v for k, v in model.trained_from.items()}
-            model.renamed = {fresh.get(k, k): v for k, v in model.renamed.items()}
+            model.called = {fresh.get(k, k): v for k, v in model.called.items()}
 
     def _renamed(self, contents: workspace.Contents) -> tuple[dict[str, Model], list[str]]:
         """Give incoming regions names that nothing else has, wherever those names are used."""
@@ -299,8 +304,7 @@ class Project:
                 table.origins = {names.get(name, name): o for name, o in table.origins.items()}
         for model in incoming.values():
             model.name = names[model.name]
-            model.came_from = {renamed.get(k, k): v for k, v in model.came_from.items()}
-            rename_used(model, moved)
+            rename_parents(model, moved)
         notes = [f"{old} was added as {new}" for old, new in names.items() if old != new]
         notes += [model.warning for model in incoming.values() if model.outdated]
         return {model.name: model for model in incoming.values()}, notes
@@ -328,13 +332,6 @@ def _checked(
     except ValueError as error:
         raise ValueError(f"{path.name} is damaged or is not a CytoMAP workspace") from error
     return new
-
-
-def _update_notes(path: Path, notes: list[str]) -> list[str]:
-    if not notes:
-        return []
-    start = f"{path.name} was saved by an earlier version, so some results were brought up to date"
-    return [f"{start}. The file itself is unchanged until you save", *notes]
 
 
 def check_draft(draft: Draft) -> None:
@@ -414,7 +411,7 @@ def copy_columns(sample: Sample) -> Sample:
 
     copied = own(sample)
     copied.shapes, copied.surfaces = dict(sample.shapes), dict(sample.surfaces)
-    copied.notes = list(sample.notes)
+    copied.guesses = set(sample.guesses)
     copied.neighbourhoods = {scan: own(table) for scan, table in sample.neighbourhoods.items()}
     return copied
 

@@ -57,6 +57,7 @@ def set_gate(
             own = sample.gates[child] if drawn is None else inside_shape(sample, drawn)
             found[child] = own.astype(np.bool_) & np.asarray(within, dtype=np.bool_)
     sample.gates.update(found)
+    sample.guesses.discard(path)
     if shape is None:
         sample.shapes.pop(path, None)
     else:
@@ -182,6 +183,7 @@ def rename_gate(sample: Sample, old: GatePath, new: GatePath) -> None:
     for table in (sample, *sample.neighbourhoods.values()):
         table.gates = {moved(path): values for path, values in table.gates.items()}
     sample.shapes = {moved(path): shape for path, shape in sample.shapes.items()}
+    sample.guesses = set(map(moved, sample.guesses))
     rename_inputs(sample, follow)
 
 
@@ -194,6 +196,7 @@ def remove_gate(sample: Sample, gone: GatePath) -> None:
     for table in (sample, *sample.neighbourhoods.values()):
         table.gates = {path: values for path, values in table.gates.items() if kept(path)}
     sample.shapes = {path: shape for path, shape in sample.shapes.items() if kept(path)}
+    sample.guesses = set(filter(kept, sample.guesses))
 
 
 def lasting_labels(sample: Sample) -> dict[str, np.ndarray]:
@@ -219,7 +222,8 @@ def subset(sample: Sample, rows: np.ndarray, name: str) -> Sample:
         labels={k: v[rows] for k, v in lasting_labels(sample).items()},
         unchecked=set(sample.unchecked),
         runs=dict(sample.runs),
-        notes=list(sample.notes),
+        guesses=set(sample.guesses),
+        made_from=[sample.id],
         shapes=dict(sample.shapes),
         group=sample.group,
         annotation=sample.annotation,
@@ -242,12 +246,20 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
     cleared = {n for s in samples for n in s.labels.keys() - lasting_labels(s).keys()}
     channels, lost_channels = shared("channels")
     labels, lost_labels = shared("labels")
+    # Numbers from separate runs would look as if they could be compared.
+    apart_from = [c for c in channels if len({s.runs.get(c, "") for s in samples}) > 1]
+    channels = [c for c in channels if c not in apart_from]
     gates = list(dict.fromkeys(path for s in samples for path in s.gates))
     notes = [
         f"Left out {kind} that some samples do not have: {', '.join(lost)}"
         for kind, lost in (("channels", lost_channels), ("regions", lost_labels))
         if lost
     ]
+    if apart_from:
+        notes.append(
+            f"Left out {', '.join(apart_from)}, which came from separate runs, so the numbers do "
+            "not mean the same in each sample. Make them again in the new one"
+        )
     if cleared:
         notes.append(
             f"Left out regions of neighbourhoods: {', '.join(sorted(cleared))}. Make "
@@ -271,12 +283,8 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
         gates={p: np.concatenate([flags(s, p) for s in samples]) for p in gates},
         labels={m: np.concatenate([s.labels[m] for s in samples]) for m in labels},
         unchecked={c for s in samples for c in s.unchecked if c in channels},
-        runs={
-            c: ", ".join(sorted(runs))
-            for c in channels
-            if any(runs := {s.runs.get(c, "") for s in samples})
-        },
-        notes=list(dict.fromkeys(note for s in samples for note in s.notes)),
+        runs={c: samples[0].runs[c] for c in channels if c in samples[0].runs},
+        guesses={path for s in samples for path in s.guesses},
         group=samples[0].group,
         annotation=samples[0].annotation,
         microns=samples[0].microns,
@@ -332,5 +340,6 @@ def merge(samples: list[Sample], name: str) -> tuple[Sample, list[str]]:
                     f"{model} in each sample, so they now have none. Find the regions again"
                 )
         merged = subset(merged, first, name)
+    merged.made_from = [i for s in samples for i in s.made_from or [s.id]]
     carry_over(merged, *(before_rows_change(s) for s in samples))
     return merged, notes

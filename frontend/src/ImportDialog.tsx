@@ -104,7 +104,7 @@ export function ImportDialog({ found, onClose, onImport }: {
 
   return (
     <Modal title="Import CSV files" onClose={onClose}>
-      <div className="import">
+      <div className="import" inert={busy}>
         {found.warnings.length > 0 && (
           <details className="warnings" open>
             <summary>{found.warnings.length === 1 ? '1 thing' : `${found.warnings.length} things`} to check</summary>

@@ -129,7 +129,6 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
     _check_names(options)
 
     warnings: list[str] = []
-    lasting: list[str] = []
     tables = [_read(file, warnings) for file in wanted]
     tables = [
         table.rename(columns=_position_columns(file, table, options))
@@ -146,11 +145,6 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
     repeats = len(rows) - len(np.unique(file_of_row * n_cells + cell_of_row))
     if repeats:
         warnings.append(f"{source.name}: ignored {repeats:,} rows repeated within a single file")
-    if guessed:
-        lasting.append(
-            f"{guessed:,} cells are in the same place as another cell, so matching them between "
-            "files that have different columns was a guess"
-        )
 
     def per_cell(channel: str) -> np.ndarray:
         values = rows[channel].to_numpy(dtype=np.float64)
@@ -167,24 +161,28 @@ def load_sample(source: CsvSample, options: CsvOptions) -> tuple[Sample, list[st
 
     if unplaced := int((~np.isfinite(columns["X"]) | ~np.isfinite(columns["Y"])).sum()):
         warnings.append(f"{source.name}: {unplaced:,} cells have no position")
-    if without_z := int((np.isnan(columns["Z"]) & np.isfinite(columns["X"])).sum()):
-        lasting.append(f"{without_z:,} cells have no Z position, so no neighbourhood counts them")
     gates: dict[GatePath, np.ndarray] = {}
     for index, file in enumerate(wanted):
         members = np.zeros(n_cells, dtype=np.bool_)
         members[cell_of_row[file_of_row == index]] = True
         gates[(options.cell_types[file.cell_type],)] = members
-    warnings += [f"{source.name}: {note}" for note in lasting]
-    return Sample(name=source.name, channels=columns, gates=gates, notes=lasting), warnings
+    guesses = {path for path, members in gates.items() if members[guessed].any()}
+    if len(guessed) and not guesses:
+        warnings.append(
+            f"{source.name}: {len(guessed):,} cells are in the same place as another cell, so "
+            "matching them between files that have different columns was a guess"
+        )
+    sample = Sample(name=source.name, channels=columns, gates=gates, guesses=guesses)
+    return sample, [*warnings, *sample.warnings]
 
 
-def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndarray, int]:
+def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndarray, np.ndarray]:
     """Number the cells, giving matching rows of different files the same number.
 
     Files with the same columns are compared on all of them. Others can only be compared on the
     columns that they share, so different cells may look alike. Those are kept apart, and paired in
     the order that they are listed. Rows are never paired if a value known in both is different.
-    Also returns how many cells that affects.
+    Also returns the cells that this affects.
     """
     kinds = _unique(tuple(sorted(table.columns)) for table in tables)
     kind_of_file = [kinds.index(tuple(sorted(table.columns))) for table in tables]
@@ -200,7 +198,7 @@ def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndar
             cells[i] = part
         keys.append(rows.loc[np.unique(found, return_index=True)[1]])
     if len(kinds) == 1:
-        return np.concatenate(cells), 0
+        return np.concatenate(cells), np.empty(0, np.intp)
     start = np.cumsum([0, *(len(key) for key in keys)])
     distinct = pd.concat([key[shared] for key in keys], ignore_index=True)
     place = distinct.groupby(shared, sort=False, dropna=False).ngroup().to_numpy()
@@ -216,7 +214,7 @@ def _match_cells(tables: list[pd.DataFrame], shared: list[str]) -> tuple[np.ndar
     several = known.groupby("place")["kind"].transform("nunique") > 1
     final = known.groupby(["place", "turn"], sort=False).ngroup().to_numpy()
     matched = [final[start[kind_of_file[i]] + part] for i, part in enumerate(cells)]
-    return np.concatenate(matched), int(np.unique(final[crowded & several]).size)
+    return np.concatenate(matched), np.unique(final[crowded & several])
 
 
 def _tell_apart(

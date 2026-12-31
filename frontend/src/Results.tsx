@@ -50,7 +50,7 @@ function ResultView({ job, result, from }: { job: Job; result: Result; from?: So
   return (
     <div className="results">
       <h2>{job.title}</h2>
-      {from !== undefined && <p role="note" className="notes">This is from an earlier workspace, {workspaceName(from)}{from.unsaved && ', with changes that were not saved then'}. It is not from the one that is open now.</p>}
+      {from !== undefined && <p role="note" className="notes">This is from an earlier workspace, {workspaceName(from)}{from.unsaved && ', with changes that were not saved then'}. It is not from the file that is open now.</p>}
       {result.notes.length > 0 && <ul className="notes">{result.notes.map((n) => <li key={n}>{n}</li>)}</ul>}
       {empty && <p>Done.</p>}
       <div className="figures">

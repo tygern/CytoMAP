@@ -294,6 +294,9 @@ def main(data: Path, out: Path, radius: float) -> None:
     }.items():
         done = run("Cellularity", cell_types=chosen["cell_types"], **options)
         table = next(iter(done.values()))
+        named = [list(table["Sample"]), [c.split("/")[-1] for c in table.columns[2:]]]
+        wanted = [[s.name for s in samples], [g["path"][-1] for g in chosen["cell_types"]]]
+        report(f"cellularity, {name}: every sample and type", [1], [named == wanted])
         theirs, mine = read(f"cellularity-{name}-map1").T, table.iloc[:, 2:].to_numpy(float)
         if name == "by-volume":  # Each divides the same numbers by its own size of the tissue.
             count = read("cellularity-number-map1").T

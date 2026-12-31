@@ -289,17 +289,14 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
     if several := int(guessed.sum()):
         notes.append(
             f"{several:,} cells in the file could each be one of several cells in the same place, "
-            "or the same one as another, so which were marked was a guess. If a column of the "
+            "so which were marked was a guess. If a column of the "
             "original files tells them apart, such as a cell number, keep it when importing them"
         )
-        sample.notes = [
-            *sample.notes,
-            f"{several:,} of the {name} cells could each be one of several cells in the same "
-            "place, so which were marked was a guess",
-        ]
     flags = np.zeros(len(sample), dtype=np.bool_)
     flags[place] = True
     set_gate(sample, (name,), flags)
+    if several:
+        sample.guesses.add((name,))
     cleared = bool(len(fresh) and sample.neighbourhoods)
     missing = [c for c in sample.channels if c not in shared]
     if len(fresh):
@@ -322,13 +319,13 @@ def add_type(context: Context, options: AddTypeOptions) -> Result:
 
 
 def match_rows(known: pd.DataFrame, given: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Find the cell that each row of a file is, or -1 for a new one, and which were a guess.
+    """Find the cell that each row of a file is, or -1 for a new one, and which were a guess,
+    because another cell that is left out would also have done.
 
     Every row is a cell of its own, even if it looks like another. A blank is unknown, and may have
     been filled when the sample was imported, so it does not make a cell different. As many rows as
     possible are matched, and after that, as many as possible with cells that are exactly the same.
-    Cells that look the same may differ in ways that were not imported, so choosing between them is
-    always a guess.
+    Cells that look the same may differ in ways that were not imported.
     """
     names = {c: c if c in AXES else f"channel {i}" for i, c in enumerate(known)}
     known, given = known.rename(columns=names), given.rename(columns=names)
@@ -341,7 +338,6 @@ def match_rows(known: pd.DataFrame, given: pd.DataFrame) -> tuple[np.ndarray, np
     known, given = (
         f.assign(row=np.arange(len(f)), extra=f[silent].notna().sum(axis=1)) for f in (known, given)
     )
-    more_given = any(rows and not cells for cells, rows in says.values())
     n = len(known)
     both = pd.concat([known[keys], given[keys]], ignore_index=True)
     alike = both.groupby(keys, dropna=False, sort=False).ngroup().to_numpy()
@@ -356,9 +352,6 @@ def match_rows(known: pd.DataFrame, given: pd.DataFrame) -> tuple[np.ndarray, np
     # those can use the cells that these rows would have had instead.
     same = cells.merge(rows, on=["alike", "turn"], suffixes=("", " given"))
     found[same["row given"]] = same["row"]
-    there, listed = (np.bincount(f["alike"], minlength=len(both)) for f in (cells, rows))
-    unsure = (there > listed) | ((listed > there) & (there > 0) & more_given)
-    guessed |= whole[n:] & unsure[alike[n:]]
 
     known, given = known[~known["row"].isin(same["row"])], given[found < 0]
     pairs = [known.merge(given, on=["X", "Y"], suffixes=("", " given"))]
@@ -366,7 +359,11 @@ def match_rows(known: pd.DataFrame, given: pd.DataFrame) -> tuple[np.ndarray, np
         # Looking at every depth is only for those that do not say theirs.
         blank, unplaced = known["Z"].isna(), given["Z"].isna()
         pairs = [
-            known[~blank].merge(given[~unplaced], on=["X", "Y", "Z"], suffixes=("", " given")),
+            known[~blank].merge(
+                given[~unplaced].assign(**{"Z given": given["Z"]}),
+                on=["X", "Y", "Z"],
+                suffixes=("", " given"),
+            ),
             known.merge(given[unplaced], on=["X", "Y"], suffixes=("", " given")),
             known[blank].merge(given[~unplaced], on=["X", "Y"], suffixes=("", " given")),
         ]
@@ -376,18 +373,16 @@ def match_rows(known: pd.DataFrame, given: pd.DataFrame) -> tuple[np.ndarray, np
     for key in keys:
         if key in ("X", "Y"):
             continue
-        a = near[key].to_numpy()
-        # Matching on Z leaves only one column for it.
-        b = near[f"{key} given"].fillna(near[key]) if key == "Z" else near[f"{key} given"]
-        b = b.to_numpy()
+        a, b = near[key].to_numpy(), near[f"{key} given"].to_numpy()
         agrees &= (a == b) | np.isnan(a) | np.isnan(b)
         exact &= (a == b) | (np.isnan(a) & np.isnan(b))
     near, exact = near[agrees], exact[agrees]
     if len(near):
-        cell_rows, given_rows = near["row"].to_numpy(), near["row given"].to_numpy()
+        cell_rows, given_rows = (near[c].to_numpy(np.intp) for c in ("row", "row given"))
         some, cell, unclear = _one_to_one(cell_rows, given_rows, exact)
         found[some], guessed[some] = cell, unclear
-    return found, guessed
+    left = np.setdiff1d(np.flatnonzero(whole[:n]), found)
+    return found, guessed | (whole[n:] & np.isin(alike[n:], alike[left]))
 
 
 def _one_to_one(
@@ -395,8 +390,8 @@ def _one_to_one(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Use as many of these pairs as possible, with each cell and each row once.
 
-    Returns each row, its cell or -1, and whether that was a guess. If everything that could go
-    together does, it does not matter which goes with which.
+    Returns each row, its cell or -1, and whether a cell that is left out could be there instead.
+    It does not matter which row goes with which of the cells that are used.
     """
     cell_names, cell = np.unique(cells, return_inverse=True)
     row_names, row = np.unique(rows, return_inverse=True)
@@ -421,9 +416,8 @@ def _one_to_one(
         links = csr_array((costs, places), shape=(k, len(there) + k))
         chosen = min_weight_full_bipartite_matching(links)[1]
         found[here] = np.append(there, np.full(k, -1))[chosen]
-    left_out = np.ones(n + m, dtype=np.bool_)
-    left_out[np.flatnonzero(found >= 0)] = left_out[n + found[found >= 0]] = False
-    unclear = np.isin(part[:n], part[left_out])
+    # Something that was left out could have been used instead of what the others there have.
+    unclear = np.isin(part[:n], part[n:][~np.isin(np.arange(m), found)])
     return row_names, np.where(found >= 0, cell_names[found], -1), unclear
 
 
@@ -616,9 +610,6 @@ def export(context: Context, options: ExportOptions) -> Result:
     files: list[tuple[str, pa.Table, np.ndarray]] = []
     notes = []
     model = context.model(options.model) if options.model else None
-    for channel in options.channels:
-        if channel.name in context.models:
-            context.model(channel.name)
     for i, sample in enumerate(samples):
         context.progress(i / len(samples), f"Preparing {sample.name}")
         table = sample.table(options.data)
@@ -730,9 +721,6 @@ def export_prism(context: Context, options: PrismOptions) -> Result:
         raise ValueError("Choose at least one cell type and one channel")
     folder = checked_folder(options.folder)
     done, notes = [], []
-    for channel in options.channels:
-        if channel.name in context.models:
-            context.model(channel.name)
     for sample in context.choose(options.samples):
         notes += unchecked_notes(sample, sample, [c.name for c in options.channels])
         blocks, top, second = [], [], []

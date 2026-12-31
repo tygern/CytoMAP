@@ -233,45 +233,39 @@ export function shared(samples: Sample[], data: string) {
 export const mixedNote = (mixed: string[]) =>
   `${mixed.join(', ')} cannot be used for these samples together, because in some it was made for neighbourhoods and in others it is an average of the cells.`
 
-/** What the numbers of a column stand for. If it is a set of regions, that depends on what they are called. */
-export const meaningOf = (id: string, models: Model[]) =>
-  [id, ...(id.startsWith('label:') ? models.find((m) => `label:${m.name}` === id)?.names ?? [] : [])].join('\n')
+/** What the numbers of a column stand for. For regions, `version` differs once a number means other cells. */
+export interface Meaning { column: string; version?: string; names: string[]; order: string }
+export function meaningOf(column: string, models: Model[]): Meaning {
+  const model = models.find((m) => `label:${m.name}` === column)
+  const { order_by: by, order_name: name, order_equation: equation } = model?.settings ?? {}
+  const order = by === 'One cell type or channel' ? name : by === 'An equation' ? equation : by
+  return { column, version: model?.version, names: model?.names ?? [], order: String(order ?? '') }
+}
+export const sameNumbers = (a: Meaning | undefined, b: Meaning) => a?.column === b.column && a.version === b.version
 
-/** Says that numbers typed for some regions may now mean others, until people choose what to do. */
+/** Says that numbers chosen for some regions may now mean others, until people decide what to do. */
 export function NumbersChanged({ about, before, now, onKeep, onClear, clear }: {
   about: string
-  /** What the numbers stood for, and what they would now. See `meaningOf`. */
-  before: string; now: string
+  before: Meaning; now: Meaning
   onKeep: () => void; onClear: () => void; clear: string
 }) {
-  const [[old, ...were], [next, ...are]] = [before, now].map((meaning) => meaning.split('\n'))
-  const nameOf = (id: string) => id.slice(id.indexOf(':') + 1)
-  const numbered = (names: string[]) => names.map((n, i) => `${i + 1} ${n}`).join(', ') || 'none'
+  const nameOf = ({ column }: Meaning) => column.slice(column.indexOf(':') + 1)
+  const numbered = ({ names, order }: Meaning) =>
+    `${names.map((n, i) => `${i + 1} ${n}`).join(', ')}${before.order !== now.order && order ? `. Numbered by ${order}` : ''}`
   return (
     <div role="note" className="notes">
       <p>
-        {old === next ? `The regions of ${nameOf(next)} have changed since you ${about}.`
-          : `You ${about} for ${nameOf(old)}, which is not available now. They would be used for ${nameOf(next)} instead.`}
+        {before.column === now.column ? `The regions of ${nameOf(now)} have changed since you ${about}. The same number may now mean other cells.`
+          : `You ${about} for ${nameOf(before)}, which is not available now. They would be used for ${nameOf(now)} instead.`}
       </p>
-      {were.length > 0 && <p>Before: {numbered(were)}</p>}
-      {are.length > 0 && <p>Now: {numbered(are)}</p>}
+      {before.names.length > 0 && <p>Before: {numbered(before)}</p>}
+      {now.names.length > 0 && <p>Now: {numbered(now)}</p>}
       <div className="buttons">
         <button type="button" onClick={onClear}>{clear}</button>
         <button type="button" onClick={onKeep}>I have checked the numbers</button>
       </div>
     </div>
   )
-}
-
-/** Where chosen regions are now, by name, or null if the names do not say. */
-export function followRegions(chosen: number[], before: string[], now: string[]): number[] | null {
-  if (before.join('\n') === now.join('\n')) return chosen
-  const once = (names: string[], name: string) => names.filter((n) => n === name).length === 1
-  const found = chosen.map((number) => {
-    const name = before[number - 1]
-    return once(before, name) && once(now, name) ? now.indexOf(name) + 1 : 0
-  })
-  return found.includes(0) ? null : found
 }
 
 export const outdatedNote = (model: Model) =>

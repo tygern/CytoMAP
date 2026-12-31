@@ -29,6 +29,14 @@ def neighbours(points: np.ndarray, k: int = 15) -> np.ndarray:
     return found
 
 
+TRIED = [
+    [10, 0, 0, 0], [20, 0, 0, 0], [60, 0, 0, 0], [10, 500, 0, 0], [10, 0, 500, 0],
+    [10, 300, 300, 0], [15, 0, 0, 1], [30, 0, 0, 1], [60, 0, 0, 1], [15, 2000, 0, 1],
+    [15, 0, 2000, 1], [15, 1000, 1000, 1],
+]  # fmt: skip
+"""The surfaces in reference_more.m: radius, smallest piece, largest hole, and whether 3D."""
+
+
 def main(data: Path, out: Path, image: Path) -> None:
     def read(name: str) -> np.ndarray:
         return pd.read_csv(out / f"{name}.csv", header=None).to_numpy()
@@ -71,7 +79,8 @@ def main(data: Path, out: Path, image: Path) -> None:
     print("Surfaces")
     cells, points = samples[0].positions(), read("surface-points")
     inside, tried = read("surfaces-inside"), read("surfaces")
-    report("surfaces: settings tried", [12, 12], [len(tried), inside.shape[1]])
+    report("surfaces: settings tried", tried[:, :4], np.array(TRIED))
+    report("surfaces: points for each", [len(TRIED)], [inside.shape[1]])
     for i, (radius, piece, hole, deep, size, edge) in enumerate(tried):
         n = 3 if deep else 2
         what = f"{n}D, radius {radius:g}, pieces over {piece:g}, holes up to {hole:g}"

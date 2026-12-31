@@ -15,6 +15,7 @@ from cytomap.analyses.base import (
     Options,
     channel_weights,
     gate_weights,
+    is_shown,
     widget,
 )
 from cytomap.core.model import Model
@@ -83,9 +84,6 @@ def features(
     rows: Sequence[np.ndarray] | None = None,
     scaling: Scaling | None = None,
 ) -> Prepared:
-    for channel in channels:
-        if channel.name in context.models:
-            context.model(channel.name)
     return prepare(
         samples,
         data,
@@ -105,13 +103,7 @@ def features(
 def settings_used(options: Options, leave_out: set[str]) -> dict[str, Any]:
     """The settings that had an effect. Those that the form hides, given the others, had none."""
     values = options.model_dump(mode="json")
-
-    def shown(name: str) -> bool:
-        extra = type(options).model_fields[name].json_schema_extra
-        when: Any = extra.get("when", {}) if isinstance(extra, dict) else {}
-        return all(shown(other) and values[other] in allowed for other, allowed in when.items())
-
-    return {name: v for name, v in values.items() if name not in leave_out and shown(name)}
+    return {n: v for n, v in values.items() if n not in leave_out and is_shown(options, n)}
 
 
 def missing_types(samples: Sequence[Sample], cell_types: Sequence[CellType]) -> list[str]:

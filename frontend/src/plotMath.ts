@@ -1,13 +1,15 @@
 /** Turn channel values into positions and colours on the plot. */
 import type { Model } from './api'
 
+import type { Meaning } from './widgets'
+
 export interface AxisSettings {
   log: boolean
   reverse: boolean
   low: number | null
   high: number | null
   /** What numbers on the axis stood for when its limits were set. See `meaningOf`. */
-  meaning?: string
+  meaning?: Meaning
 }
 export const plainAxis: AxisSettings = { log: false, reverse: false, low: null, high: null }
 

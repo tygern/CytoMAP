@@ -63,10 +63,6 @@ def test_saved_regions_do_not_depend_on_the_other_samples(how: str) -> None:
     again = project.samples[0].neighbourhoods["raster"].labels["Regions"]
     np.testing.assert_array_equal(trained, again)
 
-    project.models["Regions"].scaling = None
-    with pytest.raises(ValueError, match="made by an earlier version"):
-        run(project, use, model="Regions", samples=[2])
-
 
 def test_cells_that_measure_zero_are_still_grouped() -> None:
     sample = tissue()
@@ -300,16 +296,6 @@ def test_densities_of_areas_and_volumes_are_not_mixed() -> None:
     with pytest.raises(ValueError, match="Flat has no depth"):
         run(project, "Find regions or clusters", cell_types=TYPES, counts="Density")
     run(project, "Find regions or clusters", cell_types=TYPES, counts="Composition")
-
-
-def test_older_regions_that_need_no_scale_can_still_be_used() -> None:
-    project = Project([tissue(seed=i, name=str(i)) for i in range(2)])
-    run(project, "Make neighbourhoods", radius=12)
-    options = {"cell_types": TYPES, "counts": "Composition", "normalise_per": "Dataset"}
-    run(project, "Find regions or clusters", samples=[0], **options)
-    project.models["Regions"].scaling = None
-    run(project, "Use earlier regions on other samples", model="Regions", samples=[1])
-    assert "Regions" in project.samples[1].labels
 
 
 def test_a_grid_of_cubes_is_one_piece() -> None:

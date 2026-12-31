@@ -105,6 +105,10 @@ def empty_note(labels: np.ndarray, n_clusters: int, what: str = "regions") -> st
     )
 
 
+SAMPLED = 10_000
+"""How many rows to measure when choosing a distance for DBSCAN."""
+
+
 def suggest_reach(values: np.ndarray, min_points: int) -> float:
     """A distance for DBSCAN: the bend in how far rows are from their ``min_points``th neighbour.
 
@@ -112,10 +116,11 @@ def suggest_reach(values: np.ndarray, min_points: int) -> float:
     are taken to be outliers, because identical rows can put the bend too early.
     """
     few = values
-    if len(values) > 2000:
-        # Evenly spread over the sorted rows, so that their order in the file does not matter.
-        order = np.lexsort(values.T[::-1])
-        few = values[order[np.linspace(0, len(values) - 1, 2000).round().astype(int)]]
+    if len(values) > SAMPLED:
+        # Choose at random, but the same ones whatever order the rows and columns are listed in.
+        columns = values.T[np.lexsort(np.sort(values, axis=0)[::-1])]
+        order = np.lexsort(columns)
+        few = values[order[np.random.default_rng(0).choice(len(values), SAMPLED, replace=False)]]
     k = min(max(min_points, 2), len(values))
     search = NearestNeighbors(n_neighbors=k, algorithm="kd_tree", n_jobs=-1).fit(values)
     far = np.sort(search.kneighbors(few)[0][:, -1])

@@ -690,7 +690,7 @@ try {
     assert.ok(await reuse.locator('option[value=Dense]').isDisabled())
     step('forms notice what has changed')
 
-    // Regions are followed by name when their order changes, and people choose again when that is not possible
+    // When the numbers of regions mean other cells, people look at them again, but not once they are as they were
     await analyseBehind('neighbourhoods.cluster', {
       samples: [0], name: 'Halves', data: 'cells', channels: [{ name: 'Low' }],
       algorithm: 'k-means', number: 'Choose myself', n_clusters: 2,
@@ -715,14 +715,15 @@ try {
     await classes(['Higher', 'Lower'], [2, 1])
     await pane.getByLabel('Save as CSV').selectOption('plotted')
     await warns('Nothing was saved, because')
-    await loaded()
+    await pane.getByText('The regions of Classes have changed since you chose the regions to plot').waitFor()
     await classes(['Lower', 'Higher'], [1, 2])
+    await hear()
     await choose('Vertical axis', 'Tenth')
     assert.deepEqual([await tick('Lower').isChecked(), await tick('Higher').isChecked()], [true, false])
     assert.deepEqual(rowsOf(await csv('plotted')), lower)
     await classes(['Same', 'Same'], [2, 1])
     await pane.getByLabel('Vertical axis').selectOption({ label: 'Y' })
-    await pane.getByRole('alert').filter({ hasText: 'Choose again which to plot' }).waitFor()
+    await pane.getByRole('alert').filter({ hasText: 'The regions to plot may now mean something else' }).waitFor()
     assert.ok(await pane.getByLabel('Save as CSV').isDisabled())
     await choose('Only regions from', 'Everything')
     step('plots keep to the regions that were chosen')

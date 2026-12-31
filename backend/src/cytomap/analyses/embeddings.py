@@ -111,7 +111,8 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
     """Place similar rows close together in a picture. The result is saved as two channels."""
     if options.data == "cells" and not options.channels:
         raise ValueError("Choose at least one channel to compare individual cells")
-    samples = context.choose(options.samples)
+    # In the same order every time, because rounding depends on it.
+    samples = sorted(context.choose(options.samples), key=lambda sample: sample.id)
     name = options.name.strip() or options.method
     _check_free(samples, options.data, [f"{name} 1", f"{name} 2"])
     data = features(
@@ -185,10 +186,10 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
     context.progress(0.95, "Saving")
     full = np.full((len(values), 2), np.nan)
     full[rows] = placed
-    # The same values arranged the same way are the same measurement, whenever that was done.
+    # The same samples placed the same way are the same measurement, whenever that was done.
+    ids = " ".join(sample.id for sample in samples).encode()
     runs = [
-        hashlib.blake2b(chosen.tobytes() + full[:, axis].tobytes(), digest_size=8).hexdigest()
-        for axis in (0, 1)
+        hashlib.blake2b(ids + full[:, axis].tobytes(), digest_size=8).hexdigest() for axis in (0, 1)
     ]
     for i, sample in enumerate(samples):
         table = sample.table(options.data)
@@ -207,7 +208,9 @@ def reduce(context: Context, options: EmbeddingOptions) -> Result:
     traces: list[dict[str, object]] = []
     if states is not None:
         colour_by = [(f"State {k + 1}", states == k) for k in range(options.states)]
-    for title, member in colour_by or [(s.name, owner == i) for i, s in enumerate(samples)]:
+    for title, member in colour_by or [
+        (s.name, owner == samples.index(s)) for s in context.choose(options.samples)
+    ]:
         drawn = few[member[few]]
         colour = plots.CATEGORICAL[len(traces) % len(plots.CATEGORICAL)]
         marker = {"size": 3, "color": colour}

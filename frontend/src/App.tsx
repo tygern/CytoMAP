@@ -4,7 +4,7 @@ import {
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
 import { AnalysisForm, type Submitted } from './AnalysisForm'
-import { ask, differences, listed, Outdated, sourceOf, started, workspaceName, type Care, type Source } from './edits'
+import { ask, differences, listed, opened, Outdated, sourceOf, started, workspaceName, type Care, type Source } from './edits'
 import { Explorer } from './Explorer'
 import type { SpotsDraft } from './ExplorerParts'
 import { FileBrowser } from './FileBrowser'
@@ -70,15 +70,18 @@ export default function App() {
   const looked = useRef<Project | null>(null)
   const browse = (mode: 'open' | 'save') => { looked.current = project; setBrowsing(mode) }
   /** The workspace that the tabs belong to. */
-  const [known, setKnown] = useState<{ instance: string; name: string } | null>(null)
+  const [known, setKnown] = useState<{ instance: string; name: string; path: string | null } | null>(null)
   const [replaced, setReplaced] = useState('')
-  if (project && (known?.instance !== project.instance || known.name !== workspaceName(project))) {
-    const next = { instance: project.instance, name: workspaceName(project) }
+  if (project && (known?.instance !== project.instance || known.path !== project.path)) {
+    const next = { instance: project.instance, name: workspaceName(project), path: project.path }
     if (known && known.instance !== next.instance) {
       // Somebody opened it from another window, and nothing here belongs to it.
       setReplaced(`Another workspace, ${next.name}, was opened from another window. Earlier results and settings now say which workspace they are from. `
         + 'Plots have started again, and any outline being drawn was not saved.')
     }
+    // Saving for the first time gives the file that everything here belongs to.
+    if (known?.instance === next.instance && !known.path)
+      setTabs((all) => all.map((t) => (t.source?.instance === next.instance && !t.source.path ? { ...t, source: { ...t.source, path: next.path } } : t)))
     setKnown(next)
   }
 
@@ -86,7 +89,10 @@ export default function App() {
     if (!watched.current.has(id)) setUnfinished((all) => (all.includes(id) ? all : [...all, id]))
   }
   /** Answers can arrive out of order, so never go back to an older one. */
-  const hear = (next: Project) => setProject((now) => (now && next.revision < now.revision ? now : next))
+  const hear = (next: Project) => {
+    opened(next.instance)
+    setProject((now) => (now && next.revision < now.revision ? now : next))
+  }
 
   /** Opening or changing the workspace may bring notes, which stay until they are dismissed. */
   const update = (next: Project) => {
@@ -186,7 +192,7 @@ export default function App() {
     setNotes([])
     setReplaced('')
     update(next)
-    setKnown({ instance: next.instance, name: workspaceName(next) })
+    setKnown({ instance: next.instance, name: workspaceName(next), path: next.path })
     const plot = newPlot()
     setTabs([plot])
     setActive(plot.id)
@@ -211,10 +217,15 @@ export default function App() {
   }
   const dismiss = () => dismissNotes(project!.notes.map((note) => note.id)).then(hear, (reason) => setError(describeError(reason)))
 
-  const change = (id: number, next: Partial<Tab>) => setTabs((all) => all.map((t) => (t.id === id ? { ...t, ...next } : t)))
-  /** Where a tab is from, if another workspace has been opened since. */
-  const earlier = ({ source }: Tab) => (source && source.instance !== project?.instance ? source : undefined)
+  const change = (id: number, next: Partial<Tab> | ((tab: Tab) => Partial<Tab>)) =>
+    setTabs((all) => all.map((t) => (t.id === id ? { ...t, ...(typeof next === 'function' ? next(t) : next) } : t)))
+  /** Where a tab is from, if that is not what is open now. Settings can still be used after saving as another file, but
+   * a result belongs to the file that it was made from. */
+  const earlier = ({ kind, source }: Tab) => (source && project
+    && (source.instance !== project.instance || (kind === 'job' && source.path !== project.path)) ? source : undefined)
   const analysisOf = (tab: Tab) => tab.analysis ?? analyses.find((a) => a.title === tab.title)
+  /** Where to offer to save it. */
+  const file = project?.path ?? project?.suggested
   const ready = project !== null && project.samples.length > 0
   const sections = [...new Set(analyses.map((a) => a.section))].toSorted((a, b) => place(a) - place(b))
   return (
@@ -294,7 +305,7 @@ export default function App() {
             {tabs.map((tab) => (
               // Other tabs stay alive but hidden, so that nothing is lost when switching.
               <div key={tab.id} className="pane" hidden={tab.id !== active}>
-                {tab.kind === 'plot' && <Explorer key={project.instance} project={project} onProject={update} onError={setError} showing={tab.id === active} spots={tab.spots ?? null} onSpots={(spots) => change(tab.id, { spots })} />}
+                {tab.kind === 'plot' && <Explorer key={project.instance} project={project} onProject={update} onError={setError} showing={tab.id === active} spots={tab.spots ?? null} onSpots={(next) => change(tab.id, ({ spots = null }) => ({ spots: next(spots) }))} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
                     analysis={tab.analysis!} project={project} initial={tab.submitted} fresh={tab.fresh} from={earlier(tab) && workspaceName(earlier(tab)!)} onProject={update}
@@ -346,8 +357,8 @@ export default function App() {
       {browsing && (
         <FileBrowser
           mode={browsing} onClose={() => setBrowsing(null)} onOpen={open} onSave={save}
-          initialName={project?.path ? fileName(project.path) : ''}
-          folder={browsing === 'save' && project?.path ? folderOf(project.path) : undefined}
+          initialName={file ? fileName(file) : ''}
+          folder={browsing === 'save' && file ? folderOf(file) : undefined}
         />
       )}
       {choosing && (

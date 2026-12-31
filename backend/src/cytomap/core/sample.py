@@ -25,10 +25,10 @@ class Input(NamedTuple):
 
     place: DataType
     """The table that holds it. What neighbourhoods add up from the cells is held by the cells."""
-    kind: Literal["channel", "gate", "label", "scale"]
+    kind: Literal["channel", "gate", "label", "scale", "centres"]
     name: tuple[str, ...]
     among: tuple[GatePath, ...] = ()
-    """If only the values for cells of these types were used."""
+    """If only the values for cells of these types were used, or which were at the centres."""
 
 
 Inputs = dict[Input, str]
@@ -49,7 +49,7 @@ class Table:
     """What the regions in ``labels`` were found from."""
     runs: dict[str, str] = field(default_factory=dict, kw_only=True)
     """Which run made each channel that means nothing beside those of other runs, such as principal
-    components. "?" for ones from earlier versions, which did not say."""
+    components."""
     unchecked: set[str] = field(default_factory=set, kw_only=True)
     """Columns of 0 and 1 from earlier versions. If an equation made them, blanks may be wrong."""
 
@@ -92,10 +92,9 @@ class Neighbourhoods(Table):
     """Channels worked out for the neighbourhoods themselves, such as from an equation. They are
     neither totals nor averages of a channel that the cells have."""
     mode: str = ""
-    """How they were made: Corrected, MATLAB fast or MATLAB slow. Blank if an older file did not
-    say."""
+    """How they were made: Corrected, MATLAB fast or MATLAB slow."""
     centres: Inputs = field(default_factory=dict)
-    """The cell types that were put at the centres, if any were chosen, as they were then."""
+    """The cells that were put at the centres, if any types were chosen, as they were then."""
     outdated: str = ""
     """Why they should be made again, such as "T, which chose their centres, has changed"."""
     averaged: bool = False
@@ -140,7 +139,6 @@ class Neighbourhoods(Table):
         self.channels[name] = np.where(np.isfinite(values), values, np.nan)
         self.measured.pop(name, None)
         self.runs.pop(name, None)
-        self.unchecked.discard(name)
         self.own.add(name)
 
     def forget(self, *, channel: str | None = None, gate: GatePath | None = None) -> None:
@@ -206,10 +204,12 @@ class Sample(Table):
     """Drawn gates only: others came from the imported files."""
     neighbourhoods: dict[Scan, Neighbourhoods] = field(default_factory=dict)
     surfaces: dict[str, Surface] = field(default_factory=dict)
-    notes: list[str] = field(default_factory=list)
-    """What to know about its cells for as long as it is used, such as that some were a guess."""
+    guesses: set[GatePath] = field(default_factory=set)
+    """Cell types from files that did not say which of several similar cells they meant."""
     id: str = field(default_factory=lambda: uuid4().hex)
     """Stays the same when the sample is renamed, changed or saved."""
+    made_from: list[str] = field(default_factory=list)
+    """The ids of the samples that this is a copy of, until it is in the workspace."""
 
     @property
     def n_cells(self) -> int:
@@ -218,17 +218,19 @@ class Sample(Table):
     @property
     def warnings(self) -> list[str]:
         """What to say wherever its values are used."""
-        tables = (self, *self.neighbourhoods.values())
-        names = sorted({name for table in tables for name in table.unchecked})
-        return [
-            *(f"{self.name}: {note}" for note in self.notes),
-            *(
-                self.scan_note(scan)
-                for scan, table in self.neighbourhoods.items()
-                if table.outdated
-            ),
-            *([self.unchecked_note(names)] if names else []),
-        ]
+        found = [self.scan_note(s) for s, table in self.neighbourhoods.items() if table.outdated]
+        if without_z := int(np.isnan(self.channels.get("Z", np.zeros(0))).sum()):
+            found.append(
+                f"{self.name}: {without_z:,} cells have no Z position, so no neighbourhood counts "
+                "them"
+            )
+        if self.guesses:
+            names = ", ".join(sorted(map("/".join, self.guesses)))
+            found.append(
+                f"{self.name}: some cells in the same place look alike, so which of them are "
+                f"{names} was a guess"
+            )
+        return [*found, *([self.unchecked_note(sorted(self.unchecked))] if self.unchecked else [])]
 
     def scan_note(self, scan: Scan) -> str:
         return (
@@ -243,11 +245,15 @@ class Sample(Table):
             "been counted as 0 or 1"
         )
 
-    def table(self, data: DataType) -> Table:
+    def table(self, data: DataType, stale: bool = False) -> Table:
+        """The cells or neighbourhoods. Every analysis gets them here, so that none can use
+        neighbourhoods that are out of date, unless it says that ``stale`` ones will do."""
         if data == "cells":
             return self
         if data not in self.neighbourhoods:
             raise ValueError(f"{self.name} has no {SCAN_NAMES[data]}. Make them first")
+        if self.neighbourhoods[data].outdated and not stale:
+            raise ValueError(self.scan_note(data))
         return self.neighbourhoods[data]
 
 

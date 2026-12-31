@@ -231,15 +231,6 @@ def _check_dimensions(samples: Sequence[Sample], data: DataType, *used: object) 
         )
 
 
-def needs_scaling(counts: Normalisation | None, intensities: IntensityNormalisation | None) -> bool:
-    """Whether normalising depends on which rows are normalised together.
-
-    Give None for whichever of cell types and channels are not used.
-    """
-    together = (*_TOGETHER, Normalisation.COMPOSITION_AND_DENSITY)
-    return counts in together or (intensities is not None and _AS_COUNTS[intensities] in together)
-
-
 def normalise(
     values: Floats,
     info: Floats,

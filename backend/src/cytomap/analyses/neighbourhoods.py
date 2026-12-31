@@ -1,6 +1,8 @@
 """Make neighbourhoods, and divide cells or neighbourhoods into regions."""
 
+import copy
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Annotated, Literal
 
 import numpy as np
@@ -51,18 +53,19 @@ from cytomap.core.prepare import (
     Normalisation,
     Prepared,
     Scaling,
-    needs_scaling,
 )
 from cytomap.core.provenance import (
+    as_called,
+    centred_on,
     check_measured,
-    content_of,
     mark_outdated,
-    measured_in,
+    measured_alike,
+    parents,
     record,
     remember,
     set_regions,
 )
-from cytomap.core.sample import Input, Neighbourhoods, Sample, Table
+from cytomap.core.sample import Neighbourhoods, Sample, Table
 
 SECTION = "Neighbourhoods and regions"
 Radius = Annotated[float, Field(gt=0, title="Radius")]
@@ -138,10 +141,7 @@ def neighbourhoods(context: Context, options: NeighbourhoodOptions) -> Result:
                 options.calculation,
                 chosen,
             )
-            table.centres = {
-                used: content_of(sample, used)
-                for used in (Input("cells", "gate", path) for path in gates)
-            }
+            table.centres = centred_on(sample, gates)
         made.append((sample, table))
         used = table.counts > 0
         average = table.counts[used].mean() if used.any() else 0
@@ -229,10 +229,6 @@ def _values(
     """The values to compare, and which rows have all of them."""
     if options.data == "cells" and not options.channels:
         raise ValueError("Choose at least one channel to compare individual cells")
-    for sample in samples:
-        table = sample.table(options.data)
-        if options.data != "cells" and isinstance(table, Neighbourhoods) and table.outdated:
-            raise ValueError(sample.scan_note(options.data))
     counts = Normalisation.RAW if options.data == "cells" else options.counts
     data = features(
         samples,
@@ -272,11 +268,10 @@ def cluster(context: Context, options: ClusterOptions) -> Result:
     samples = context.choose(options.samples)
     check_name(name, samples)
     settings = settings_used(options, {"samples", "name", "replace"})
-    measured = measured_in(samples[0], options.data, settings)
-    notes = check_measured(f"{samples[0].name} has", measured, samples, options.data, settings)
+    measured = measured_alike(samples, options.data, settings)
     data, usable = _values(context, samples, options)
     values = data.values[usable]
-    result = Result(changed=True, notes=notes)
+    result = Result(changed=True)
 
     if options.algorithm == Algorithm.DBSCAN:
         reach = options.reach or clustering.suggest_reach(values, options.min_points)
@@ -490,13 +485,6 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
     settings = {k: v for k, v in model.options.items() if k != "samples"}
     used = ClusterOptions.model_validate(settings | {"samples": options.samples})
     together = used.normalise_per == "Dataset"
-    counts = used.counts if used.cell_types and used.data != "cells" else None
-    intensities = used.intensities if used.channels else None
-    if together and model.scaling is None and needs_scaling(counts, intensities):
-        raise ValueError(
-            f"{model.name} was made by an earlier version, which did not keep how it normalised "
-            "the samples together. Find the regions again to use them on more samples"
-        )
     if used.data != "cells" and model.flat is not None:
         for sample in samples:
             table = sample.neighbourhoods.get(used.data)
@@ -506,20 +494,14 @@ def apply_model(context: Context, options: ApplyOptions) -> Result:
                     f"{model.name} was found from densities of {kinds[0]}, but those of "
                     f"{sample.name} are for {kinds[1]}. Find regions in samples of one kind"
                 )
-    for sample in samples:
-        for old, here in model.renamed.get(sample.id, {}).items():
-            raise ValueError(
-                f"{model.name} uses {'/'.join(old.name)}, which is now called "
-                f"{'/'.join(here.name)} in {sample.name}. Give it the same name in every sample "
-                "first"
-            )
+    seen = [as_called(sample, model) for sample in samples]
     measured = model.measures, model.runs, model.mode
-    first = f"{model.name} was found from"
-    notes = check_measured(first, measured, samples, model.data, model.options)
-    data, usable = _values(context, samples, used, model.scaling if together else None)
+    for sample in seen:
+        check_measured(f"{model.name} was found from", measured, sample, model.data, model.options)
+    data, usable = _values(context, seen, used, model.scaling if together else None)
     labels = np.zeros(len(data.values), dtype=np.int32)
-    labels[usable] = clustering.predict(model, data.values[usable])
-    result = Result(changed=True, notes=notes)
+    labels[usable] = np.array([0, *model.shown])[clustering.predict(model, data.values[usable])]
+    result = Result(changed=True)
     if together:
         result.notes.append("Values were normalised as they were for the original samples")
     _store(context, model, samples, data, labels, result)
@@ -552,6 +534,8 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
     old = context.model(options.model)
     _check_names(old, options.names)
     name = new_name(options.name, context.models, options.replace)
+    if name in parents(old):
+        raise ValueError("Give the new regions a different name from the ones they are found from")
     if not options.groups:
         raise ValueError("Keep at least one region")
     becomes = np.zeros(old.n_clusters + 1, dtype=np.int32)
@@ -560,42 +544,18 @@ def annotate(context: Context, options: AnnotateOptions) -> Result:
         if bad := [r for r in regions if not 1 <= r <= old.n_clusters]:
             raise ValueError(f"{old.name} has no region {bad[0]}")
         becomes[regions] = number
-    history: dict[str, object] = {"groups": [g.model_dump() for g in options.groups]}
-    if name != old.name:  # Otherwise they still come from whatever they did before.
-        history["made_from"] = old.name
-    new = Model(
-        name,
-        old.algorithm,
-        old.data,
-        old.options | history,
-        len(options.groups),
+    # Found in the same way as the old ones, and only shown differently.
+    new = replace(
+        old,
+        name=name,
+        options=copy.deepcopy(old.options),
+        n_clusters=len(options.groups),
         colours=[g.colour for g in options.groups],
         names=[g.name.strip() or f"Region {i}" for i, g in enumerate(options.groups, 1)],
-        flat=old.flat,
-        outdated=old.outdated,
-        trained_on=old.trained_on,
-        trained_from=old.trained_from,
-        renamed=old.renamed,
-        came_from=old.came_from | {old.name: old.signature},
-        measures=old.measures,
-        runs=old.runs,
-        mode=old.mode,
+        shown=becomes[old.shown].tolist() if old.shown else [],
     )
     check_name(name, context.samples.values())
     result = Result(changed=True)
-    order = np.argsort(becomes[1:])
-    fitted = old.centres is not None or old.mixture is not None
-    in_order = np.array_equal(becomes, np.arange(old.n_clusters + 1))
-    if in_order or (fitted and np.array_equal(becomes[1:][order], np.arange(len(new.names)) + 1)):
-        # The same regions, perhaps with other numbers.
-        new.centres = None if old.centres is None else old.centres[order]
-        new.mixture = old.mixture and {k: v[order] for k, v in old.mixture.items()}
-        new.scaling, new.options, new.came_from = old.scaling, old.options, old.came_from
-    elif fitted:
-        result.notes.append(
-            f"{name} cannot be used on more samples, because regions were joined or left out. To "
-            "do that, use the regions on every sample first, or find them again"
-        )
     samples = context.samples.values()
     tables = [table for s in samples for table in (s, *s.neighbourhoods.values())]
     renamed = [
@@ -640,10 +600,10 @@ def combine(context: Context, options: CombineOptions) -> Result:
         raise ValueError("These describe different kinds of rows, so they cannot be combined")
     data = models[0].data
     tables = [
-        (s, s if data == "cells" else s.neighbourhoods[data])
+        (s, table)
         for s in context.samples.values()
-        if (data == "cells" or data in s.neighbourhoods)
-        and all(m.name in s.table(data).labels for m in models)
+        if (table := s if data == "cells" else s.neighbourhoods.get(data)) is not None
+        and all(m.name in table.labels for m in models)
     ]
     if not tables:
         raise ValueError("No sample has all of these regions")

@@ -137,7 +137,7 @@ try {
     const about = page.locator('.warnings', { hasText: 'about your data' })
     await about.waitFor()
     await page.reload()
-    await about.getByText('in the same place as another cell').waitFor({ state: 'attached' })
+    await about.getByText('in the same place').waitFor({ state: 'attached' })
     assert.equal(await page.locator('.warnings').count(), 1)
     await page.getByRole('button', { name: 'Dismiss notes about your data' }).click()
     await about.waitFor({ state: 'detached' })
@@ -431,6 +431,44 @@ try {
       await closed()
       assert.deepEqual(await page.getByRole('alert').allInnerTexts(), [])
       await page.getByRole('tab', { name: /^Plot/ }).first().click()
+    }
+    assert.equal(questions.length, asked + 3)
+    // Regions of the same names are replaced again and again, and their numbers are never used without a look
+    await classes(['Region 1', 'Region 2'], ['1', '2'])
+    await pane.getByLabel('Vertical axis').selectOption({ label: 'M' })
+    await loaded()
+    const prevalence = await form('Statistics', 'Region prevalence against sample values')
+    await prevalence.getByLabel('Model', { exact: true }).selectOption('Classes')
+    await prevalence.getByLabel('Divide by these regions').fill('1')
+    const swap = await form('Neighbourhoods and regions', 'Name, colour and combine regions')
+    await swap.getByLabel('Model', { exact: true }).selectOption('Classes')
+    await swap.getByLabel('Made from 1').fill('2')
+    await swap.getByLabel('Made from 2').fill('1')
+    await swap.getByRole('textbox', { name: 'Name for the result' }).fill('Classes')
+    await swap.getByRole('checkbox', { name: /^Replace/ }).check()
+    const [renaming, counting] = ['Name, colour and combine regions', 'Region prevalence against sample values'].map((name) => page.getByRole('tab', { name }).last())
+    const accepted = []
+    page.on('response', (r) => r.url().endsWith('/statistics.prevalence/run') && r.ok() && accepted.push(r))
+    for (const round of [1, 2]) {
+      await renaming.click()
+      if (round > 1) {
+        await button('Change settings').click()
+        await button('I have checked the numbers').click()
+      }
+      await button('Run').click()
+      await until('it starts', async () => await pane.locator('.running, .results').count() > 0)
+      await counting.click()
+      // The news may come first, or while clicking.
+      await button('Run').click({ timeout: 500 }).catch(() => {})
+      await prevalence.getByText('The regions of Classes have changed since you wrote these settings').waitFor()
+      assert.equal(accepted.length, round - 1)
+      await until('it is not running', () => prevalence.getByRole('button', { name: 'Run', exact: true }).count())
+      await idle()
+      await button('I have checked the numbers').click()
+      await button('Run').click()
+      await until('it is accepted', () => accepted.length === round)
+      await pane.locator('.results').waitFor()
+      await button('Change settings').click()
     }
     assert.equal(questions.length, asked + 3)
     await page.unrouteAll({ behavior: 'wait' })

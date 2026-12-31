@@ -1,9 +1,11 @@
 """HTTP layer. Holds no analysis logic."""
 
+import hashlib
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,7 +34,7 @@ from cytomap.api.models import (
     SurfaceInfo,
 )
 from cytomap.api.plotting import plotting_routes
-from cytomap.core.sample import GatePath, Neighbourhoods, Sample, Table
+from cytomap.core.sample import GatePath, Neighbourhoods, Sample, Scan, Table
 from cytomap.io import csv_import, flowjo
 from cytomap.io.problems import RESERVED, explain
 from cytomap.io.workspace import SUFFIX
@@ -52,7 +54,7 @@ def create_app(
     launch_notes = [Note(text) for text in notes or []]
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
     jobs = app.state.jobs = Jobs()
-    contents = Contents()
+    contents, numbering = Contents(), Numbering()
 
     @app.middleware("http")
     async def require_token(
@@ -108,7 +110,8 @@ def create_app(
 
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
-            now = describe_project(project, warnings, jobs.running(), contents.revisions(project))
+            seen = contents.revisions(project), numbering.look(project)
+            now = describe_project(project, warnings, jobs.running(), *seen)
             now.notes = [*_describe_notes(launch_notes), *now.notes]
             now.runs = {j.id: j.revisions for j in list(jobs.jobs.values()) if j.revisions}
             return now
@@ -307,6 +310,55 @@ class Contents:
         return {key: revision for key, (revision, _) in known.items()}
 
 
+class Numbering:
+    """Works out what the numbers of regions mean, as text that differs once that changes.
+
+    For regions that can be used on other samples, it is their centres, in the order shown. For the
+    rest, it is which cells had each number when they were found. Samples can be added, divided or
+    removed after that, but any with as many rows as before shows whether the numbers changed.
+    """
+
+    def __init__(self) -> None:
+        self._known: dict[str, tuple[str, object, dict[object, np.ndarray]]] = {}
+
+    def look(self, project: Project) -> dict[str, str]:
+        known: dict[str, tuple[str, object, dict[object, np.ndarray]]] = {}
+        for name, model in project.models.items():
+            fit = [v for v in (model.centres, *(model.mixture or {}).values()) if v is not None]
+            if fit:
+                shown = np.array(model.shown)
+                order = np.argsort(shown, kind="stable")
+                known[name] = _digest([shown[order], *(v[order] for v in fit)]), None, {}
+                continue
+            now: dict[object, np.ndarray] = {
+                (sample.id, scan): table.labels[name]
+                for sample in project.samples.values()
+                for scan, table in [("", sample), *sample.neighbourhoods.items()]
+                if name in table.labels
+            }
+            made = model.signature, sorted(model.trained_from)
+            version, made_before, before = self._known.get(name, ("", None, {}))
+            both = [(before[k], v) for k, v in now.items() if k in before]
+            unchanged = all(map(_unchanged, both)) if both else before and made == made_before
+            same = version and (not now or unchanged)
+            known[name] = version if same else _digest(now.values()), made, now
+        self._known = known
+        return {name: version for name, (version, _, _) in known.items()}
+
+
+def _unchanged(both: tuple[np.ndarray, np.ndarray]) -> bool:
+    old, new = both
+    return old is new or len(old) != len(new) or np.array_equal(old, new)
+
+
+def _digest(arrays: Iterable[np.ndarray]) -> str:
+    """The order of the arrays does not matter."""
+    parts = sorted(
+        hashlib.blake2b(np.ascontiguousarray(v), digest_size=16).digest() for v in arrays
+    )
+    return hashlib.blake2b(b"".join(parts), digest_size=16).hexdigest()
+
+
 def _columns(sample: Sample) -> list[tuple[object, object]]:
     """Leaves out what neighbourhoods count from their cells, which is only kept to save time."""
     found: list[tuple[object, object]] = []
@@ -328,16 +380,23 @@ def describe_project(
     warnings: list[str] | None = None,
     job: Job | None = None,
     contents: dict[int, int] | None = None,
+    numbered: dict[str, str] | None = None,
 ) -> ProjectInfo:
-    versions, samples = contents or {}, list(project.samples.values())
+    versions, numbers = contents or {}, numbered or {}
+    samples = list(project.samples.values())
+    suggested = project.suggested
     return ProjectInfo(
         path=str(project.path) if project.path else None,
+        suggested=str(suggested) if suggested else None,
         instance=project.instance,
         unsaved=project.unsaved,
         samples=[_describe(i, s, versions.get(i, 0)) for i, s in list(project.samples.items())],
         warnings=warnings or [],
         notes=_describe_notes(project.notes),
-        models=[describe_model(m, samples) for m in list(project.models.values())],
+        models=[
+            describe_model(m, samples, numbers.get(m.name, ""))
+            for m in list(project.models.values())
+        ],
         drawings={
             name: DrawingInfo(kind=drawing.kind, parts=drawing.parts, colour=drawing.colour)
             for name, drawing in list(project.drawings.items())
@@ -353,8 +412,7 @@ def _describe_notes(notes: list[Note]) -> list[NoteInfo]:
 
 def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
     shapes = sample.shapes
-    tables = (sample, *sample.neighbourhoods.values())
-    unchecked = sorted({name for table in tables for name in table.unchecked})
+    unchecked = sorted(sample.unchecked)
     return SampleInfo(
         id=sample_id,
         name=sample.name,
@@ -397,7 +455,9 @@ def _scan(sample: Sample, table: Neighbourhoods | None) -> ScanInfo | None:
     if table is None:
         return None
     own = [name for name in table.column_names() if name not in table.labels]
+    scan: Scan = "raster" if table is sample.neighbourhoods.get("raster") else "cell"
     return ScanInfo(
+        outdated=sample.scan_note(scan) if table.outdated else "",
         count=len(table),
         radius=table.radius,
         # Channels made since the scan are worked out when they are needed.

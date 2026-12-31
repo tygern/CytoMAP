@@ -42,7 +42,8 @@ def plotting_routes(jobs: Jobs, find: Callable[[int, int | None], Sample]) -> AP
     @router.post("/samples/{sample_id}/points", response_class=Response)
     def points(sample_id: int, request: PointsRequest) -> Response:
         sample = find(sample_id, request.revision)
-        table = sample.table(request.data)
+        # The sample's warnings are shown with these.
+        table = sample.table(request.data, stale=True)
         wanted = [column for column in request.columns if column.kind != "density"]
         gate = [ColumnRef(kind="gate", path=request.gate)] if request.gate is not None else []
         prepared(sample, table, wanted + gate)
@@ -60,7 +61,7 @@ def plotting_routes(jobs: Jobs, find: Callable[[int, int | None], Sample]) -> AP
     @router.post("/samples/{sample_id}/gate-preview")
     def gate_preview(sample_id: int, gate: PolygonGate) -> GateCount:
         sample = find(sample_id, gate.revision)
-        table = sample.table(gate.data)
+        table = sample.table(gate.data, stale=True)
         parents = [ColumnRef(kind="gate", path=path) for path in gate.parents]
         prepared(sample, table, [gate.x, gate.y, *parents])
         x, y = columns(sample, table, [gate.x, gate.y])
