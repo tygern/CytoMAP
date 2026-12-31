@@ -13,8 +13,9 @@ export function SampleTable({ project, onEdit, onClose }: {
 }) {
   const [error, setError] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
-  /** What people typed that is not saved, by sample and field. It stays in its box. */
-  const [unsaved, setUnsaved] = useState<Record<string, { id: number; what: string; typed: string }>>({})
+  /** What people typed that is not saved, by sample and field. It stays in its box. Nothing here shows it, and closing
+   * must not find what has been saved since, so it is not kept as state. */
+  const unsaved = useRef(new Map<string, { id: number; what: string; typed: string }>())
   const waiting = useRef(new Set<Promise<boolean>>())
   /** Make a change. Answers whether it was made. `what` was typed, and stays if not. */
   const act = (action: Parameters<Edit>[0], what?: string, harmless = false) => {
@@ -45,10 +46,8 @@ export function SampleTable({ project, onEdit, onClose }: {
       }}
       onTyped={(typed) => {
         if (typed === null) setError(null)
-        setUnsaved((all) => {
-          const { [`${s.id}/${field}`]: _, ...others } = all
-          return typed === null ? others : { ...others, [`${s.id}/${field}`]: { id: s.id, what, typed } }
-        })
+        if (typed === null) unsaved.current.delete(`${s.id}/${field}`)
+        else unsaved.current.set(`${s.id}/${field}`, { id: s.id, what, typed })
       }}
     />
   )
@@ -67,7 +66,7 @@ export function SampleTable({ project, onEdit, onClose }: {
   useLayoutEffect(() => {
     then.current = {
       close: () => {
-        const left = samples.flatMap((s) => Object.values(unsaved).filter(({ id }) => id === s.id)
+        const left = samples.flatMap((s) => [...unsaved.current.values()].filter(({ id }) => id === s.id)
           .map(({ what, typed }) => `${what} of ${s.name} (${typed || 'nothing'})`))
         if (!left.length || window.confirm(`${left.join(', ')} was not saved. Close anyway?`)) onClose()
       },

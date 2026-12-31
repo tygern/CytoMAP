@@ -377,9 +377,12 @@ try {
     await behind('PATCH', '/api/samples/0', { group: 3 })
     await button('Save…').click()
     await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('Late')
+    // The message comes before the page has caught up, which loads the points again.
+    const caughtUp = page.waitForResponse((r) => r.url().endsWith('/points'))
     await dialog.getByRole('button', { name: 'Save' }).click()
     await dialog.waitFor({ state: 'detached' })
     await warns('changed since this was shown')
+    await caughtUp
     await loaded()
     await says('%')
     await button('Save…').click()
@@ -580,8 +583,12 @@ try {
     await analyseBehind('manage.equation', { samples: [0], data: 'cells', name: 'Extra', equation: '[Renamed] * 1' })
     await contents.click()
     await dialog.getByLabel('Group of B').fill('4')
+    const closeAt = async () => (await dialog.getByRole('button', { name: 'Close', exact: true }).boundingBox()).y
+    const still = await closeAt()
     await dialog.getByLabel('Group of B').press('Enter')
     await dialog.getByRole('button', { name: 'Extra ✎' }).waitFor()
+    // Otherwise a click on Close could miss.
+    assert.equal(await closeAt(), still)
     await page.getByRole('button', { name: 'Close', exact: true }).click()
     const offers = () => pane.getByLabel('Colour by').locator('option').allInnerTexts()
     await loaded()

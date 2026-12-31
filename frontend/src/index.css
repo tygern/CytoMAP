@@ -158,8 +158,9 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .warnings summary { font-weight: 600; cursor: pointer; }
 .warnings li { margin-top: 5px; overflow-wrap: anywhere; }
 
+/* The top stays still when what is inside grows, so that nothing moves from under a click. */
 dialog {
-  width: min(900px, 94vw); max-height: 90vh; padding: 16px; border: 1px solid var(--edge); background: var(--page);
+  width: min(900px, 94vw); max-height: 90vh; margin-top: 5vh; padding: 16px; border: 1px solid var(--edge); background: var(--page);
   border-radius: 8px; color: inherit;
 }
 dialog[open] { display: flex; flex-direction: column; }
