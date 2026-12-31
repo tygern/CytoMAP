@@ -154,8 +154,8 @@ Other
   cells have no region.
 - Regions cannot be used where the same name means something else, such as a principal component of cells
   instead of neighbourhoods, or where neighbourhoods measured the space inside the tissue another way.
-- If the samples changed in another window since a page was shown, CytoMAP does not make the change. It says
-  what is different first.
+- Only one browser window uses CytoMAP at a time. Opening another takes over, and the first offers to take it back.
+- If an analysis has just changed the samples, CytoMAP does not run or remove anything until that is on screen.
 - Adding a cell type marks one cell for each row of the file. If several fit equally well, it picks one and
   says so.
 - A workspace from an earlier version opens as a new one, with its cells, channels, cell types, surfaces and

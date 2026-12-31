@@ -1,33 +1,29 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { describeError, editSample, importModels, orderSamples, removeDrawing, removeModel, removeSample, removeSurface, editChannel, type Project, type Sample, type SampleChange } from './api'
-import { edit, Outdated, type Chosen } from './edits'
+import { renaming, type Edit } from './edits'
 import { FileBrowser } from './FileBrowser'
 import { Modal } from './Modal'
 import { asTree, key, outdatedNote, readNumber, SavedInput } from './widgets'
 
 /** Everything in the workspace, for renaming, ordering, counting and removing. */
-export function SampleTable({ project, onProject, onClose }: {
+export function SampleTable({ project, onEdit, onClose }: {
   project: Project
-  onProject: (project: Project) => void
+  onEdit: Edit
   onClose: () => void
 }) {
   const [error, setError] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
   /** What people typed that is not saved, by sample and field. It stays in its box. */
-  const [unsaved, setUnsaved] = useState<Record<string, { id: number; name: string; what: string; typed: string }>>({})
+  const [unsaved, setUnsaved] = useState<Record<string, { id: number; what: string; typed: string }>>({})
   const waiting = useRef(new Set<Promise<boolean>>())
-  const newest = useRef(project)
-  useLayoutEffect(() => { newest.current = project }, [project])
   /** Make a change. Answers whether it was made. `what` was typed, and stays if not. */
-  const act = (action: (revision: number) => Promise<Project>, what?: string, about?: Chosen, seen = project) => {
+  const act = (action: Parameters<Edit>[0], what?: string, harmless = false) => {
     const work = async () => {
       setError(null)
       try {
-        newest.current = await edit(seen, action, { about })
-        onProject(newest.current)
+        await onEdit(action, { harmless })
         return true
       } catch (reason) {
-        if (reason instanceof Outdated) onProject(reason.project)
         setError(`${what ? `${what} was not changed. ` : ''}${describeError(reason)}`)
         return false
       }
@@ -43,7 +39,7 @@ export function SampleTable({ project, onProject, onClose }: {
       key={`${s.id}/${field}`} label={label} number={field !== 'name'} value={String(value ?? '')} placeholder={field === 'annotation' ? 'Not entered' : undefined}
       save={async (typed) => {
         const change = read(typed)
-        if (typeof change !== 'string') return act((revision) => editSample(s.id, { ...change, revision }), `${what} of ${s.name}`)
+        if (typeof change !== 'string') return act((revision) => editSample(s.id, { ...change, revision }), `${what} of ${s.name}`, true)
         setError(`${what} of ${s.name} was not changed. ${change}`)
         return false
       }}
@@ -51,7 +47,7 @@ export function SampleTable({ project, onProject, onClose }: {
         if (typed === null) setError(null)
         setUnsaved((all) => {
           const { [`${s.id}/${field}`]: _, ...others } = all
-          return typed === null ? others : { ...others, [`${s.id}/${field}`]: { id: s.id, name: s.name, what, typed } }
+          return typed === null ? others : { ...others, [`${s.id}/${field}`]: { id: s.id, what, typed } }
         })
       }}
     />
@@ -65,28 +61,23 @@ export function SampleTable({ project, onProject, onClose }: {
     }
     return true
   }
-  const close = async () => { if (await settled()) leaving.current() }
-  const sort = async () => {
-    if (!await settled()) return
-    const { current: now } = newest
-    void act((revision) => orderSamples(now.samples.toSorted((a, b) => a.group - b.group).map((s) => s.id), revision), undefined, undefined, now)
-  }
-  /** Asks about what is still not saved by the time that everything has been answered. */
-  const leaving = useRef(() => {})
-  const listed = (left: { id: number; name: string; what: string; typed: string }[]) => left.map(({ id, name, what, typed }) =>
-    `${what} of ${project.samples.find((s) => s.id === id)?.name ?? name} (${typed || 'nothing'})`).join(', ')
+  const { samples } = project
+  /** What to do once everything has been answered, with things as they are by then. */
+  const then = useRef({ close: () => {}, sort: () => {} })
   useLayoutEffect(() => {
-    leaving.current = () => {
-      const left = Object.values(unsaved)
-      if (!left.length || window.confirm(`${listed(left)} was not saved. Close anyway?`)) onClose()
+    then.current = {
+      close: () => {
+        const left = samples.flatMap((s) => Object.values(unsaved).filter(({ id }) => id === s.id)
+          .map(({ what, typed }) => `${what} of ${s.name} (${typed || 'nothing'})`))
+        if (!left.length || window.confirm(`${left.join(', ')} was not saved. Close anyway?`)) onClose()
+      },
+      sort: () => void act((revision) => orderSamples(samples.toSorted((a, b) => a.group - b.group).map((s) => s.id), revision)),
     }
   })
-  /** Typed for samples that are gone, so there is no box to keep it in. */
-  const orphaned = Object.values(unsaved).filter(({ id }) => !project.samples.some((s) => s.id === id))
-  const remove = (what: string, action: (revision: number) => Promise<Project>, about: Chosen) => {
-    if (window.confirm(`Remove ${what}?`)) void act(action, undefined, about)
+  const afterwards = async (next: 'close' | 'sort') => { if (await settled()) then.current[next]() }
+  const remove = (what: string, action: Parameters<Edit>[0]) => {
+    if (window.confirm(`Remove ${what}?`)) void act(action)
   }
-  const { samples } = project
   const ids = samples.map((s) => s.id)
   const types = asTree([...new Map(samples.flatMap((s) => s.gates.map((g) => [key(g.path), g.path]))).values()])
     .map((path) => [key(path), path] as const)
@@ -94,12 +85,9 @@ export function SampleTable({ project, onProject, onClose }: {
   const sum = (numbers: number[]) => numbers.reduce((all, n) => all + n, 0)
   const made = [...new Set(samples.flatMap((s) => s.channels))].filter((c) => !['X', 'Y', 'Z'].includes(c))
   return (
-    <Modal title="Samples and contents" onClose={() => void close()}>
+    <Modal title="Samples and contents" onClose={() => void afterwards('close')}>
       <div className="import">
         {error && <p role="alert">{error}</p>}
-        {orphaned.length > 0 && (
-          <p role="alert">{listed(orphaned)} was not saved, because the sample is gone.</p>
-        )}
         <fieldset>
           <legend>Samples</legend>
           <table>
@@ -134,7 +122,7 @@ export function SampleTable({ project, onProject, onClose }: {
                     >
                       ↑
                     </button>
-                    <button aria-label={`Remove ${s.name} from the workspace`} onClick={() => remove(`${s.name} from this workspace`, (revision) => removeSample(s.id, revision), { samples: [s.id] })}>✕</button>
+                    <button aria-label={`Remove ${s.name} from the workspace`} onClick={() => remove(`${s.name} from this workspace`, (revision) => removeSample(s.id, revision))}>✕</button>
                   </td>
                 </tr>
               ))}
@@ -142,7 +130,7 @@ export function SampleTable({ project, onProject, onClose }: {
           </table>
           <p className="hint">A value can be anything you measured for the whole sample, such as tumour growth. Leave it blank if you have none.</p>
           <p className="hint">µm per unit is how many micrometres there are in one unit of the positions. It only affects areas, volumes and densities. Distances and radii stay in the units of the positions.</p>
-          <button onClick={() => void sort()}>
+          <button onClick={() => void afterwards('sort')}>
             Sort by group
           </button>
         </fieldset>
@@ -180,7 +168,7 @@ export function SampleTable({ project, onProject, onClose }: {
             <details key={m.name}>
               <summary>
                 {m.name}: {m.n_clusters}, {m.algorithm}{m.outdated && ' (out of date)'}
-                <button onClick={(e) => { e.preventDefault(); remove(`${m.name} from every sample`, (revision) => removeModel(m.name, revision), { models: [m.name] }) }}>Remove</button>
+                <button onClick={(e) => { e.preventDefault(); remove(`${m.name} from every sample`, (revision) => removeModel(m.name, revision)) }}>Remove</button>
               </summary>
               {m.outdated && <p className="hint">{outdatedNote(m)}</p>}
               <dl>
@@ -197,10 +185,10 @@ export function SampleTable({ project, onProject, onClose }: {
           {samples.flatMap((s) => s.warnings).map((warning) => <p key={warning} className="hint">{warning}</p>)}
           <div className="tags">
             {samples.flatMap((s) => s.surfaces.map((x) => (
-              <button key={`${s.id}/${x.name}`} onClick={() => remove(`the surface ${x.name} from ${s.name}`, (revision) => removeSurface(s.id, x.name, revision), { samples: [s.id] })}>{s.name}: {x.name} ✕</button>
+              <button key={`${s.id}/${x.name}`} onClick={() => remove(`the surface ${x.name} from ${s.name}`, (revision) => removeSurface(s.id, x.name, revision))}>{s.name}: {x.name} ✕</button>
             )))}
             {Object.keys(project.drawings).map((d) => (
-              <button key={d} onClick={() => remove(`the drawing ${d}`, (revision) => removeDrawing(d, revision), { drawings: [d] })}>{d} ✕</button>
+              <button key={d} onClick={() => remove(`the drawing ${d}`, (revision) => removeDrawing(d, revision))}>{d} ✕</button>
             ))}
             {made.map((name) => (
               <button
@@ -211,8 +199,8 @@ export function SampleTable({ project, onProject, onClose }: {
                   if (!next.trim() && !window.confirm(`Delete ${name} from every sample?`)) return
                   const having = samples.filter((s) => s.channels.includes(name)).map((s) => s.id)
                   void act(
-                    (revision) => editChannel({ samples: having, data: 'cells', name, new_name: next.trim() || null, revision }),
-                    `The name of ${name} (${next.trim() || 'nothing'})`, { samples: having },
+                    renaming((revision, agreed) => editChannel({ samples: having, data: 'cells', name, new_name: next.trim() || null, revision, agreed })),
+                    `The name of ${name} (${next.trim() || 'nothing'})`,
                   )
                 }}
               >

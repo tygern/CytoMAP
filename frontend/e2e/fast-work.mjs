@@ -1,5 +1,5 @@
-// Check that saving, running and exporting use exactly what was on screen, whatever happens in another window or while
-// an answer is on its way: node e2e/elsewhere.mjs
+// Check that quick work in one window ends as it was meant to, though answers are late and analyses finish before anybody
+// has seen what they changed: node e2e/fast-work.mjs
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -65,7 +65,7 @@ try {
     const dialog = page.getByRole('dialog')
     const button = (name) => pane.getByRole('button', { name, exact: true })
     const loaded = () => pane.locator('.plot[data-ready]').waitFor()
-    /** Do something from another window. */
+    /** Do something that this page does not hear of, like an analysis that has only just finished. */
     const behind = (method, url, body) => page.evaluate(async ([m, u, b]) => {
       const response = await fetch(u, { method: m, headers: { 'Content-Type': 'application/json' }, body: b && JSON.stringify(b) })
       if (!response.ok) throw new Error(await response.text())
@@ -105,7 +105,7 @@ try {
         const job = await response.json()
         await route.fulfill({ response, json: quiet ? { ...job, status: 'running', result: null } : job })
       })
-      return async () => { quiet = false; await page.unroute(url) }
+      return async () => { quiet = false; await page.unrouteAll({ behavior: 'wait' }) }
     }
     const idle = () => until('it finishes', async () => (await project()).job === null)
     const until = async (what, check) => {
@@ -163,11 +163,19 @@ try {
     assert.equal(await unit('Control').inputValue(), '1')
     await sent.done()
 
+    // An analysis that has just finished does not get in the way of a typed box
+    await behind('PATCH', '/api/samples/0', { annotation: 5 })
+    await unit('Control').fill('0.25')
+    await unit('Control').press('Enter')
+    await until('it is saved', async () => (await project()).samples[0].microns === 0.25)
+    await until('the new value is shown', async () => await dialog.getByLabel('Value of Control').inputValue() === '5')
+    assert.equal(await dialog.getByRole('alert').count(), 0)
     // After a refusal the text stays with the saved value beside it, until people decide
-    await behind('PATCH', '/api/samples/0', { microns: 0.25 })
+    await page.route('**/api/samples/0', (route) => route.fulfill({ status: 409, json: { detail: 'Wait for the current analysis' } }))
     await unit('Control').fill('0.75')
     await unit('Control').blur()
     await dialog.getByText('Saved: 0.25').waitFor()
+    await page.unroute('**/api/samples/0')
     assert.equal(await unit('Control').inputValue(), '0.75')
     await unit('Control').focus()
     await unit('Control').blur()
@@ -192,31 +200,64 @@ try {
     assert.deepEqual(questions, [])
     step('boxes show what is saved')
 
-    // Running starts what was chosen at the time. If the form changed while waiting, it asks for another
+    // A decimal comma is never taken for a gap between numbers, and what is typed during a save is kept
+    await pane.locator('summary', { hasText: 'Surfaces, drawings and images' }).click()
+    await button('Type spots…').click()
+    const positions = dialog.getByRole('textbox', { name: 'Positions' })
+    const keep = dialog.getByRole('button', { name: 'Save', exact: true })
+    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('Spot')
+    for (const text of ['1,5\t2', '1,5 2', '1,5, 2', '1,5;2', '1\t\t2', '\t1\t2', '5']) {
+      await positions.fill(text)
+      await keep.click()
+      await dialog.getByText('Write decimals with a point, not a comma').waitFor()
+      assert.equal(await positions.inputValue(), text)
+      await positions.fill('')
+      await dialog.getByRole('alert').waitFor({ state: 'detached' })
+    }
+    assert.deepEqual((await project()).drawings, {})
+    const good = '1.5\t2\n3,4\n5, 6\n7;8\n9 10'
+    await positions.fill(good)
+    const held = await hold('**/api/drawings/**')
+    await keep.click()
+    await held.waiting
+    await positions.fill(`${good}\n11, 12`)
+    held.release()
+    const saved = async () => (await project()).drawings.Spot?.parts[0]
+    const read = [[1.5, 2], [3, 4], [5, 6], [7, 8], [9, 10]]
+    await until('it is saved', saved)
+    assert.deepEqual(await saved(), read)
+    await page.waitForTimeout(200)
+    assert.equal(await positions.inputValue(), `${good}\n11, 12`)
+    await held.done()
+    await keep.click()
+    await closed()
+    assert.deepEqual(await saved(), [...read, [11, 12]])
+    step('typed spots are read one way, and none are lost')
+
+    // Sorting waits for a group that is still being saved
+    await table.click()
+    const grouping = await hold('**/api/samples/0')
+    await dialog.getByLabel('Group of A').fill('3')
+    await dialog.getByRole('button', { name: 'Sort by group' }).click()
+    await grouping.waiting
+    await page.waitForTimeout(100)
+    grouping.release()
+    await until('they are sorted', async () => (await project()).samples.map((s) => s.name).join('') === 'BA')
+    await grouping.done()
+    await dialog.getByRole('button', { name: 'Move A up' }).click()
+    await until('they are back', async () => (await project()).samples[0].name === 'A')
+    await page.keyboard.press('Escape')
+    await closed()
+    step('sorting waits for what was typed')
+
+    // Nothing runs on samples that have changed since they were shown, and the settings stay for another try
     const scan = await form('Neighbourhoods and regions', 'Make neighbourhoods')
     await samplesOf(scan)('B').uncheck()
     await scan.getByLabel('Radius').fill('2')
-    await behind('PATCH', '/api/samples/1', { group: 2 })
-    sent = await hold('**/neighbourhoods.neighbourhoods/run')
+    await analyse('manage.move', { samples: [1], x: 1 })
     await button('Run').click()
-    await sent.waiting
-    await samplesOf(scan)('B').check()
-    sent.release()
-    await scan.getByText('you changed the settings while it was starting').waitFor()
-    assert.deepEqual(sent.bodies.map((b) => b.options.samples), [[0]])
-    await sent.done()
-    await samplesOf(scan)('B').uncheck()
-    // Without edits it goes on by itself, unless what it uses has changed, even between the answer and the next try
-    await behind('PATCH', '/api/samples/1', { group: 3 })
-    let tries = 0
-    await page.route('**/neighbourhoods.neighbourhoods/run', async (route) => {
-      if (++tries === 2) await behind('PATCH', '/api/samples/0', { microns: 0.5 })
-      await route.continue()
-    })
-    await button('Run').click()
-    await scan.getByText('Nothing was run, because µm per unit of A changed from 1 to 0.5 since this was shown').waitFor()
-    assert.equal(tries, 2)
-    await page.unroute('**/neighbourhoods.neighbourhoods/run')
+    await scan.getByText('Nothing was run, because the samples have changed since this was shown').waitFor()
+    assert.equal((await project()).samples[0].raster, null)
     // Edits made while it starts are not lost, and are not part of the result
     sent = await hold('**/neighbourhoods.neighbourhoods/run')
     await button('Run').click()
@@ -291,6 +332,9 @@ try {
     answer = false
     await page.getByRole('tab', { name: 'Find regions or clusters' }).click()
     await button('Run').click()
+    await pane.getByText('Nothing was run').waitFor()
+    assert.deepEqual(questions, [])
+    await button('Run').click()
     await until('it asks', () => questions.length)
     answer = true
     assert.match(questions.pop(), /^Replace Subset\? It will also be removed from B/)
@@ -306,9 +350,8 @@ try {
     await idle()
     await page.getByRole('tab', { name: 'Region prevalence' }).click()
     await button('Run').click()
-    await share.getByText(/^Nothing was run, because .*the regions of Classes changed from High, Low to Low, High/).waitFor()
+    await share.getByText('Nothing was run').waitFor()
     await share.getByText('Now: 1 Low, 2 High').waitFor()
-    // A change to something else that it does not use does not stop it
     await button('I have checked the numbers').click()
     await tell()
     await button('Run').click()
@@ -353,7 +396,7 @@ try {
     await closed()
     await tell()
     await pane.locator('.results').waitFor()
-    // The same again after quick changes, and then somebody else's
+    // The same again after quick changes
     await table.click()
     await dialog.getByLabel('Group of A').fill('4')
     await dialog.getByLabel('Group of A').press('Enter')
@@ -362,16 +405,7 @@ try {
     await closed()
     await save('Control')
     await closed()
-    const writes = []
-    page.on('request', (r) => r.url().endsWith('/api/project/save') && writes.push(r))
-    await behind('PATCH', '/api/samples/0', { microns: 2 })
-    await save('Fresh')
-    await dialog.getByText('Nothing was saved, because µm per unit of A changed from 0.5 to 2 since this was shown').waitFor()
-    assert.equal(writes.length, 1)
-    assert.ok(!(await behind('GET', `/api/files?path=${encodeURIComponent(temporary)}`)).entries.some((e) => e.name.startsWith('Fresh')))
-    await dialog.getByRole('button', { name: 'Save', exact: true }).click()
-    await closed()
-    step('saving writes what was on screen')
+    step('saving includes what has just finished')
 
     // Fast work in one window, with answers that arrive late and out of order, ends as it was meant to
     let seed = 1
@@ -476,65 +510,26 @@ try {
     await save('Fresh')
     await closed()
 
-    // Results from before another workspace was opened elsewhere say where they are from
-    const cells = await form('Statistics', 'Cellularity')
-    await samplesOf(cells)('B').uncheck()
-    await cells.getByRole('checkbox', { name: low, exact: true }).check()
-    await button('Run').click()
-    await pane.locator('.results a[href^="blob:"]').first().waitFor({ state: 'attached' })
-    const typed = await form('Neighbourhoods and regions', 'Make neighbourhoods')
-    await typed.getByLabel('Radius').fill('7')
+    // Another workspace starts with nothing chosen, and nobody has agreed to replace anything there
     const equation = await form('Cell types and channels', 'Make a channel from an equation')
     await equation.getByLabel('Name for the new channel').fill('Q')
     await equation.getByLabel('Equation', { exact: true }).fill('[M] > 5')
     await equation.getByRole('checkbox', { name: /^Replace/ }).check()
+    await samplesOf(equation)('B').uncheck()
     await button('Run').click()
     await pane.locator('.results').waitFor()
-    await button('Change settings').click()
-    // The result keeps the name that its workspace had, whatever it is called later
-    await save('Later')
+    await page.locator('.top').getByRole('button', { name: 'Open…' }).click()
+    await dialog.getByRole('button', { name: /^Control/ }).click()
+    await dialog.getByRole('button', { name: 'Open instead' }).click()
     await closed()
-    await page.getByRole('tab', { name: /^Plot/ }).first().click()
-    await pane.locator('summary', { hasText: 'Surfaces, drawings and images' }).click()
-    await button('Type spots…').click()
-    const positions = dialog.getByRole('textbox', { name: 'Positions' })
-    await positions.fill('1, 2\n4, 3')
-    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('Centroids')
-    await behind('POST', '/api/project/open', { path: join(temporary, 'Control.cytomap'), discard: true })
-    await dialog.getByRole('button', { name: 'Save' }).click()
-    // What was typed is still there, but only goes into this workspace if people choose that
-    await dialog.getByText('You typed these for an earlier workspace, Later').waitFor()
-    assert.equal(await positions.inputValue(), '1, 2\n4, 3')
-    assert.ok(await dialog.getByRole('button', { name: 'Save' }).isDisabled())
-    await dialog.getByRole('button', { name: 'Use them in this workspace' }).click()
-    assert.deepEqual((await project()).drawings, {})
-    await dialog.getByRole('button', { name: 'Save' }).click()
-    await closed()
-    assert.deepEqual((await project()).drawings.Centroids.parts, [[[1, 2], [4, 3]]])
-    await page.getByText('Another workspace, Control, was opened from another window').waitFor()
     await loaded()
-    assert.equal(await pane.getByLabel('Horizontal axis').locator('option:checked').innerText(), 'X')
-    await page.getByRole('tab', { name: 'Cellularity (earlier workspace: Fresh)' }).click()
-    await pane.getByText('This is from an earlier workspace, Fresh').waitFor()
-    const download = page.waitForEvent('download')
-    await pane.locator('.results a[href^="blob:"]').first().click()
-    assert.match((await download).suggestedFilename(), /^Earlier workspace Fresh - Cellularity/)
-    // Its settings are kept, but not used on other samples unless people say so
-    await page.getByRole('tab', { name: 'Make neighbourhoods (earlier workspace: Fresh)' }).click()
-    assert.equal(await typed.getByLabel('Radius').inputValue(), '7')
-    assert.ok(await button('Run').isDisabled())
-    await button('Use these settings here').click()
-    assert.equal(await typed.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { checked: true }).count(), 0)
-    await button('Run').click()
-    await typed.getByText('Choose at least one sample').waitFor()
-    // Starting again uses nothing from before, and nobody has agreed to replace anything here
-    await page.getByRole('tab', { name: 'Make a channel from an equation (earlier workspace: Fresh)' }).click()
-    await button('Start again').click()
-    assert.equal(await equation.getByLabel('Equation', { exact: true }).inputValue(), '')
-    assert.ok(!await equation.getByRole('checkbox', { name: /^Replace/ }).isChecked())
+    assert.match(questions.at(-1), /unsaved changes will be lost/)
+    assert.deepEqual(await page.getByRole('tab').allInnerTexts().then((names) => names.length), 1)
     const another = await form('Cell types and channels', 'Make a channel from an equation')
+    assert.equal(await another.getByLabel('Equation', { exact: true }).inputValue(), '[M] > 5')
     assert.ok(!await another.getByRole('checkbox', { name: /^Replace/ }).isChecked())
-    step('results say which workspace they are from')
+    assert.ok(await samplesOf(another)('B').isChecked())
+    step('another workspace starts with nothing agreed')
   }, { expected: /409/ })
 } finally {
   await rm(temporary, { recursive: true, force: true })

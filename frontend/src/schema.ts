@@ -4,6 +4,26 @@
  */
 
 export interface paths {
+    "/api/window": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Window
+         * @description Windows ask this to find out whether another has taken over.
+         */
+        get: operations["window_api_window_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/files": {
         parameters: {
             query?: never;
@@ -516,6 +536,11 @@ export interface components {
             name: string;
             /** New Name */
             new_name?: string | null;
+            /**
+             * Agreed
+             * @default false
+             */
+            agreed: boolean;
         };
         /**
          * ColumnRef
@@ -933,16 +958,6 @@ export interface components {
             };
             /** Revision */
             revision: number;
-            /**
-             * Runs
-             * @default {}
-             */
-            runs: {
-                [key: string]: [
-                    number,
-                    number
-                ];
-            };
             job: components["schemas"]["JobInfo"] | null;
         };
         /** RegionFilter */
@@ -962,6 +977,11 @@ export interface components {
             path: string[];
             /** Name */
             name: string;
+            /**
+             * Agreed
+             * @default false
+             */
+            agreed: boolean;
         };
         /** ResultInfo */
         ResultInfo: {
@@ -1028,8 +1048,6 @@ export interface components {
             unchecked: string[];
             /** Always */
             always: string[];
-            /** Contents */
-            contents: number;
         };
         /** SaveRequest */
         SaveRequest: {
@@ -1071,11 +1089,9 @@ export interface components {
         };
         /**
          * SourceInfo
-         * @description The workspace that something was made from, as it was then.
+         * @description The file that something was made from, as it was then.
          */
         SourceInfo: {
-            /** Instance */
-            instance: string;
             /** Path */
             path: string | null;
             /** Unsaved */
@@ -1145,6 +1161,24 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    window_api_window_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     files_api_files_get: {
         parameters: {
             query?: {

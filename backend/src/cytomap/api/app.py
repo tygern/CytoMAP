@@ -34,7 +34,7 @@ from cytomap.api.models import (
     SurfaceInfo,
 )
 from cytomap.api.plotting import plotting_routes
-from cytomap.core.sample import GatePath, Neighbourhoods, Sample, Scan, Table
+from cytomap.core.sample import GatePath, Neighbourhoods, Sample, Scan
 from cytomap.io import csv_import, flowjo
 from cytomap.io.problems import RESERVED, explain
 from cytomap.io.workspace import SUFFIX
@@ -42,6 +42,8 @@ from cytomap.jobs import Busy, Job, Jobs
 from cytomap.project import Conflict, Note, Project, call_it
 
 COOKIE = "cytomap_session"
+WINDOW = "X-CytoMAP-Window"
+"""The header that says which window a request is from. Each makes its own when it loads."""
 
 
 def create_app(
@@ -54,8 +56,21 @@ def create_app(
     launch_notes = [Note(text) for text in notes or []]
     app = FastAPI(title="CytoMAP", docs_url=None, redoc_url=None)
     jobs = app.state.jobs = Jobs()
-    contents, numbering = Contents(), Numbering()
+    numbering = Numbering()
+    windows: list[str] = []
 
+    @app.middleware("http")
+    async def only_the_newest_window(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """A window that was not known takes over, and earlier ones are refused from then on."""
+        if (name := request.headers.get(WINDOW)) and name not in windows:
+            windows.append(name)
+        if name and name != windows[-1]:
+            return JSONResponse({"detail": "CytoMAP is open in another window"}, 423)
+        return await call_next(request)
+
+    # Runs before that one, since each that is added goes in front.
     @app.middleware("http")
     async def require_token(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -110,10 +125,8 @@ def create_app(
 
     def describe(warnings: list[str] | None = None) -> ProjectInfo:
         with project.lock:
-            seen = contents.revisions(project), numbering.look(project)
-            now = describe_project(project, warnings, jobs.running(), *seen)
+            now = describe_project(project, warnings, jobs.running(), numbering.look(project))
             now.notes = [*_describe_notes(launch_notes), *now.notes]
-            now.runs = {j.id: j.revisions for j in list(jobs.jobs.values()) if j.revisions}
             return now
 
     def import_samples(found: list[tuple[Sample, str, list[str]]], general: list[str]) -> list[str]:
@@ -141,6 +154,10 @@ def create_app(
         response = RedirectResponse("/", status_code=303)
         response.set_cookie(cookie_name(request), token, httponly=True, samesite="strict")
         return response
+
+    @app.get("/api/window", status_code=204)
+    def window() -> None:
+        """Windows ask this to find out whether another has taken over."""
 
     @app.get("/api/files")
     def files(path: str | None = None) -> FolderListing:
@@ -286,30 +303,6 @@ def as_tree(paths: list[GatePath], parent: GatePath = ()) -> list[GatePath]:
     return ordered
 
 
-class Contents:
-    """Notices when the cells of a sample change in ways that its description does not show.
-
-    Columns are replaced and never edited, so it is enough to compare which arrays they are.
-    """
-
-    def __init__(self) -> None:
-        self._known: dict[int, tuple[int, list[tuple[object, object]]]] = {}
-
-    def revisions(self, project: Project) -> dict[int, int]:
-        """The project's revision when each sample was first seen as it is now."""
-        known: dict[int, tuple[int, list[tuple[object, object]]]] = {}
-        for key, sample in project.samples.items():
-            now = _columns(sample)
-            revision, before = self._known.get(key, (0, []))
-            same = len(now) == len(before) and all(
-                name == old_name and values is old
-                for (name, values), (old_name, old) in zip(now, before, strict=True)
-            )
-            known[key] = (revision if same else project.revision, now)
-        self._known = known
-        return {key: revision for key, (revision, _) in known.items()}
-
-
 class Numbering:
     """Works out what the numbers of regions mean, as text that differs once that changes.
 
@@ -359,30 +352,13 @@ def _digest(arrays: Iterable[np.ndarray]) -> str:
     return hashlib.blake2b(b"".join(parts), digest_size=16).hexdigest()
 
 
-def _columns(sample: Sample) -> list[tuple[object, object]]:
-    """Leaves out what neighbourhoods count from their cells, which is only kept to save time."""
-    found: list[tuple[object, object]] = []
-    tables: list[tuple[str, Table]] = [("", sample), *sample.neighbourhoods.items()]
-    for scan, table in tables:
-        if isinstance(table, Neighbourhoods):
-            columns = {name: table.channels[name] for name in table.own if name in table.channels}
-            found.append((scan, table.counts))
-        else:
-            columns = table.channels
-            found += table.gates.items()
-        found += [((scan, name), values) for name, values in columns.items()]
-        found += [((scan, "regions", name), values) for name, values in table.labels.items()]
-    return found + [((name,), surface.points) for name, surface in sample.surfaces.items()]
-
-
 def describe_project(
     project: Project,
     warnings: list[str] | None = None,
     job: Job | None = None,
-    contents: dict[int, int] | None = None,
     numbered: dict[str, str] | None = None,
 ) -> ProjectInfo:
-    versions, numbers = contents or {}, numbered or {}
+    numbers = numbered or {}
     samples = list(project.samples.values())
     suggested = project.suggested
     return ProjectInfo(
@@ -390,7 +366,7 @@ def describe_project(
         suggested=str(suggested) if suggested else None,
         instance=project.instance,
         unsaved=project.unsaved,
-        samples=[_describe(i, s, versions.get(i, 0)) for i, s in list(project.samples.items())],
+        samples=[_describe(i, s) for i, s in list(project.samples.items())],
         warnings=warnings or [],
         notes=_describe_notes(project.notes),
         models=[
@@ -410,7 +386,7 @@ def _describe_notes(notes: list[Note]) -> list[NoteInfo]:
     return [NoteInfo(id=note.id, text=note.text) for note in notes]
 
 
-def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
+def _describe(sample_id: int, sample: Sample) -> SampleInfo:
     shapes = sample.shapes
     unchecked = sorted(sample.unchecked)
     return SampleInfo(
@@ -447,7 +423,6 @@ def _describe(sample_id: int, sample: Sample, contents: int) -> SampleInfo:
         warnings=sample.warnings,
         unchecked=unchecked,
         always=[text for text in sample.warnings if text != sample.unchecked_note(unchecked)],
-        contents=contents,
     )
 
 

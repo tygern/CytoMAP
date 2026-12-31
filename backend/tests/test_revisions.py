@@ -1,4 +1,4 @@
-"""A page that shows something older must not act on what has taken its place."""
+"""A page must not act on something that an analysis has changed since it was shown."""
 
 from pathlib import Path
 from typing import Any
@@ -33,19 +33,15 @@ def state(app: App) -> dict[str, Any]:
     return app.client.get("/api/project").json()
 
 
-def contents(app: App) -> list[int]:
-    return [sample["contents"] for sample in state(app)["samples"]]
-
-
 def refused(response: Any) -> None:
     assert response.status_code == 409, response.text
     assert response.json()["stale"]
 
 
-def elsewhere(app: App) -> int:
-    """Another page changes something. Returns the revision before."""
+def unseen(app: App) -> int:
+    """An analysis changes something. Returns the revision before, which is still on screen."""
     seen = state(app)["revision"]
-    assert app.client.patch("/api/samples/1", json={"group": 5}).status_code == 200
+    app.ok("manage.move", samples=[1], x=5)
     return seen
 
 
@@ -62,7 +58,7 @@ GATE = {"x": M[0], "y": M[0], "vertices": [[0, 0], [1, 0], [1, 1]]}
     ],
 )
 def test_only_the_revision_on_screen_is_used(app: App, url: str, body: dict[str, Any]) -> None:
-    seen = elsewhere(app)
+    seen = unseen(app)
     before = app.project.revision
     refused(app.client.post(url, json=body | {"revision": seen}))
     assert (app.project.revision, app.project.samples[0].n_cells) == (before, 10)
@@ -71,7 +67,7 @@ def test_only_the_revision_on_screen_is_used(app: App, url: str, body: dict[str,
 
 
 def test_a_refused_analysis_leaves_the_way_clear(app: App) -> None:
-    seen = elsewhere(app)
+    seen = unseen(app)
     url, options = "/api/analyses/manage.move/run", {"samples": [0], "x": 5}
     refused(app.client.post(url, json={"options": options, "revision": seen}))
     assert app.project.samples[0].channels["X"][0] == 0
@@ -83,10 +79,10 @@ def test_only_the_changes_that_were_seen_are_discarded(app: App, tmp_path: Path)
     other = Project([tissue("Other")])
     other.save(tmp_path / "other.cytomap")
     body = {"path": str(tmp_path / "other.cytomap")}
-    seen = elsewhere(app)
+    seen = unseen(app)
     refused(app.client.post("/api/project/open", json=body | {"discard": True, "revision": seen}))
     refused(app.client.post("/api/project/open", json=body))
-    assert app.project.samples[1].group == 5
+    assert app.project.samples[1].channels["X"][0] == 5
     now = {"discard": True, "revision": app.project.revision}
     assert app.client.post("/api/project/open", json=body | now).status_code == 200
     assert [s.name for s in app.project.samples.values()] == ["Other"]
@@ -95,34 +91,15 @@ def test_only_the_changes_that_were_seen_are_discarded(app: App, tmp_path: Path)
 @pytest.mark.parametrize("url", ["/api/project/add", "/api/models/import"])
 def test_additions_go_to_the_workspace_on_screen(app: App, tmp_path: Path, url: str) -> None:
     Project([tissue("Other")]).save(tmp_path / "other.cytomap")
-    seen = elsewhere(app)
+    seen = unseen(app)
     body = {"path": str(tmp_path / "other.cytomap")}
     refused(app.client.post(url, json=body | {"revision": seen}))
     assert len(app.project.samples) == 2
     assert app.client.post(url, json=body | {"revision": app.project.revision}).status_code == 200
 
 
-def test_pages_can_tell_which_samples_changed(app: App) -> None:
-    before = contents(app)
-    app.client.patch("/api/samples/1", json={"group": 5})
-    assert contents(app) == before
-    # Moving cells shows nowhere else in the description.
-    app.ok("manage.move", samples=[0], x=5)
-    moved = contents(app)
-    assert moved[0] > before[0] and moved[1] == before[1]
-    app.ok("neighbourhoods.neighbourhoods", samples=[0], radius=2)
-    scanned = contents(app)
-    assert scanned[0] > moved[0]
-    # Counting cells for a plot changes nothing.
-    gate = [{"kind": "gate", "path": ["Low"]}, *M]
-    url = "/api/samples/0/points"
-    assert app.client.post(url, json={"data": "raster", "columns": gate}).status_code == 200
-    app.client.patch("/api/samples/1", json={"group": 6})
-    assert contents(app) == scanned
-
-
 def test_only_what_was_on_screen_is_saved(app: App, tmp_path: Path) -> None:
-    seen = elsewhere(app)
+    seen = unseen(app)
     body = {"folder": str(tmp_path), "name": "new"}
     refused(app.client.post("/api/project/save", json=body | {"revision": seen}))
     assert not list(tmp_path.iterdir())
@@ -138,16 +115,6 @@ def test_another_workspace_is_a_new_instance(app: App, tmp_path: Path) -> None:
     app.client.post("/api/project/add", json=body)
     assert state(app)["instance"] == first
     assert app.client.post("/api/project/open", json=body).json()["instance"] != first
-
-
-def test_analyses_say_which_changes_were_theirs(app: App) -> None:
-    before = state(app)
-    app.ok("manage.move", samples=[0], x=5)
-    app.client.patch("/api/samples/1", json={"group": 5})
-    after = state(app)
-    assert before["runs"] == {}
-    assert after["runs"] == {"1": [before["revision"], before["revision"] + 1]}
-    assert after["revision"] == before["revision"] + 2
 
 
 def test_notes_about_files_last_until_they_are_dismissed(app: App, tmp_path: Path) -> None:
@@ -192,14 +159,14 @@ def test_import_notes_name_the_sample_as_it_is_here(app: App, tmp_path: Path) ->
     assert any(text.startswith("A (2): G/G_All.csv: ignored 'Note'") for text in texts)
 
 
-def test_results_say_which_workspace_they_were_made_from(app: App, tmp_path: Path) -> None:
+def test_results_say_which_file_they_were_made_from(app: App, tmp_path: Path) -> None:
     app.project.save(tmp_path / "Control.cytomap")
     app.client.patch("/api/samples/0", json={"microns": 2})
     app.ok("manage.move", samples=[0], x=5)
     source = app.client.get("/api/jobs/1").json()["source"]
     app.project.save(tmp_path / "Later.cytomap")
     assert Path(source.pop("path")).name == "Control.cytomap"
-    assert source == {"instance": app.project.instance, "unsaved": True}
+    assert source == {"unsaved": True}
     assert app.client.get("/api/jobs/1").json()["source"]["path"].endswith("Control.cytomap")
 
 

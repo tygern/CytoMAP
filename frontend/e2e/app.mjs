@@ -12,6 +12,15 @@ const backend = fileURLToPath(new URL('../../backend', import.meta.url))
 /** Set CYTOMAP_SLOW to 6, say, to act like a computer six times slower with no graphics card. */
 const slow = Number(process.env.CYTOMAP_SLOW ?? 0)
 
+/** Stop a program once this test ends, even if the test is killed. That closes the pipe, which the helper waits for. */
+function stopWithTest(pid) {
+  const helper = spawn(process.execPath, ['-e', `process.stdin.resume().on('close', () => { try { process.kill(${pid}) } catch {} })`], {
+    stdio: ['pipe', 'ignore', 'ignore'], detached: true,
+  })
+  helper.unref()
+  helper.stdin.unref()
+}
+
 /** Set CYTOMAP_APP to test a packaged app instead of the source. */
 async function start(args) {
   const [command, ...before] = process.env.CYTOMAP_APP
@@ -22,6 +31,7 @@ async function start(args) {
   const app = spawn(command, [...before, ...args, '--no-browser', '--url-file', file], {
     stdio: ['ignore', 'ignore', 'inherit'],
   })
+  if (app.pid) stopWithTest(app.pid)
   let stopped = null
   app.on('error', (error) => { stopped = error })
   app.on('exit', (code) => { stopped = new Error(`CytoMAP stopped with code ${code}`) })
@@ -52,7 +62,7 @@ export async function withApp(args, test, { graphics = true, expected = graphics
     browser = await chromium.launch({
       channel: 'chrome', args: software ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--use-angle=default'],
     })
-    page = await browser.newPage({ viewport: { width: 1400, height: 850 } })
+    page = await (await browser.newContext({ viewport: { width: 1400, height: 850 } })).newPage()
     page.setDefaultTimeout(8_000)
     // Allow a single WebGL drawing, since browsers discard the oldest once there are too many.
     await page.addInitScript((allowed) => {
@@ -73,7 +83,7 @@ export async function withApp(args, test, { graphics = true, expected = graphics
       await session.send('Emulation.setCPUThrottlingRate', { rate: slow })
     }
     await page.goto(url)
-    await test(page)
+    await test(page, url)
     assert.deepEqual(problems.filter((p) => !expected?.test(p)), [])
   } catch (error) {
     console.log(`Failed after ${Date.now() - started} ms. Problems on the page:`, problems)

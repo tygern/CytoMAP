@@ -1,5 +1,5 @@
-// Check that numbers of regions are looked at again once they mean other cells, that results say which file they are from,
-// and that nothing typed is misread or lost: node e2e/review.mjs
+// Check that whatever no longer matches the samples says so: numbers of regions, neighbourhoods, results from another file
+// and older files: node e2e/out-of-date.mjs
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -34,7 +34,7 @@ try {
     let agree = true
     page.on('dialog', (d) => {
       if (d.type() !== 'beforeunload') questions.push(d.message())
-      return agree ? d.accept() : d.dismiss()
+      return agree ? d.accept(d.type() === 'prompt' ? 'Few' : undefined) : d.dismiss()
     })
     const pane = page.locator('.pane:visible')
     const dialog = page.getByRole('dialog')
@@ -42,7 +42,7 @@ try {
     const loaded = () => pane.locator('.plot[data-ready]').waitFor()
     const closed = () => dialog.waitFor({ state: 'detached' })
     const tab = (name) => page.getByRole('tab', { name, exact: true })
-    /** Do something from another window. */
+    /** Do something that this page does not hear of, like an analysis that has only just finished. */
     const behind = (method, url, body) => page.evaluate(async ([m, u, b]) => {
       const response = await fetch(u, { method: m, headers: { 'Content-Type': 'application/json' }, body: b && JSON.stringify(b) })
       if (!response.ok) throw new Error(await response.text())
@@ -60,20 +60,6 @@ try {
     const form = async (section, title) => {
       await page.getByRole('combobox', { name: section, exact: true }).selectOption({ label: title })
       return pane.locator('form.analysis')
-    }
-    /** Let the server answer a request, but keep its answer back until told. */
-    const hold = async (url) => {
-      let release
-      const held = new Promise((resolve) => { release = resolve })
-      let answered
-      const waiting = new Promise((resolve) => { answered = resolve })
-      await page.route(url, async (route) => {
-        const response = await route.fetch()
-        answered()
-        await held
-        await route.fulfill({ response })
-      })
-      return { waiting, release: async () => { release(); await page.unrouteAll({ behavior: 'wait' }) } }
     }
     const csv = async () => {
       const download = page.waitForEvent('download')
@@ -148,84 +134,12 @@ try {
     await pane.getByLabel('Only regions from').selectOption({ label: 'Everything' })
     step('region numbers are looked at again once they mean other cells')
 
-    // A decimal comma is never taken for a gap between numbers, and what is typed during a save is kept
-    await pane.locator('summary', { hasText: 'Surfaces, drawings and images' }).click()
-    await button('Type spots…').click()
-    const positions = dialog.getByRole('textbox', { name: 'Positions' })
-    const keep = dialog.getByRole('button', { name: 'Save', exact: true })
-    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('Spot')
-    for (const text of ['1,5\t2', '1,5 2', '1,5, 2', '1,5;2', '1\t\t2', '\t1\t2', '5']) {
-      await positions.fill(text)
-      await keep.click()
-      await dialog.getByText('Write decimals with a point, not a comma').waitFor()
-      assert.equal(await positions.inputValue(), text)
-      await positions.fill('')
-      await dialog.getByRole('alert').waitFor({ state: 'detached' })
-    }
-    assert.deepEqual((await project()).drawings, {})
-    const good = '1.5\t2\n3,4\n5, 6\n7;8\n9 10'
-    await positions.fill(good)
-    const held = await hold('**/api/drawings/**')
-    await keep.click()
-    await held.waiting
-    await positions.fill(`${good}\n11, 12`)
-    await held.release()
-    const saved = async () => (await project()).drawings.Spot?.parts[0]
-    const read = [[1.5, 2], [3, 4], [5, 6], [7, 8], [9, 10]]
-    await until('it is saved', saved)
-    assert.deepEqual(await saved(), read)
-    await page.waitForTimeout(200)
-    assert.equal(await positions.inputValue(), `${good}\n11, 12`)
-    await keep.click()
-    await closed()
-    assert.deepEqual(await saved(), [...read, [11, 12]])
-    step('typed spots are read one way, and none are lost')
-
-    // Sorting waits for a group that is still being saved
-    await page.getByRole('button', { name: 'Samples…' }).click()
-    const late = await hold('**/api/samples/0')
-    await dialog.getByLabel('Group of A').fill('3')
-    await dialog.getByRole('button', { name: 'Sort by group' }).click()
-    await late.waiting
-    await page.waitForTimeout(100)
-    await late.release()
-    await until('they are sorted', async () => (await project()).samples.map((s) => s.name).join('') === 'BCA')
-
-    // Many changes beside a long list of spots do not fill the memory
-    const spots = Array.from({ length: 20_000 }, (_, i) => [i % 160, Math.floor(i / 160)])
-    await behind('PUT', '/api/drawings/Spot', { kind: 'spots', parts: [spots], colour: '' })
-    await page.keyboard.press('Escape')
-    await closed()
-    await refresh('X')
-    await loaded()
-    const cdp = await page.context().newCDPSession(page)
-    const used = async () => {
-      await cdp.send('HeapProfiler.collectGarbage')
-      return (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20
-    }
-    await page.getByRole('button', { name: 'Samples…' }).click()
-    const edits = async (from, to) => {
-      for (let i = from; i < to; i++) {
-        await dialog.getByLabel('Value of B').fill(String(i))
-        await dialog.getByLabel('Value of B').press('Enter')
-        await until('it is saved', async () => await dialog.getByText(/^Saved:/).count() === 0)
-      }
-    }
-    await edits(0, 5)
-    const start = await used()
-    await edits(5, 30)
-    const grown = await used() - start
-    assert.ok(grown < 10, `The page grew by ${grown.toFixed(1)} MB`)
-    await page.keyboard.press('Escape')
-    await closed()
-    step('sorting waits, and memory is given back')
-
     // Neighbourhoods that are out of date say so before they are used
     const low = (values) => analyse('neighbourhoods.cell_types_from_values', { samples, channel: 'M', groups: [{ name: 'Anchor', values }], replace: true })
     await low('0 to 5')
     await analyse('neighbourhoods.neighbourhoods', { samples, method: 'Centred on cells', radius: 0.4, centres: [{ path: ['Anchor'] }] })
     await low('5 to 10')
-    await refresh('Y')
+    await refresh('X')
     await loaded()
     const bars = await form('Plots', 'Histogram')
     assert.equal(await bars.getByText('out of date').count(), 0)
@@ -233,10 +147,33 @@ try {
     await bars.getByText(/^A: its cell centred neighbourhoods are out of date, because .*Anchor/).waitFor()
     step('neighbourhoods that are out of date say so')
 
+    // A new name in only one of the samples that regions came from puts them out of date, if people agree
+    await analyse('neighbourhoods.neighbourhoods', { samples, radius: 2 })
+    await analyse('neighbourhoods.cluster', {
+      samples, data: 'raster', cell_types: [{ path: ['Low'] }], algorithm: 'k-means', number: 'Choose myself', n_clusters: 2, name: 'Mixed',
+    })
+    await tab('Plot 1').click()
+    await refresh('Y')
+    await loaded()
+    const rename = () => pane.getByRole('combobox', { name: 'Change Low' }).selectOption({ label: 'Rename…' })
+    const outdated = async () => (await project()).models.find((m) => m.name === 'Mixed').outdated
+    // Give the name, but do not agree
+    page.once('dialog', () => { agree = false })
+    await rename()
+    await page.getByRole('alert').getByText(/^Low was not renamed Few\. .*out of date.*Mixed/).waitFor()
+    assert.match(questions.pop(), /out of date.*Mixed.*Rename it anyway\?$/)
+    assert.equal(await outdated(), '')
+    agree = true
+    await rename()
+    await pane.getByRole('combobox', { name: 'Change Few' }).waitFor()
+    assert.ok(await outdated())
+    questions.length = 0
+    step('a new name asks before it puts regions out of date')
+
     // A result stays with the file that it was made from, even after saving as another
     const count = async () => {
       const cells = await form('Statistics', 'Cellularity')
-      await cells.getByRole('checkbox', { name: 'Low', exact: true }).check()
+      await cells.getByRole('group', { name: 'Cell types' }).getByRole('checkbox', { name: 'All', exact: true }).last().check()
       await button('Run').click()
       await pane.locator('.results a[href^="blob:"]').first().waitFor({ state: 'attached' })
     }

@@ -1,16 +1,17 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import {
   addProject, ApiError, cancelJob, describeError, dismissNotes, fetchJob, fetchProject, importCsv, importFlowJo, inspectCsv, listAnalyses,
   openProject, saveProject, type Analysis, type CsvInspection, type FileEntry, type Job, type Project,
 } from './api'
 import { AnalysisForm, type Submitted } from './AnalysisForm'
-import { ask, differences, listed, opened, Outdated, sourceOf, started, workspaceName, type Care, type Source } from './edits'
+import { ask, change, workspaceName, type Edit, type Source } from './edits'
 import { Explorer } from './Explorer'
-import type { SpotsDraft } from './ExplorerParts'
 import { FileBrowser } from './FileBrowser'
 import { ImportDialog } from './ImportDialog'
 import { changeLook, TEXT_SIZES, THEMES, useLook, type Look } from './look'
 import { Modal } from './Modal'
+import { OtherWindow, useTakenOver } from './OtherWindow'
 import { SampleTable } from './SampleTable'
 import { SharedDrawing } from './SharedDrawing'
 
@@ -39,11 +40,8 @@ interface Tab {
   analysis?: Analysis
   job?: Job
   submitted?: Submitted
-  /** The workspace that it was made from. A plot always shows the one that is open. */
+  /** The file that a result was made from. Anything else shows or uses what is open. */
   source?: Source
-  /** Start without the last settings used. */
-  fresh?: boolean
-  spots?: SpotsDraft | null
 }
 let nextTab = 1
 const newPlot = (): Tab => ({ id: nextTab, kind: 'plot', title: `Plot ${nextTab++}` })
@@ -61,38 +59,19 @@ export default function App() {
   const [unfinished, setUnfinished] = useState<number[]>([])
   const watched = useRef(new Set<number>())
   const look = useLook()
+  const takenOver = useTakenOver()
   const [managing, setManaging] = useState(false)
   const [inspection, setInspection] = useState<CsvInspection | null>(null)
   const [error, setError] = useState<string | null>(null)
   /** What to know about the last change. Notes about files stay with the project instead. */
   const [notes, setNotes] = useState<string[]>([])
-  /** The project when a window for opening or saving was opened, or when its changes were last shown there. */
-  const looked = useRef<Project | null>(null)
-  const browse = (mode: 'open' | 'save') => { looked.current = project; setBrowsing(mode) }
-  /** The workspace that the tabs belong to. */
-  const [known, setKnown] = useState<{ instance: string; name: string; path: string | null } | null>(null)
-  const [replaced, setReplaced] = useState('')
-  if (project && (known?.instance !== project.instance || known.path !== project.path)) {
-    const next = { instance: project.instance, name: workspaceName(project), path: project.path }
-    if (known && known.instance !== next.instance) {
-      // Somebody opened it from another window, and nothing here belongs to it.
-      setReplaced(`Another workspace, ${next.name}, was opened from another window. Earlier results and settings now say which workspace they are from. `
-        + 'Plots have started again, and any outline being drawn was not saved.')
-    }
-    // Saving for the first time gives the file that everything here belongs to.
-    if (known?.instance === next.instance && !known.path)
-      setTabs((all) => all.map((t) => (t.source?.instance === next.instance && !t.source.path ? { ...t, source: { ...t.source, path: next.path } } : t)))
-    setKnown(next)
-  }
-
   const follow = (id: number) => {
     if (!watched.current.has(id)) setUnfinished((all) => (all.includes(id) ? all : [...all, id]))
   }
   /** Answers can arrive out of order, so never go back to an older one. */
-  const hear = (next: Project) => {
-    opened(next.instance)
-    setProject((now) => (now && next.revision < now.revision ? now : next))
-  }
+  const hear = (next: Project) =>
+    // Show it at once, so that whatever is done next starts from it.
+    flushSync(() => setProject((now) => (now && next.revision < now.revision ? now : next)))
 
   /** Opening or changing the workspace may bring notes, which stay until they are dismissed. */
   const update = (next: Project) => {
@@ -147,11 +126,11 @@ export default function App() {
   }, [unfinished])
 
   useEffect(() => {
-    if (!project?.unsaved && !unfinished.length) return
+    if (takenOver || (!project?.unsaved && !unfinished.length)) return
     const warn = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [project?.unsaved, unfinished.length])
+  }, [takenOver, project?.unsaved, unfinished.length])
 
   const add = (tab: Tab) => { setTabs((all) => [...all, tab]); setActive(tab.id) }
   const close = (id: number) => {
@@ -166,36 +145,19 @@ export default function App() {
     if (id === active) setActive(next.at(-1)!.id)
   }
 
-  /** Do something to the workspace as it was when somebody chose to. If anything they could see is different now,
-   * show how things are, and leave them to choose again. */
-  const decide = async (done: string, action: (revision: number, seen: Project) => Promise<Project | null>, care?: Care) => {
-    for (;;) {
-      const seen = looked.current!
-      try {
-        return await ask(seen, (revision) => action(revision, seen), care)
-      } catch (reason) {
-        if (!(reason instanceof Outdated)) throw reason
-        hear(reason.project)
-        looked.current = reason.project
-        const changed = differences(seen, reason.project)
-        if (changed.length) throw new Error(`Nothing was ${done}, because ${listed(changed)} since this was shown. Look at it again, then choose again`)
-      }
-    }
-  }
-  const addTo = async (action: (revision: number) => Promise<Project>) => update((await decide('added', action))!)
+  const edit: Edit = (action, { seen = project!, harmless } = {}) => change(seen, action, update, harmless)
 
   const openInstead = async (entry: FileEntry) => {
-    // People agree to lose only the changes that they can see.
-    const next = await decide('opened', async (revision, { unsaved }) =>
-      (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?') ? null : openProject(entry.path, unsaved, revision)), { about: 'everything' })
-    if (!next) return
-    setNotes([])
-    setReplaced('')
-    update(next)
-    setKnown({ instance: next.instance, name: workspaceName(next), path: next.path })
+    const { unsaved } = project!
+    if (unsaved && !window.confirm('Your unsaved changes will be lost. Open this workspace anyway?')) return
+    const next = await ask(project!, (revision) => openProject(entry.path, unsaved, revision), hear)
     const plot = newPlot()
-    setTabs([plot])
-    setActive(plot.id)
+    flushSync(() => {
+      setNotes([])
+      setTabs([plot])
+      setActive(plot.id)
+      update(next)
+    })
     setChoosing(null)
   }
 
@@ -204,7 +166,7 @@ export default function App() {
       if (project?.samples.length) setChoosing(entry)
       else await openInstead(entry)
     } else if (entry.kind === 'flowjo') {
-      await addTo((revision) => importFlowJo(entry.path, revision))
+      await edit((revision) => importFlowJo(entry.path, revision))
     } else {
       setInspection(await inspectCsv(entry.path))
     }
@@ -212,17 +174,19 @@ export default function App() {
   }
 
   const save = async (folder: string, name: string, overwrite: boolean) => {
-    update((await decide('saved', (revision) => saveProject({ folder, name, overwrite, revision })))!)
+    await edit(async (revision) => {
+      const next = await saveProject({ folder, name, overwrite, revision })
+      // Saving for the first time gives the file that everything here belongs to.
+      if (!project!.path) setTabs((all) => all.map((t) => (t.source ? { ...t, source: { ...t.source, path: next.path } } : t)))
+      return next
+    }, { harmless: true })
     setBrowsing(null)
   }
   const dismiss = () => dismissNotes(project!.notes.map((note) => note.id)).then(hear, (reason) => setError(describeError(reason)))
 
-  const change = (id: number, next: Partial<Tab> | ((tab: Tab) => Partial<Tab>)) =>
-    setTabs((all) => all.map((t) => (t.id === id ? { ...t, ...(typeof next === 'function' ? next(t) : next) } : t)))
-  /** Where a tab is from, if that is not what is open now. Settings can still be used after saving as another file, but
-   * a result belongs to the file that it was made from. */
-  const earlier = ({ kind, source }: Tab) => (source && project
-    && (source.instance !== project.instance || (kind === 'job' && source.path !== project.path)) ? source : undefined)
+  const alter = (id: number, next: Partial<Tab>) => setTabs((all) => all.map((t) => (t.id === id ? { ...t, ...next } : t)))
+  /** The file that a result was made from, if that is not the one that is open now. */
+  const earlier = ({ source }: Tab) => (source && source.path !== project?.path ? source : undefined)
   const analysisOf = (tab: Tab) => tab.analysis ?? analyses.find((a) => a.title === tab.title)
   /** Where to offer to save it. */
   const file = project?.path ?? project?.suggested
@@ -230,10 +194,11 @@ export default function App() {
   const sections = [...new Set(analyses.map((a) => a.section))].toSorted((a, b) => place(a) - place(b))
   return (
     <div className="app">
+      {takenOver && <OtherWindow />}
       <header className="top">
         <h1>CytoMAP</h1>
-        <button onClick={() => browse('open')}>Open…</button>
-        <button onClick={() => browse('save')} disabled={!ready}>Save…</button>
+        <button onClick={() => setBrowsing('open')}>Open…</button>
+        <button onClick={() => setBrowsing('save')} disabled={!ready}>Save…</button>
         <button onClick={() => setManaging(true)} disabled={!ready}>Samples…</button>
         <select
           className="button" aria-label="View" value=""
@@ -265,7 +230,7 @@ export default function App() {
             key={section} value="" aria-label={section}
             onChange={(e) => {
               const analysis = analyses.find((a) => a.id === e.target.value)!
-              add({ id: nextTab++, kind: 'form', title: analysis.title, analysis, source: sourceOf(project) })
+              add({ id: nextTab++, kind: 'form', title: analysis.title, analysis })
             }}
           >
             <option value="" hidden>{section}</option>
@@ -278,11 +243,6 @@ export default function App() {
       {error && (
         <p role="alert" className="banner">
           {error} <button onClick={() => setError(null)} aria-label="Dismiss">✕</button>
-        </p>
-      )}
-      {replaced && (
-        <p role="alert" className="banner">
-          {replaced} <button onClick={() => setReplaced('')} aria-label="Dismiss">✕</button>
         </p>
       )}
       {project && <Notes about="your data" notes={project.notes.map((note) => note.text)} onDismiss={() => void dismiss()} />}
@@ -305,21 +265,15 @@ export default function App() {
             {tabs.map((tab) => (
               // Other tabs stay alive but hidden, so that nothing is lost when switching.
               <div key={tab.id} className="pane" hidden={tab.id !== active}>
-                {tab.kind === 'plot' && <Explorer key={project.instance} project={project} onProject={update} onError={setError} showing={tab.id === active} spots={tab.spots ?? null} onSpots={(next) => change(tab.id, ({ spots = null }) => ({ spots: next(spots) }))} />}
+                {tab.kind === 'plot' && <Explorer project={project} onProject={hear} onEdit={edit} onError={setError} showing={tab.id === active} />}
                 {tab.kind === 'form' && (
                   <AnalysisForm
-                    analysis={tab.analysis!} project={project} initial={tab.submitted} fresh={tab.fresh} from={earlier(tab) && workspaceName(earlier(tab)!)} onProject={update}
-                    onUse={() => change(tab.id, { source: sourceOf(project) })}
-                    onRestart={() => {
-                      const fresh: Tab = { id: nextTab++, kind: 'form', title: tab.title, analysis: tab.analysis, source: sourceOf(project), fresh: true }
-                      setTabs((all) => all.map((t) => (t.id === tab.id ? fresh : t)))
-                      setActive(fresh.id)
-                    }}
+                    analysis={tab.analysis!} project={project} initial={tab.submitted} onProject={hear}
                     onStarted={(job, submitted, edited) => {
-                      started(job)
+                      const result = { kind: 'job', job, submitted, source: job.source } as const
                       // Keep whatever people have typed since.
-                      if (edited) add({ id: nextTab++, kind: 'job', title: tab.title, analysis: tab.analysis, job, submitted, source: job.source })
-                      else change(tab.id, { kind: 'job', job, submitted, source: job.source })
+                      if (edited) add({ id: nextTab++, title: tab.title, analysis: tab.analysis, ...result })
+                      else alter(tab.id, result)
                       setProject((now) => now && { ...now, job })
                       follow(job.id)
                     }}
@@ -330,7 +284,7 @@ export default function App() {
                     {tab.job!.status !== 'running' && analysisOf(tab) && (
                       <button
                         className="again"
-                        onClick={() => change(tab.id, { kind: 'form', analysis: analysisOf(tab) })}
+                        onClick={() => alter(tab.id, { kind: 'form', analysis: analysisOf(tab), source: undefined })}
                       >
                         {tab.submitted ? 'Change settings' : 'Run again…'}
                       </button>
@@ -350,7 +304,7 @@ export default function App() {
               Open a CytoMAP workspace or FlowJo file, or import a folder of CSV files with one file
               per cell type.
             </p>
-            <button className="primary" onClick={() => browse('open')}>Choose files…</button>
+            <button className="primary" onClick={() => setBrowsing('open')}>Choose files…</button>
           </main>
         )
       )}
@@ -365,17 +319,17 @@ export default function App() {
         <OpenOrAdd
           name={fileName(choosing.path)} onClose={() => setChoosing(null)}
           onOpen={() => openInstead(choosing)}
-          onAdd={async () => { await addTo((revision) => addProject(choosing.path, revision)); setChoosing(null) }}
+          onAdd={async () => { await edit((revision) => addProject(choosing.path, revision)); setChoosing(null) }}
         />
       )}
       {managing && ready && (
-        <SampleTable project={project} onProject={update} onClose={() => setManaging(false)} />
+        <SampleTable project={project} onEdit={edit} onClose={() => setManaging(false)} />
       )}
       {inspection && (
         <ImportDialog
           found={inspection}
           onClose={() => setInspection(null)}
-          onImport={async (choices) => { await addTo((revision) => importCsv({ ...choices, revision })); setInspection(null) }}
+          onImport={async (choices) => { await edit((revision) => importCsv({ ...choices, revision })); setInspection(null) }}
         />
       )}
     </div>

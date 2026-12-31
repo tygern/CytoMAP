@@ -25,7 +25,7 @@ export class ApiError extends Error {
   readonly status: number
   /** Whether asking again to replace what is in the way would work. */
   readonly canReplace: boolean
-  /** Whether it was refused because something had changed since it was shown. */
+  /** Whether it was refused because an analysis had changed something since it was shown. */
   readonly stale: boolean
   constructor(message: string, status: number, canReplace = false, stale = false) {
     super(message)
@@ -45,15 +45,25 @@ function explain(problem: { loc?: (string | number)[]; msg?: string }): string {
   return name ? `${String(name).replaceAll('_', ' ')}: ${words}` : words
 }
 
+/** Says which window a request is from. The server refuses all but the last to be opened. */
+const WINDOW = crypto.randomUUID()
+/** Happens once another window has taken over. */
+export const TAKEN_OVER = 'cytomap:taken-over'
+
 async function request(url: string, init?: RequestInit): Promise<Response> {
   let response: Response
   try {
-    response = await fetch(url, init)
+    response = await fetch(url, { ...init, headers: { ...init?.headers, 'X-CytoMAP-Window': WINDOW } })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
     throw new Error('CytoMAP has stopped running. Start it again to continue.')
   }
   if (response.ok) return response
+  if (response.status === 423) {
+    window.dispatchEvent(new Event(TAKEN_OVER))
+    // Nothing here goes on, so what was being done stays as it was behind the cover.
+    return new Promise(() => {})
+  }
   const text = await response.text()
   let message = text
   let [canReplace, stale] = [false, false]
@@ -81,6 +91,8 @@ async function arrowColumn(response: Response, ...names: string[]) {
   const table = tableFromIPC(new Uint8Array(await response.arrayBuffer()))
   return names.map((name) => table.getChild(name)!.toArray())
 }
+
+export const askWindow = () => request('/api/window')
 
 export const fetchProject = async (signal?: AbortSignal): Promise<Project> =>
   (await request('/api/project', { signal })).json()
@@ -132,8 +144,7 @@ export const editSurface = (id: number, name: string, change: Schemas['SurfaceCh
   project(send('PATCH', `/api/samples/${id}/surfaces/${encode(name)}`, change))
 /** With the revision it was drawn on, so that the server can refuse if things have moved on. */
 export const saveGate = (gate: NewGate) => project(post('/api/gates', gate))
-export const renameGate = (samples: number[], path: string[], name: string, revision: number) =>
-  project(post('/api/gates/rename', { samples, path, name, revision }))
+export const renameGate = (body: Schemas['RenameGate']) => project(post('/api/gates/rename', body))
 export const removeGate = (samples: number[], path: string[], revision: number) =>
   project(post('/api/gates/remove', { samples, path, revision }))
 export const editChannel = (body: Schemas['ChannelRequest']) =>

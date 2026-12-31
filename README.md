@@ -15,7 +15,8 @@ Download the installer for your computer from the releases page:
   installer is not signed. Choose **More info**, then **Run anyway**.
 
 CytoMAP opens in your web browser, but everything stays on your computer. A small window shows that it
-is running. Use that window to open CytoMAP again or to quit it.
+is running. Use that window to open CytoMAP again or to quit it. If you open it in a second browser window or
+tab, the first one stops until you choose **Use it here**.
 
 ## Getting started
 

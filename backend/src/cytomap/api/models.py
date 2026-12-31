@@ -90,9 +90,6 @@ class SampleInfo(BaseModel):
     """The channels that some of those warnings are about."""
     always: list[str]
     """Those of the warnings that may matter whatever is used."""
-    contents: int
-    """Goes up when its cells, cell types, regions or surfaces change, which may not show in the
-    rest, such as when cells move."""
 
 
 class NoteInfo(BaseModel):
@@ -116,8 +113,6 @@ class ProjectInfo(BaseModel):
     drawings: dict[str, DrawingInfo]
     revision: int
     """Goes up whenever anything changes, so that plots know to load again."""
-    runs: dict[int, tuple[int, int]] = {}
-    """The revision before and after the changes of recent analyses, with nobody else's between."""
     job: "JobInfo | None"
     """The analysis that is running, without its result."""
 
@@ -236,6 +231,8 @@ class GateRequest(Edit):
 
 class RenameGate(GateRequest):
     name: str
+    agreed: bool = False
+    """Whether to go on if this puts regions out of date."""
 
 
 class ChannelRequest(Edit):
@@ -244,6 +241,8 @@ class ChannelRequest(Edit):
     name: str
     new_name: str | None = None
     """Leave out to delete the channel."""
+    agreed: bool = False
+    """Whether to go on if this puts regions out of date."""
 
 
 class SampleChange(Edit):
@@ -305,9 +304,8 @@ class ResultInfo(BaseModel):
 
 
 class SourceInfo(BaseModel):
-    """The workspace that something was made from, as it was then."""
+    """The file that something was made from, as it was then."""
 
-    instance: str
     path: str | None
     unsaved: bool
     """Whether the file did not have everything that was used."""

@@ -1,4 +1,4 @@
-// Check that nothing is saved, drawn or labelled wrongly while things change: node e2e/second.mjs [SCREENSHOT_FOLDER]
+// Check that nothing is saved, drawn or labelled wrongly while things change: node e2e/changes.mjs [SCREENSHOT_FOLDER]
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -129,7 +129,7 @@ try {
       return async () => { release(); await page.unroute(url) }
     }
     const fail = (url) => page.route(url, (route) => route.fulfill({ status: 409, json: { detail: 'Broken on purpose' } }))
-    /** Change something on the server without this page hearing of it. */
+    /** Do something that this page does not hear of, like an analysis that has only just finished. */
     const behind = (method, url, body) => page.evaluate(async ([m, u, b]) => {
       const response = await fetch(u, { method: m, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
       if (!response.ok) throw new Error(await response.text())
@@ -146,7 +146,7 @@ try {
     const shot = async (name) => {
       if (!screenshots) return
       await page.waitForTimeout(400)
-      await page.screenshot({ path: join(screenshots, `second-${name}.png`) })
+      await page.screenshot({ path: join(screenshots, `changes-${name}.png`) })
     }
     const step = (text) => console.log(text)
 
@@ -244,7 +244,7 @@ try {
     })
     const picture = page.waitForEvent('download')
     await pane.getByLabel('Save picture').selectOption('PNG')
-    const saved = join(screenshots ?? temporary, 'second-picture.png')
+    const saved = join(screenshots ?? temporary, 'changes-picture.png')
     await (await picture).saveAs(saved)
     // Only B is in this part, and its colour was changed just before saving. Elsewhere, low values are blue.
     const shades = await page.evaluate(async (bytes) => {
@@ -480,7 +480,7 @@ try {
     await units.press('Enter')
     await page.waitForFunction(() => !document.querySelector('[aria-label="Micrometres in one unit of A"][aria-invalid]'))
     assert.deepEqual(bodies('PATCH /api/samples/0').filter((b) => 'microns' in b).map((b) => b.microns), [0.5])
-    // Nothing is removed from a page that has not heard of a change, until people look and choose again
+    // Nothing is removed until what has changed is on screen, until people look and choose again
     await behind('PATCH', '/api/samples/1', { annotation: 7 })
     const origin = dialog.getByRole('button', { name: 'Origin ✕' })
     await origin.click()
@@ -527,10 +527,10 @@ try {
     })
     await scan('2', 'A')
     await pane.locator('.running').waitFor()
-    // The server may still be busy with the first.
+    // The server may still be busy with the first, or have finished it before anybody has seen that.
     for (let i = 0; ; i++) {
       await scan('4', 'B')
-      const refused = pane.getByText('is still running', { exact: false })
+      const refused = pane.getByText(/is still running|Nothing was run/)
       await pane.locator('.results').or(refused).first().waitFor({ timeout: 60_000 })
       if (!await refused.count()) break
       assert.ok(i < 20, 'the first analysis should finish')
@@ -596,14 +596,14 @@ try {
       model: 'Dense', name: 'Pair', replace: true,
       groups: groups.map((name) => ({ name, regions: '1', colour: '#ff0000' })),
     })
-    /** Let this page find out that it is behind, by refusing a change. */
+    /** Let this page find out that it is behind, by making a change. */
     const hear = async () => {
       await contents.click()
       const box = dialog.getByLabel('Group of A')
       await box.fill(String(Number(await box.inputValue()) + 1))
       await box.press('Enter')
-      await dialog.getByRole('alert').filter({ hasText: 'changed since this was shown' }).waitFor()
       await page.getByRole('button', { name: 'Close', exact: true }).click()
+      await dialog.waitFor({ state: 'detached' })
     }
     await annotate(['One', 'Two'])
     await hear()
@@ -713,8 +713,7 @@ try {
     const lower = rowsOf(await csv('plotted'))
     assert.ok(lower.length > 0 && lower.length < 400)
     await classes(['Higher', 'Lower'], [2, 1])
-    await pane.getByLabel('Save as CSV').selectOption('plotted')
-    await warns('Nothing was saved, because')
+    await hear()
     await pane.getByText('The regions of Classes have changed since you chose the regions to plot').waitFor()
     await classes(['Lower', 'Higher'], [1, 2])
     await hear()
@@ -740,22 +739,7 @@ try {
     await button('Start again from the current regions').click()
     assert.equal(await share.getByLabel('Divide by these regions').inputValue(), '')
 
-    // An analysis carries on after a change to something else, but not to what it uses
-    const again = await form('Neighbourhoods and regions', 'Make neighbourhoods')
-    await again.getByRole('checkbox', { name: 'A', exact: true }).check()
-    await again.getByRole('checkbox', { name: 'B', exact: true }).uncheck()
-    await again.getByLabel('Radius').fill('3')
-    await behind('PATCH', '/api/samples/0', { annotation: 8 })
-    const tried = scans().length
-    await button('Run').click()
-    await again.getByText('Nothing was run, because the value of A changed from 3 to 8 since this was shown').waitFor()
-    assert.equal(await again.getByLabel('Radius').inputValue(), '3')
-    await behind('PATCH', '/api/samples/1', { annotation: 8 })
-    await button('Run').click()
-    await finished()
-    assert.equal(scans().length, tried + 3)
-
-    // The question about replacing regions is asked again if they are now in another sample
+    // The question about replacing regions is about where they are now
     const redo = await form('Neighbourhoods and regions', 'Find regions or clusters')
     await redo.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { name: 'B', exact: true }).uncheck()
     await redo.getByRole('group', { name: 'Samples' }).getByRole('checkbox', { name: 'A', exact: true }).check()
@@ -770,16 +754,19 @@ try {
     answer = false
     const before_ = questions.length
     await button('Run').click()
+    await redo.getByText('Nothing was run, because the samples have changed').waitFor()
+    assert.equal(questions.length, before_)
+    await button('Run').click()
     for (let i = 0; questions.length === before_; i++) { assert.ok(i < 100); await page.waitForTimeout(50) }
     answer = true
     assert.match(questions.at(-1), /^Replace Halves\? It will also be removed from B/)
     assert.ok(!('n_clusters' in clusters().at(-1).options))
-    step('analyses notice changes made elsewhere')
+    step('analyses notice what has just changed')
 
     // Closing a window does not hide a change that was refused
     await contents.click()
     const unit = dialog.getByLabel('Micrometres in one unit of A')
-    await behind('PATCH', '/api/samples/1', { annotation: 9 })
+    await fail('**/api/samples/0')
     await unit.fill('0.7')
     await page.keyboard.press('Escape')
     await dialog.getByRole('alert').filter({ hasText: 'µm per unit of A was not changed' }).waitFor()
@@ -789,6 +776,7 @@ try {
     await page.waitForTimeout(200)
     assert.match(questions.at(-1), /Close anyway/)
     answer = true
+    await page.unroute('**/api/samples/0')
     await unit.press('Enter')
     await page.waitForFunction(() => !document.querySelector('[aria-label="Micrometres in one unit of A"][aria-invalid]'))
     const { length: asked_ } = questions
@@ -797,24 +785,6 @@ try {
     assert.equal(questions.length, asked_)
     assert.equal((await page.evaluate(async () => (await fetch('/api/project')).json())).samples.find((s) => s.name === 'A').microns, 0.7)
 
-    // Spots that somebody else moved are shown before they are replaced
-    await look('Plot 1')
-    await button('Type spots…').click()
-    await dialog.getByRole('textbox', { name: 'Positions' }).fill('0, 0')
-    await named('Centre')
-    await loaded()
-    await button('Edit Centre').click()
-    await dialog.getByRole('textbox', { name: 'Positions' }).fill('1, 0')
-    await behind('PUT', '/api/drawings/Centre', { kind: 'spots', parts: [[[7, 0]]], colour: '' })
-    await dialog.getByRole('button', { name: 'Save' }).click()
-    await dialog.getByText('Somebody changed Centre').waitFor()
-    assert.ok(await dialog.getByRole('button', { name: 'Save' }).isDisabled())
-    assert.equal(await dialog.getByRole('textbox', { name: 'Positions' }).inputValue(), '1, 0')
-    await shot('6-spots')
-    await dialog.getByRole('button', { name: 'Use these instead' }).click()
-    assert.equal(await dialog.getByRole('textbox', { name: 'Positions' }).inputValue(), '7, 0')
-    await page.keyboard.press('Escape')
-    await dialog.waitFor({ state: 'detached' })
     step('nothing typed is lost or saved over')
 
     // Whole tables stay with a result after CytoMAP has forgotten it
@@ -882,12 +852,11 @@ try {
     await page.unroute('**/api/project/save')
 
     // Opening another workspace loses only changes that were on screen
-    await behind('PATCH', '/api/samples/0', { annotation: 10 })
+    await analyseBehind('manage.move', { samples: [0], x: 1 })
     await page.getByRole('button', { name: 'Open…' }).click()
     await page.getByRole('button', { name: /^study\.cytomap/ }).click()
     await page.getByRole('button', { name: 'Open instead' }).click()
-    await dialog.getByRole('alert').filter({ hasText: 'Nothing was opened, because the value of A changed' }).waitFor()
-    assert.equal((await page.evaluate(async () => (await fetch('/api/project')).json())).samples[0].annotation, 10)
+    await dialog.getByRole('alert').filter({ hasText: 'changed since this was shown' }).waitFor()
     await page.getByRole('button', { name: 'Open instead' }).click()
     await dialog.waitFor({ state: 'detached' })
     assert.match(questions.at(-1), /unsaved changes will be lost/)

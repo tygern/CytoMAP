@@ -164,6 +164,7 @@ dialog {
 }
 dialog[open] { display: flex; flex-direction: column; }
 dialog::backdrop { background: rgb(20 30 40 / 45%); }
+.other-window { max-width: 460px; }
 dialog header { display: flex; justify-content: space-between; margin-bottom: 10px; }
 dialog header h2 { margin: 0; font-size: calc(17px * var(--text)); }
 dialog footer {

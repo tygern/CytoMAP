@@ -62,8 +62,7 @@ def analysis_routes(
             raise ValueError(_explain(error, chosen.options.model_json_schema())) from None
 
         def work(job: Job) -> Result:
-            before = project.revision
-            # Others go on seeing the samples as they were until everything is ready.
+            # People go on seeing the samples as they were until everything is ready.
             draft = project.draft()
             context = Context(
                 draft.samples, draft.models, job.progress, draft.drawings, draft.added.extend
@@ -74,13 +73,12 @@ def analysis_routes(
             check_draft(draft)
             job.ready_to_commit()
             project.commit(draft, result.changed)
-            job.revisions = before, project.revision
             return result
 
         def check() -> Source:
             project.must_be_at(request.revision)
             path = str(project.path) if project.path else None
-            return Source(project.instance, path, project.unsaved)
+            return Source(path, project.unsaved)
 
         job = jobs.start(chosen.title, work, check)
         started = describe_job(job, with_result=False)

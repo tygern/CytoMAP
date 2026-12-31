@@ -1,7 +1,6 @@
 /** Menus and dialogs used by plots. */
 import { useState, type ReactNode } from 'react'
-import { describeError, type Model, type Project } from './api'
-import { sourceOf, workspaceName, type Source } from './edits'
+import { describeError, type Model } from './api'
 import { Modal } from './Modal'
 import { key, readNumber, titleOf, Toggle, type shared } from './widgets'
 
@@ -95,62 +94,37 @@ export function readSpots(text: string): number[][] {
   return spots
 }
 
-/** Spots being typed. They are kept apart from the plot, which starts again if another workspace is opened. */
+/** Spots being typed. */
 export interface SpotsDraft {
-  /** The saved spots being edited, if any, and where they were when people last looked. */
+  /** The saved spots being edited, if any. */
   editing: string
-  known?: number[][]
   name: string
   text: string
-  source: Source
 }
-const written = (list: number[][]) => list.map((spot) => spot.map((v) => Number(v.toPrecision(9))).join(', ')).join('\n')
-export const spotsDraft = (project: Project, name: string, spots: number[][]): SpotsDraft =>
-  ({ editing: name, known: spots, name, text: written(spots), source: sourceOf(project) })
+export const spotsDraft = (name: string, spots: number[][]): SpotsDraft =>
+  ({ editing: name, name, text: spots.map((spot) => spot.map((v) => Number(v.toPrecision(9))).join(', ')).join('\n') })
 
-export function SpotsDialog({ draft, saved, project, onChange, onClose, onSave }: {
+export function SpotsDialog({ draft, onChange, onClose, onSave }: {
   draft: SpotsDraft
-  /** The saved spots being edited, as they are now. Somebody may have changed them since the dialog opened. */
-  saved?: number[][]
-  project: Project
   onChange: (draft: SpotsDraft) => void
   onClose: () => void; onSave: (name: string, spots: number[][]) => Promise<void>
 }) {
-  const { editing, name, text } = draft
-  const elsewhere = draft.source.instance !== project.instance
-  const changed = !elsewhere && editing !== '' && JSON.stringify(saved) !== JSON.stringify(draft.known)
+  const { name, text } = draft
   const [error, setError] = useState<string | null>(null)
   const change = (next: Partial<SpotsDraft>) => { setError(null); onChange({ ...draft, ...next }) }
-  const close = () => { if (!elsewhere || window.confirm('Discard what you typed for the earlier workspace?')) onClose() }
   const save = async () => {
     setError(null)
     try { await onSave(name.trim(), readSpots(text)) } catch (reason) { setError(describeError(reason)) }
   }
   return (
-    <Modal title="Positions of spots" onClose={close}>
+    <Modal title="Positions of spots" onClose={onClose}>
       <p>Type one spot on each line, as X, Y or X, Y, Z. You can also paste from a spreadsheet.</p>
       <textarea aria-label="Positions" rows={12} value={text} onChange={(e) => change({ text: e.target.value })} />
-      {elsewhere && (
-        <div role="note" className="notes">
-          <p>You typed these for an earlier workspace, {workspaceName(draft.source)}. Copy them from here, or close this to discard them.</p>
-          <button type="button" onClick={() => change({ source: sourceOf(project), editing: '' })}>Use them in this workspace</button>
-        </div>
-      )}
-      {changed && (
-        <div role="note" className="notes">
-          <p>{saved ? `Somebody changed ${editing} while you were editing it. It is now:` : `Somebody removed ${editing} while you were editing it.`}</p>
-          {saved && <pre>{written(saved.slice(0, 10))}{saved.length > 10 && `\nand ${saved.length - 10} more`}</pre>}
-          <div className="buttons">
-            {saved && <button type="button" onClick={() => change({ known: saved, text: written(saved) })}>Use these instead</button>}
-            <button type="button" onClick={() => change({ known: saved })}>Keep what I typed</button>
-          </div>
-        </div>
-      )}
       {error && <p role="alert">{error}</p>}
       <footer>
         <form onSubmit={(e) => { e.preventDefault(); void save() }}>
           <input aria-label="Name" placeholder="Name" value={name} onChange={(e) => change({ name: e.target.value })} />
-          <button className="primary" disabled={!name.trim() || changed || elsewhere}>Save</button>
+          <button className="primary" disabled={!name.trim()}>Save</button>
         </form>
       </footer>
     </Modal>
