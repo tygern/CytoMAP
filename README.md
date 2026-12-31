@@ -9,7 +9,8 @@
 
 Download the installer for your computer from the releases page:
 
-- **Mac** (Apple silicon, macOS 15 or later): `CytoMAP-macOS.dmg`. Follow
+- **Mac** (Apple silicon, macOS 15 or later):
+  [`CytoMAP-macOS.dmg`](https://github.com/tygern/CytoMAP/releases/latest/download/CytoMAP-macOS.dmg). Follow
   [these steps](docs/first-open-macos.txt) the first time you open it.
 - **Windows** (64-bit): `CytoMAP-Windows-Setup.exe`. Windows may say it protected your PC, because the
   installer is not signed. Choose **More info**, then **Run anyway**.
