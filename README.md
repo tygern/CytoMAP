@@ -1,5 +1,9 @@
 # CytoMAP
 
+This is an independent rewrite of [CytoMAP](https://github.com/DrStoltzfus/CytoMAP), created by Dr. Caleb
+Stoltzfus and colleagues. Please report problems with this version
+[here](https://github.com/tygern/CytoMAP/issues), not to the original authors.
+
 > **New version in testing.** CytoMAP has been rewritten from MATLAB to Python and React. Its results
 > have not yet been compared with the MATLAB version on real studies; see
 > [what is different](docs/rewrite-plan.md#differences-from-matlab). The MATLAB version is in
