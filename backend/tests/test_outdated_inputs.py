@@ -5,15 +5,17 @@ from typing import Any
 
 import numpy as np
 import pytest
-from test_out_of_date import App
-from test_second_review_files import cells, divide
+from helpers import App, cells, divide
 
-import cytomap.analyses  # noqa: F401
 from cytomap.analyses.base import REGISTRY
 from cytomap.analyses.extensions import PREFIX
 
 TYPES = [{"path": ["T"]}, {"path": ["U"]}]
+
+
 GROUPS = [{"name": n, "regions": n, "colour": "#ff0000"} for n in "12"]
+
+
 MORE: dict[str, dict[str, Any]] = {
     "manage.add_type": {},
     "manage.equation": {"name": "New", "equation": "[R] + 1"},
@@ -28,6 +30,7 @@ MORE: dict[str, dict[str, Any]] = {
     "embeddings.reduce": {"method": "Principal components"},
 }  # fmt: skip
 """What some analyses need besides the first of everything that they can use."""
+
 
 NO_REGIONS = {
     "manage.add_type", "manage.merge_samples", "manage.merge_types", "manage.move",

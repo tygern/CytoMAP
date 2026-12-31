@@ -1,3 +1,5 @@
+"""Images behind the cells keep their channels, brightness and depth."""
+
 import io
 from pathlib import Path
 
@@ -100,3 +102,28 @@ def test_damaged_images_are_refused(tmp_path: Path) -> None:
         path.write_bytes(content)
         with pytest.raises(ValueError):
             images.inspect(path)
+
+
+@pytest.mark.parametrize("kind", ["u2", "f4"])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_shrinking_an_image_keeps_single_bright_pixels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, stacked: bool
+) -> None:
+    monkeypatch.setattr(images, "LARGEST", 32)
+    pixels = np.zeros((2, 50, 65), kind)
+    spots = [(1, 1), (10, 21), (31, 40), (49, 64)]
+    for y, x in spots:
+        pixels[1, y, x] = 900
+    path = tmp_path / "a.tif"
+    if stacked:
+        tifffile.imwrite(path, pixels, photometric="minisblack")
+        channel = 1
+    else:
+        tifffile.imwrite(path, pixels[1])
+        channel = 0
+    png = images.render(path, {channel: ("#ffffff", 0, 100)})
+    drawn = np.asarray(Image.open(io.BytesIO(png)))[:, :, 0]
+    assert drawn.shape == (17, 22)
+    assert np.argwhere(drawn).tolist() == [[y // 3, x // 3] for y, x in spots]
+    even = images._averaged(np.full((5, 7), 8, kind), 3)
+    np.testing.assert_allclose(even, 8)

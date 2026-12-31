@@ -1,23 +1,56 @@
 """Workspaces from earlier versions open with their cells, and without their regions."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from test_out_of_date import App
-from test_second_review_files import (
+from helpers import (
+    App,
     T,
     cells,
     divide,
-    old_file,
+    exported,
     open_file,
     region,
+    reopened,
+    repack,
     save,
     two_places,
 )
 
 from cytomap.io.upgrade import RULES
+
+
+def nothing(manifest: dict[str, Any]) -> None:
+    pass
+
+
+def old_file(
+    app: App,
+    folder: Path,
+    change: Callable[[dict[str, Any]], object] = nothing,
+    rules: int | None = None,
+) -> Path:
+    """A workspace as if an earlier version had saved it."""
+    assert save(app, folder, "new").status_code == 200
+
+    def older(manifest: dict[str, Any]) -> None:
+        manifest["rules"] = rules
+        if rules is None:
+            del manifest["rules"]
+        for entry in [*manifest["samples"], *manifest["models"]]:
+            for hoods in entry.get("neighbourhoods", {}).values():
+                hoods.pop("own", None)
+                hoods.pop("mode", None)
+            for key in ("inputs", "guesses", "trained_from", "shown", "measures"):
+                entry.pop(key, None)
+        change(manifest)
+
+    repack(folder / "new.cytomap", folder / "old.cytomap", older)
+    return folder / "old.cytomap"
+
 
 GROUP = {"name": "First", "regions": "1", "colour": "#ff0000"}
 
@@ -141,3 +174,28 @@ def test_a_run_that_was_kept_is_still_known(tmp_path: Path) -> None:
     assert "does not say whether" not in " ".join(open_file(app, path).json()["warnings"])
     done = app.run("manage.equation", name="Q", equation="[Principal components 1]")
     assert done["status"] == "failed" and "separate runs" in done["message"]
+
+
+def test_old_flags_are_mentioned_until_made_again(tmp_path: Path) -> None:
+    app = App(cells(X=[0, 1, 2], N=[2, 4, 1], D=[0, 2, 2], High=[1, 1, 0]))
+    path = old_file(app, tmp_path)
+    app = App()
+    assert "High came from an earlier" in " ".join(open_file(app, path).json()["warnings"])
+    app = reopened(app, tmp_path)
+    [sample] = app.project.samples.values()
+    assert sample.warnings and sample.unchecked == {"High"}
+    [shown_again] = app.client.get("/api/project").json()["samples"]
+    assert "High came from an earlier" in " ".join(shown_again["warnings"])
+    other = App()
+    added = other.client.post("/api/project/add", json={"path": str(tmp_path / "again.cytomap")})
+    assert "High came from an earlier" in " ".join(added.json()["warnings"])
+    assert "High came from" in exported(app, tmp_path, channels=[{"name": "High"}])
+    assert not exported(app, tmp_path, channels=[{"name": "N"}])
+    app.client.post(
+        "/api/channels", json={"samples": list(app.project.samples), "name": "High",
+                               "new_name": "Up"},
+    )  # fmt: skip
+    assert sample.unchecked == {"Up"}
+    app.ok("manage.equation", name="Up", equation="[N]/[D] > 1", replace=True)
+    assert not sample.warnings and np.isnan(sample.channels["Up"][0])
+    assert not exported(app, tmp_path, channels=[{"name": "Up"}])

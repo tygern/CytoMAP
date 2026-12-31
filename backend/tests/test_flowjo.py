@@ -1,5 +1,6 @@
 """Compare imported gates with the counts FlowJo itself saved in the workspace."""
 
+import re
 import shutil
 from pathlib import Path
 from xml.etree import ElementTree
@@ -8,10 +9,15 @@ import flowkit as fk
 import numpy as np
 import pytest
 
+from cytomap.io import flowjo
 from cytomap.io.flowjo import load_workspace
 
 DATA = Path(__file__).parents[2] / "legacy/Tests/test_data/3D/wsp"
+
+
 WSP = DATA / "20190617_Settings2_LN1_9.wsp"
+
+
 FCS = sorted(DATA.glob("*.fcs"))
 
 
@@ -126,3 +132,69 @@ def test_compensation_derived_parameters_groups_and_folders(tmp_path: Path) -> N
     text = " ".join(notes)
     assert "compensated" in text and "left out the derived parameter Odd" in text
     assert "No .fcs file was found" in text
+
+
+def linked(folder: Path, original: Path, groups: str = "") -> Path:
+    """The workspace, saying that its files are in another folder."""
+
+    def local(match: re.Match[str]) -> str:
+        return f'uri="{(original / match[1].split("/")[-1]).as_uri()}"'
+
+    text = re.sub('uri="([^"]+)"', local, WSP.read_text(encoding="utf-8"))
+    folder.mkdir(exist_ok=True)
+    (folder / WSP.name).write_text(
+        text.replace("</Groups>", f"{groups}</Groups>", 1), encoding="utf-8"
+    )
+    return folder / WSP.name
+
+
+def test_flowjo_uses_the_file_that_the_workspace_refers_to(tmp_path: Path) -> None:
+    right, wrong = FCS[:2]
+    original = tmp_path / "original"
+    original.mkdir()
+    shutil.copy(right, original)
+    [expected], _ = flowjo.load_workspace(linked(tmp_path / "study", original))
+    shutil.copy(wrong, tmp_path / "study" / right.name)
+    [sample], notes = flowjo.load_workspace(tmp_path / "study" / WSP.name)
+    np.testing.assert_array_equal(sample.channels["X"], expected.channels["X"])
+    assert "which is different" in " ".join(notes)
+
+    # Only the exact file settles it. A folder of the same name could belong to another study.
+    for place in ("original", "elsewhere"):
+        original = original.rename(tmp_path / "study" / place)
+        with pytest.raises(ValueError, match=f"which are different: .*{place}"):
+            flowjo.load_workspace(tmp_path / "study" / WSP.name)
+    shutil.copy(right, tmp_path / "study")
+    [sample], _ = flowjo.load_workspace(tmp_path / "study" / WSP.name)
+    np.testing.assert_array_equal(sample.channels["X"], expected.channels["X"])
+
+
+def member_of(**groups: list[int]) -> str:
+    return "".join(
+        f'<GroupNode name="{name}"><Group name="{name}"><SampleRefs>'
+        + "".join(f'<SampleRef sampleID="{number}"/>' for number in numbers)
+        + "</SampleRefs></Group></GroupNode>"
+        for name, numbers in groups.items()
+    )
+
+
+def test_flowjo_samples_without_a_group_are_not_treated(tmp_path: Path) -> None:
+    entries, _ = flowjo._read_entries(WSP, [])
+    text = WSP.read_text(encoding="utf-8")
+    numbers = {
+        name: int(re.search(rf'name="{re.escape(name)}"[^>]*sampleID="(\d+)"', text)[1])  # type: ignore[index]
+        for name in entries
+    }
+    used = [f for f in FCS if f.name in numbers][:3]
+    a, b, _ = (numbers[f.name] for f in used)
+    original = tmp_path / "original"
+    original.mkdir()
+    for file in used:
+        shutil.copy(file, original)
+    path = linked(tmp_path / "study", original, member_of(Treated=[a], Control=[b, a]))
+    samples, notes = flowjo.load_workspace(path)
+    groups = {s.name: s.group for s in samples}
+    assert [groups[f.stem] for f in used] == [1, 2, 3]
+    text = " ".join(notes)
+    assert "1 is Treated, 2 is Control, 3 is in no group" in text
+    assert f"{used[0].stem} is in several groups, Treated, Control" in text

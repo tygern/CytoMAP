@@ -1,14 +1,15 @@
-"""A page must not act on something that an analysis has changed since it was shown."""
+"""A page must not act on something that has changed since it was shown."""
 
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from test_out_of_date import App
+from helpers import App, cells, save, two_places
 
 from cytomap.core.model import Model
-from cytomap.core.sample import Sample
+from cytomap.core.sample import Drawing, Sample
+from cytomap.io import workspace
 from cytomap.project import Project
 
 M = [{"kind": "channel", "name": "M"}]
@@ -46,6 +47,8 @@ def unseen(app: App) -> int:
 
 
 REGION = {"model": "Classes", "regions": [1]}
+
+
 GATE = {"x": M[0], "y": M[0], "vertices": [[0, 0], [1, 0], [1, 1]]}
 
 
@@ -267,3 +270,69 @@ def test_raster_regions_keep_their_version_when_used_again(split: App) -> None:
     split.ok("neighbourhoods.neighbourhoods", **scan)
     split.ok("neighbourhoods.apply_model", model="R")
     assert version(split, "R") == seen
+
+
+# Changes to what was not on screen
+
+
+def test_changes_that_were_not_on_screen_are_not_saved(tmp_path: Path) -> None:
+    app = App(cells("One", X=[1, 2]), cells("Two", X=[1, 2]))
+    assert save(app, tmp_path, "a").status_code == 200
+    seen = app.client.get("/api/project").json()["revision"]
+    assert app.client.delete("/api/samples/0").status_code == 200
+    for name in ("a", "b"):
+        refused = save(app, tmp_path, name, revision=seen, overwrite=True)
+        assert refused.status_code == 409 and refused.json()["stale"], name
+    assert len(workspace.load(tmp_path / "a.cytomap").samples) == 2 and app.project.unsaved
+    assert not (tmp_path / "b.cytomap").exists()
+    assert save(app, tmp_path, "a", revision=app.project.revision).status_code == 200
+    assert save(app, tmp_path, "a", revision=app.project.revision).status_code == 200
+
+
+def test_an_edit_of_something_that_changed_is_refused() -> None:
+    app = App(cells(X=[1, 2], M=[1, 2], gates={"T": [1, 0]}))
+    seen = app.project.revision
+    assert app.client.patch("/api/samples/0", json={"group": 2, "revision": seen}).is_success
+    edits: list[tuple[str, str, dict[str, Any]]] = [
+        ("PATCH", "/api/samples/0", {"group": 3}),
+        ("POST", "/api/gates/rename", {"samples": [0], "path": ["T"], "name": "U"}),
+        ("POST", "/api/gates/remove", {"samples": [0], "path": ["T"]}),
+        ("POST", "/api/channels", {"samples": [0], "name": "M", "new_name": "W"}),
+        ("POST", "/api/gates", {
+            "samples": [0], "data": "cells", "name": "G", "x": {"name": "X"}, "y": {"name": "Y"},
+            "vertices": [[0, -1], [5, -1], [5, 5]],
+        }),
+    ]  # fmt: skip
+    for method, url, body in edits:
+        refused = app.client.request(method, url, json=body | {"revision": seen})
+        assert refused.status_code == 409, (url, refused.text)
+        assert "have changed" in refused.json()["detail"]
+    assert app.project.samples[0].group == 2 and list(app.project.samples[0].gates) == [("T",)]
+
+
+def test_a_stale_page_cannot_remove_anything() -> None:
+    app = App(two_places(M=range(8)), two_places(M=range(8)))
+    app.project.samples[1].name = "B"
+    app.project.models["R"] = Model("R", "k-means", "cells", {}, 2)
+    app.project.drawings["D"] = Drawing("spots", [[[1.0, 2.0]]])
+    seen = app.project.revision
+    assert app.client.patch("/api/samples/0", json={"group": 2}).json()["revision"] == seen + 1
+    before = app.client.get("/api/project").json()
+    for method, url, body in [
+        ("DELETE", "/api/models/R", None),
+        ("DELETE", "/api/drawings/D", None),
+        ("DELETE", "/api/drawings/Gone", None),
+        ("DELETE", "/api/samples/1", None),
+        ("DELETE", "/api/samples/9", None),
+        ("DELETE", "/api/samples/0/surfaces/Edge", None),
+        ("POST", "/api/samples/order", [1, 0]),
+    ]:
+        refused = app.client.request(method, f"{url}?revision={seen}", json=body)
+        assert refused.status_code == 409 and refused.json()["stale"] is True, url
+    assert app.client.get("/api/project").json() == before
+    now = seen + 1
+    for url in ("models/R", "drawings/D", "samples/1"):
+        done = app.client.delete(f"/api/{url}?revision={now}")
+        assert done.status_code == 200, done.text
+        now = done.json()["revision"]
+    assert not app.project.models and not app.project.drawings and list(app.project.samples) == [0]

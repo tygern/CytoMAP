@@ -1,11 +1,19 @@
+"""Importing tables of cells: what is one cell, and what the columns mean."""
+
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
+from helpers import App, cells
 
+from cytomap.core.sample import Sample
+from cytomap.io import csv_import
 from cytomap.io.csv_import import CsvOptions, inspect, load_sample
 
 SAMPLE_DATA = Path(__file__).parents[2] / "sample-data"
+
+
 LEGACY_2D = Path(__file__).parents[2] / "legacy/Tests/test_data/2D/csv"
 
 
@@ -250,3 +258,72 @@ def test_sample_data() -> None:
         "C4_1": 174648,
         "C5_2": 238040,
     }
+
+
+def imported(folder: Path, **files: str) -> tuple[Sample, list[str]]:
+    folder.mkdir()
+    for name, text in files.items():
+        (folder / f"{name}.csv").write_text(text)
+    found = csv_import.inspect(folder)
+    sample, notes = csv_import.load_sample(found.samples[0], found.default_options())
+    return sample, found.samples[0].warnings + notes
+
+
+def test_rows_that_disagree_are_different_cells(tmp_path: Path) -> None:
+    files = {"A": "X,Y,CD3\n1,2,10\n", "B": "X,Y,CD3,CD8\n1,2,90,5\n", "C": "X,Y\n7,8\n"}
+    sample, notes = imported(tmp_path / "S", **files)
+    assert len(sample) == 3
+    np.testing.assert_equal(sample.channels["CD3"], [10, 90, np.nan])
+    assert not (sample.gates[("A",)] & sample.gates[("B",)]).any()
+    assert "was a guess" in " ".join(notes)
+    # Listed in another order, each still finds the row that it agrees with.
+    files = {
+        "A": "X,Y,CD3\n1,2,10\n1,2,90\n",
+        "B": "X,Y,CD3,CD8\n1,2,90,5\n1,2,10,6\n",
+        "C": "X,Y\n1,2\n",
+    }
+    sample, _ = imported(tmp_path / "T", **files)
+    assert len(sample) == 2 and sample.gates[("C",)].sum() == 1
+    assert dict(zip(sample.channels["CD3"], sample.channels["CD8"], strict=True)) == {10: 6, 90: 5}
+
+
+def test_different_rows_are_never_one_cell(tmp_path: Path) -> None:
+    file = tmp_path / "t.csv"
+    app = App(cells(X=[0, 10], Y=[0, 10], M=[np.nan, 3]))
+    file.write_text("X,Y,Z,M\n0,0,0,1\n0,0,0,2\n")
+    notes = app.ok("manage.add_type", file=str(file), name="New")["notes"]
+    sample = app.project.samples[0]
+    assert "Marked 1 existing cells and added 1 new ones" in notes[0]
+    assert len(notes) == 1  # Whichever row it was, the same cells are marked.
+    assert len(sample) == 3 and sample.gates[("New",)].tolist() == [True, False, True]
+    assert sample.channels["M"][2] in (1, 2)
+
+    # Two cells that the file cannot tell apart, listed once and then twice.
+    app = App(cells(X=[5, 5], M=[1, 2]))
+    file.write_text("X,Y,Z\n5,0,0\n")
+    notes = app.ok("manage.add_type", file=str(file), name="One")["notes"]
+    assert "Marked 1 existing" in notes[0] and "a guess" in " ".join(notes)
+    file.write_text("X,Y,Z\n5,0,0\n5,0,0\n")
+    notes = app.ok("manage.add_type", file=str(file), name="Two")["notes"]
+    assert "Marked 2 existing cells and added 0 new ones" in notes[0] and len(notes) == 1
+
+
+def test_a_csv_and_an_excel_file_with_one_name(tmp_path: Path) -> None:
+    (tmp_path / "CD4.csv").write_text("X,Y,M\n1,2,10\n")
+    pd.DataFrame({"X": [3], "Y": [4], "M": [50]}).to_excel(tmp_path / "CD4.xlsx", index=False)
+    found = csv_import.inspect(tmp_path)
+    assert found.cell_types == ["CD4", "CD4 (xlsx)"]
+    assert "CD4.csv is already called CD4" in " ".join(found.samples[0].warnings)
+    sample, _ = csv_import.load_sample(found.samples[0], found.default_options())
+    assert [g.tolist() for g in sample.gates.values()] == [[True, False], [False, True]]
+
+
+def test_guesses_made_when_importing_last(tmp_path: Path) -> None:
+    folder = tmp_path / "S"
+    folder.mkdir()
+    (folder / "S_All.csv").write_text("X,Y,Z,M\n1,1,0,5\n1,1,0,6\n9,9,,7\n")
+    (folder / "S_T.csv").write_text("X,Y,Z,N\n1,1,0,5\n")
+    [source] = csv_import.inspect(folder).samples
+    sample, notes = csv_import.load_sample(source, csv_import.inspect(folder).default_options())
+    assert len(sample.warnings) == 2 and set(sample.warnings) <= {*notes}
+    assert "no Z position" in sample.warnings[0] and "a guess" in sample.warnings[1]

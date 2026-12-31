@@ -1,9 +1,12 @@
+"""Requests to the server, and what it answers when they cannot be met."""
+
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
+from helpers import client_for, four_cells
 
 from cytomap.api.app import as_tree, create_app
 from cytomap.core.sample import Sample
@@ -144,3 +147,18 @@ def test_a_started_analysis_always_says_it_is_running(signed_in: TestClient) -> 
         while (job := signed_in.get(f"/api/jobs/{started['id']}").json())["status"] == "running":
             pass
         assert job["result"] is not None
+
+
+def test_removing_a_sample_twice() -> None:
+    client = client_for(Project([four_cells()]))
+    codes = [client.delete("/api/samples/0").status_code for _ in range(2)]
+    assert codes == [200, 404]
+
+
+def test_excel_and_tabs_can_be_chosen(tmp_path: Path) -> None:
+    for name in ("a.xlsx", "b.XLS", "c.tsv", "d.txt", "~$a.xlsx", "e.doc"):
+        (tmp_path / name).touch()
+    listing = client_for(Project()).get("/api/files", params={"path": str(tmp_path)}).json()
+    assert [(e["name"], e["kind"]) for e in listing["entries"]] == [
+        (name, "csv") for name in ("a.xlsx", "b.XLS", "c.tsv", "d.txt")
+    ]

@@ -2,21 +2,18 @@
 
 import csv
 import io
-import time
 from pathlib import Path
 from typing import Any
 
 import h5py
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
+from helpers import App
 from PIL import Image
 
 from cytomap.analyses.base import REGISTRY
 from cytomap.analyses.extensions import load_extensions
-from cytomap.api.app import create_app
 from cytomap.core.sample import Sample
-from cytomap.project import Project
 
 
 def tissue(name: str, group: int, seed: int) -> Sample:
@@ -37,47 +34,32 @@ def tissue(name: str, group: int, seed: int) -> Sample:
     return Sample(name=name, channels=channels, gates=gates, group=group, annotation=seed * 1.5)
 
 
-class App:
-    def __init__(self, project: Project) -> None:
-        self.project = project
-        self.client = TestClient(create_app(project, "k"), base_url="http://127.0.0.1")
-        self.client.get("/launch?key=k", follow_redirects=False)
-
-    def run(self, analysis: str, **options: Any) -> dict[str, Any]:
-        started = self.client.post(f"/api/analyses/{analysis}/run", json={"options": options})
-        assert started.status_code == 200, started.text
-        for _ in range(3000):
-            job = self.client.get(f"/api/jobs/{started.json()['id']}").json()
-            if job["status"] != "running":
-                break
-            time.sleep(0.02)
-        assert job["status"] == "done", job["message"]
-        return job["result"] | {"job": job["id"]}
-
-    def fail(self, analysis: str, **options: Any) -> str:
-        with pytest.raises(AssertionError) as error:
-            self.run(analysis, **options)
-        return str(error.value)
-
-
 SAMPLES = [0, 1, 2]
+
+
 T, B, ACTIVE = ({"path": p} for p in (["T"], ["B"], ["T", "Active"]))
+
+
 CD3, CD19, SIZE = ({"name": n} for n in ("CD3", "CD19", "Size"))
+
+
 BOTH = {"samples": SAMPLES, "cell_types": [T, B]}
+
+
 MARKERS = {"samples": SAMPLES, "channels": [CD3, CD19]}
 
 
 @pytest.fixture(scope="module")
 def app() -> App:
-    app = App(Project([tissue(f"S{i}", 1 + (i > 0), i + 1) for i in range(3)]))
-    app.run("neighbourhoods.neighbourhoods", samples=SAMPLES, radius=40)
+    app = App(*(tissue(f"S{i}", 1 + (i > 0), i + 1) for i in range(3)))
+    app.ok("neighbourhoods.neighbourhoods", samples=SAMPLES, radius=40)
     centred = {"method": "Centred on cells", "centres": [ACTIVE], "radius": 30}
-    app.run("neighbourhoods.neighbourhoods", samples=SAMPLES, **centred)
-    app.run("neighbourhoods.cluster", **BOTH, number="Choose myself", n_clusters=2, name="Regions")
+    app.ok("neighbourhoods.neighbourhoods", samples=SAMPLES, **centred)
+    app.ok("neighbourhoods.cluster", **BOTH, number="Choose myself", n_clusters=2, name="Regions")
     clusters = {"data": "cells", "name": "Clusters", "algorithm": "k-means", "n_clusters": 2}
-    app.run("neighbourhoods.cluster", **MARKERS, **clusters, number="Choose myself")
-    app.run("spatial.surface", samples=SAMPLES, name="Tissue", radius=60)
-    app.run("spatial.surface", samples=SAMPLES, cell_types=[ACTIVE], name="Zone", radius=60)
+    app.ok("neighbourhoods.cluster", **MARKERS, **clusters, number="Choose myself")
+    app.ok("spatial.surface", samples=SAMPLES, name="Tissue", radius=60)
+    app.ok("spatial.surface", samples=SAMPLES, cell_types=[ACTIVE], name="Zone", radius=60)
     outline = [[100, 50], [300, 50], [300, 150], [100, 150]]
     for name, kind, parts in (("Vessel", "outlines", [outline]), ("Spots", "spots", [[[10, 10]]])):
         saved = app.client.put(f"/api/drawings/{name}", json={"kind": kind, "parts": parts})
@@ -108,7 +90,7 @@ CASES: list[tuple[str, dict[str, Any], int, int]] = [
     ("neighbourhoods.cluster", {**BOTH, "name": "Mix", "replace": True, "algorithm": "Gaussian mixture", "number": "Choose myself", "n_clusters": 3, "data": "cell"}, 3, 1),
     ("neighbourhoods.cluster", {**BOTH, "name": "Scan", "replace": True, "algorithm": "DBSCAN", "reach": 0.05}, 3, 1),
     ("neighbourhoods.cluster", {**BOTH, "name": "Within", "replace": True, "within_model": "Regions", "within_regions": "2", "number": "Choose myself", "n_clusters": 2, "order_by": "One cell type or channel", "order_name": "B"}, 3, 1),
-    ("neighbourhoods.combine", {"models": ["Regions", "Left half"], "name": "Joined"}, 3, 0),
+    ("neighbourhoods.combine", {"samples": None, "models": ["Regions", "Left half"], "name": "Joined"}, 3, 0),
     ("regions.heatmap", {**BOTH, "model": "Regions", "channels": [CD3]}, 3, 0),
     ("regions.heatmap", {**BOTH, "model": "Regions", "counts": "Standardised", "layout": "All samples together", "even_regions": True, "region_order": "2"}, 1, 0),
     ("regions.interactions", {"samples": SAMPLES, "model": "Regions"}, 6, 6),
@@ -154,7 +136,7 @@ CASES: list[tuple[str, dict[str, Any], int, int]] = [
 def test_analysis(
     app: App, analysis: str, options: dict[str, Any], figures: int, tables: int
 ) -> None:
-    result = app.run(analysis, **options)
+    result = app.ok(analysis, **options)
     # Differences between groups add to correlation and neighbour results.
     assert (len(result["figures"]), len(result["tables"])) == (figures, tables)
     for figure in result["figures"]:
@@ -191,43 +173,43 @@ def test_clusters_match_the_cell_types(app: App) -> None:
 
 
 def test_values(app: App) -> None:
-    result = app.run("spatial.nearest_neighbours", **BOTH, count=5)
+    result = app.ok("spatial.nearest_neighbours", **BOTH, count=5)
     fold = result["tables"][0]["rows"]
     assert fold[0][1] > 0.3 and fold[0][2] < -0.3 and fold[1][1] < -0.3 and fold[1][2] > 0.3
 
-    result = app.run("spatial.dispersion", samples=SAMPLES, cell_types=[T], surface="Tissue")
+    result = app.ok("spatial.dispersion", samples=SAMPLES, cell_types=[T], surface="Tissue")
     assert value(result, 0, "Eberhardt", Sample="S0") > 1.5
-    assert app.run("spatial.random_cells", samples=[2], number=4000, name="Random")["changed"]
+    assert app.ok("spatial.random_cells", samples=[2], number=4000, name="Random")["changed"]
     random = {"path": ["Random"]}
-    result = app.run("spatial.dispersion", samples=[2], cell_types=[random], surface="Tissue")
+    result = app.ok("spatial.dispersion", samples=[2], cell_types=[random], surface="Tissue")
     assert value(result, 0, "Clark-Evans", Sample="S2") == pytest.approx(1, abs=0.05)
     assert value(result, 0, "Eberhardt", Sample="S2") == pytest.approx(4 / np.pi, abs=0.05)
-    result = app.run("spatial.ripley", samples=[2], cell_types=[random], start=2, stop=12, steps=5)
+    result = app.ok("spatial.ripley", samples=[2], cell_types=[random], start=2, stop=12, steps=5)
     for row in result["tables"][0]["rows"]:
         assert row[5] == pytest.approx(row[3], rel=0.1)
         assert row[6] * 0.9 < row[5] < row[7] * 1.1
 
-    result = app.run("statistics.tree", **BOTH, channels=[SIZE, CD3])
+    result = app.ok("statistics.tree", **BOTH, channels=[SIZE, CD3])
     importance = {row[0]: row[1] for row in result["tables"][0]["rows"]}
     assert importance["CD3"] > 10 * importance["Size"]
 
-    result = app.run("simple_plots.histogram", samples=[0], channel="CD3", bins=10)
+    result = app.ok("simple_plots.histogram", samples=[0], channel="CD3", bins=10)
     assert sum(row[1] for row in result["tables"][0]["rows"]) == 1500
 
-    result = app.run("statistics.correlation", samples=[0], cell_types=[T, B], model="Regions")
+    result = app.ok("statistics.correlation", samples=[0], cell_types=[T, B], model="Regions")
     assert result["tables"][0]["rows"][0][2] < -0.5
     assert result["figures"][1]["data"][0]["z"][0][0] is None
 
 
 def test_apply_regions_to_another_sample(app: App) -> None:
-    app.run("neighbourhoods.apply_model", model="Regions", samples=[0])
+    app.ok("neighbourhoods.apply_model", model="Regions", samples=[0])
     app.project.add([tissue("Extra", 1, 9)])
     new = max(app.project.samples)
     assert "Make them first" in app.fail(
         "neighbourhoods.apply_model", model="Regions", samples=[new]
     )
-    app.run("neighbourhoods.neighbourhoods", samples=[new], radius=40)
-    app.run("neighbourhoods.apply_model", model="Regions", samples=[new])
+    app.ok("neighbourhoods.neighbourhoods", samples=[new], radius=40)
+    app.ok("neighbourhoods.apply_model", model="Regions", samples=[new])
     sample, first = app.project.samples[new], app.project.samples[0]
     # The same side of the tissue gets the same number as in the original samples.
     assert (
@@ -242,20 +224,20 @@ def test_annotate_and_make_cell_types(app: App) -> None:
         {"name": "Right", "regions": "2", "colour": "#ff0000"},
         {"name": "Left", "regions": "1", "colour": "#00ff00"},
     ]
-    app.run("neighbourhoods.annotate", model="Regions", name="Named", groups=groups)
+    app.ok("neighbourhoods.annotate", samples=None, model="Regions", name="Named", groups=groups)
     sample = app.project.samples[0]
     old, new = sample.labels["Regions"], sample.labels["Named"]
     np.testing.assert_array_equal(new == 1, old == 2)
     assert app.project.models["Named"].names == ["Right", "Left"]
-    app.run("neighbourhoods.cell_types_from_clusters", model="Regions", groups=groups)
+    app.ok("neighbourhoods.cell_types_from_clusters", samples=None, model="Regions", groups=groups)
     np.testing.assert_array_equal(sample.gates[("Left",)], old == 1)
     values = [{"name": "High", "values": "5 to 20"}, {"name": "Low", "values": "0 to 4.99"}]
-    app.run("neighbourhoods.cell_types_from_values", samples=[0], channel="CD3", groups=values)
+    app.ok("neighbourhoods.cell_types_from_values", samples=[0], channel="CD3", groups=values)
     np.testing.assert_array_equal(sample.gates[("High",)], sample.gates[("T",)])
 
 
 def test_surfaces(app: App) -> None:
-    app.run("spatial.inside_surface", samples=[0], surface="Tissue", name="Within", parents=[T])
+    app.ok("spatial.inside_surface", samples=[0], surface="Tissue", name="Within", parents=[T])
     sample = app.project.samples[0]
     np.testing.assert_array_equal(sample.gates[("T", "Within")], sample.gates[("T",)])
     options = {
@@ -264,7 +246,7 @@ def test_surfaces(app: App) -> None:
         "side": "Outside",
         "name": "Rest",
     }
-    app.run("spatial.subsurface", samples=[0], **options)
+    app.ok("spatial.subsurface", samples=[0], **options)
     whole, zone, rest = (sample.surfaces[n].size for n in ("Tissue", "Zone", "Rest"))
     assert rest == pytest.approx(whole - zone, rel=0.15)
     shape = app.client.get("/api/samples/0/surfaces/Rest").json()
@@ -275,40 +257,40 @@ def test_surfaces(app: App) -> None:
 
 def test_edit_cell_types_channels_and_samples(tmp_path: Path) -> None:
     # Adding cells clears neighbourhoods that other tests need.
-    app = App(Project([tissue(f"S{i}", 1, i + 1) for i in range(2)]))
-    app.run("neighbourhoods.neighbourhoods", samples=[1], radius=40)
+    app = App(*(tissue(f"S{i}", 1, i + 1) for i in range(2)))
+    app.ok("neighbourhoods.neighbourhoods", samples=[1], radius=40)
     everything = {"path": ["Everything"]}
-    app.run("manage.merge_types", samples=[1], cell_types=[T, B], name="Everything")
+    app.ok("manage.merge_types", samples=[1], cell_types=[T, B], name="Everything")
     assert app.project.samples[1].gates[("Everything",)].all()
-    app.run("manage.equation", samples=[1], name="Ratio", equation="[CD3] / [CD19] * [T/Active]")
+    app.ok("manage.equation", samples=[1], name="Ratio", equation="[CD3] / [CD19] * [T/Active]")
     sample = app.project.samples[1]
     expected = sample.channels["CD3"] / sample.channels["CD19"] * sample.gates[("T", "Active")]
     np.testing.assert_allclose(sample.channels["Ratio"], expected)
     options = {"data": "raster", "name": "Share", "equation": "[T] / [Cells per neighbourhood]"}
-    app.run("manage.equation", samples=[1], **options)
+    app.ok("manage.equation", samples=[1], **options)
 
-    app.run("manage.new_sample", samples=[1], cell_types=[T], name="Only T")
+    app.ok("manage.new_sample", samples=[1], cell_types=[T], name="Only T")
     made = max(app.project.samples)
     assert len(app.project.samples[made]) == sample.gates[("T",)].sum()
-    app.run("manage.merge_samples", samples=[0, 1], name="Merged")
+    app.ok("manage.merge_samples", samples=[0, 1], name="Merged")
     assert app.project.samples[made + 1].n_cells == 3000
 
     file = tmp_path / "more.csv"
     positions = [(sample.channels[a][0], sample.channels[a][1]) for a in ("X", "Y")]
     rows = "\n".join(f"{x},{y}" for x, y in zip(*positions, strict=True))
     file.write_text(f"Position X,Position Y\n{rows}\n999,999\n")
-    app.run("manage.add_type", samples=[1], file=str(file), name="Listed")
+    app.ok("manage.add_type", samples=[1], file=str(file), name="Listed")
     assert sample.gates[("Listed",)].sum() == 3 and len(sample) == 1501
     assert not sample.gates[("Everything",)][-1] and everything
-    app.run("manage.remove_unclassified", samples=[made])
-    app.run("manage.move", samples=[made], angle=90, x=5)
+    app.ok("manage.remove_unclassified", samples=[made])
+    app.ok("manage.move", samples=[made], angle=90, x=5)
     for extra in (made, made + 1):
         app.client.delete(f"/api/samples/{extra}")
 
 
 def test_exports(app: App, tmp_path: Path) -> None:
     options = {"samples": [0], "channels": [CD3], "folder": str(tmp_path)}
-    app.run("manage.export", **options, cell_types=[T], model="Regions", regions="1")
+    app.ok("manage.export", **options, cell_types=[T], model="Regions", regions="1")
     with (tmp_path / "S0.csv").open() as file:
         rows = list(csv.DictReader(file))
     sample = app.project.samples[0]
@@ -316,20 +298,20 @@ def test_exports(app: App, tmp_path: Path) -> None:
     assert list(rows[0]) == ["CD3", "Regions", "T"]
     np.testing.assert_allclose([float(r["CD3"]) for r in rows], sample.channels["CD3"][kept])
     per_type = {"cell_types": [T, ACTIVE], "layout": "One file per cell type"}
-    app.run("manage.export", **options, **per_type)
-    app.run("manage.export", **options, cell_types=[T], data="raster")
-    app.run("manage.export_prism", **options, cell_types=[T, B])
+    app.ok("manage.export", **options, **per_type)
+    app.ok("manage.export", **options, cell_types=[T], data="raster")
+    app.ok("manage.export_prism", **options, cell_types=[T, B])
     names = {p.name for p in tmp_path.iterdir()}
     assert names == {"S0.csv", "S0 T.csv", "S0 T_Active.csv", "S0 raster.csv", "S0 for Prism.csv"}
     prism = (tmp_path / "S0 for Prism.csv").read_text().splitlines()
     assert prism[:2] == ["T,B", "CD3,CD3"]
     # Exporting again must not replace anything.
-    app.run("manage.export", **options, cell_types=[T])
+    app.ok("manage.export", **options, cell_types=[T])
     assert (tmp_path / "S0 (2).csv").exists()
 
 
 def test_download_a_table(app: App) -> None:
-    result = app.run("simple_plots.histogram", samples=[0], channel="CD3", bins=1000)
+    result = app.ok("simple_plots.histogram", samples=[0], channel="CD3", bins=1000)
     assert len(result["tables"][0]["rows"]) == 500 and result["tables"][0]["n_rows"] == 1000
     response = app.client.get(f"/api/jobs/{result['job']}/tables/0")
     rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
@@ -372,7 +354,7 @@ def test_gates(app: App) -> None:
     region = app.client.post("/api/gates", json=gate | {"data": "raster", "name": "Drawn"}).json()
     assert "models" in region, region
     assert next(m for m in region["models"] if m["name"] == "Drawn")["algorithm"] == "Drawn"
-    app.run("regions.interactions", samples=[0], model="Drawn", include_unassigned=True)
+    app.ok("regions.interactions", samples=[0], model="Drawn", include_unassigned=True)
     app.client.delete("/api/models/Drawn")
     assert "Drawn" not in sample.labels
 
@@ -428,7 +410,7 @@ def test_problems_are_explained(app: App) -> None:
 def test_saves_and_reuses_regions(app: App, tmp_path: Path) -> None:
     saved = app.client.post("/api/project/save", json={"folder": str(tmp_path), "name": "a"})
     assert saved.status_code == 200, saved.text
-    other = App(Project([tissue("Other", 1, 5)]))
+    other = App(tissue("Other", 1, 5))
     path = {"path": str(tmp_path / "a.cytomap")}
     models = other.client.post("/api/models/import", json=path).json()["models"]
     assert {"Regions", "Clusters"} <= {m["name"] for m in models}
@@ -449,7 +431,7 @@ def test_extension(app: App, tmp_path: Path) -> None:
     [problem] = load_extensions(tmp_path)
     assert "broken.py: ZeroDivisionError" in problem
     [key] = [k for k in REGISTRY if k.endswith("mine.bright_cells")]
-    result = app.run(key, samples=[0], channel="CD3", above=0)
+    result = app.ok(key, samples=[0], channel="CD3", above=0)
     assert result["tables"][0]["rows"] == [["S0", 1500]]
     assert result["figures"][0]["data"][0]["y"] == [1500]
     del REGISTRY[key]
