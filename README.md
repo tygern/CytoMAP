@@ -1,5 +1,11 @@
 # CytoMAP
 
+**See how cells are arranged in tissue.** Once another program has found the cells in your images,
+CytoMAP uses their positions, types and marker levels to help you find areas with a similar mix of cells,
+and see how those areas fit together.
+
+![Four cell types in a made-up piece of tissue, drawn in CytoMAP](docs/images/cell-types.png)
+
 This is an independent rewrite of [CytoMAP](https://github.com/DrStoltzfus/CytoMAP), created by Dr. Caleb
 Stoltzfus and colleagues. Please report problems with this version
 [here](https://github.com/tygern/CytoMAP/issues), not to the original authors.
@@ -8,6 +14,24 @@ Stoltzfus and colleagues. Please report problems with this version
 > have not yet been compared with the MATLAB version on real studies; see
 > [what is different](docs/rewrite-plan.md#differences-from-matlab). The MATLAB version is in
 > [`legacy/`](legacy) and is described [below](#matlab-version).
+
+## How it works
+
+![Moving diagram: a circle visits places in the tissue and works out the mix of cells in each, then places with a similar mix become a region](docs/images/how-it-works.svg)
+
+| Find regions | See which regions touch |
+| --- | --- |
+| [![The same tissue, coloured by five regions](docs/images/regions.png)](docs/images/regions.png) | [![A table and a network of the borders between regions](docs/images/interactions.png)](docs/images/interactions.png) |
+
+You can also:
+
+- **Explore** cells in 2D or 3D, and draw around them to make new cell types
+- **Compare** samples and groups with heatmaps, box plots and correlations
+- **Measure** distances between cells, and from cells to surfaces you make around tissue or regions
+- **Check** whether cells cluster together, with Ripley's clustering and nearest neighbours
+- **Export** pictures, and tables for CSV or Prism
+
+<sub>The pictures show made-up cells, not a real study. The diagram is simplified.</sub>
 
 ## Installing
 
@@ -56,6 +80,8 @@ node frontend/e2e/truth.mjs                # plots show what the data says, and 
 node frontend/e2e/plot.mjs                 # speed with 1,000,000 cells
 node frontend/e2e/analyses.mjs WORKSPACE   # run every analysis from its form
 ```
+
+To remake the screenshots above after changing the interface, run `node frontend/e2e/pictures.mjs`.
 
 After changing the API, run `npm --prefix frontend run types`.
 

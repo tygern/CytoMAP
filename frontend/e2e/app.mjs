@@ -52,8 +52,9 @@ async function start(args) {
 // GitHub's Windows computers have no graphics card, so ask Chrome to draw in software there.
 const software = slow || (process.env.CI && process.platform === 'win32')
 
-/** Without `graphics`, act like a browser that cannot draw plots. Problems matching `expected` are allowed. */
-export async function withApp(args, test, { graphics = true, expected = graphics ? null : /WebGL/ } = {}) {
+/** Without `graphics`, act like a browser that cannot draw plots. Problems matching `expected` are allowed.
+ * `screen` changes the size of the window or how sharp it is. */
+export async function withApp(args, test, { graphics = true, expected = graphics ? null : /WebGL/, screen = {} } = {}) {
   const { app, url } = await start(args)
   let browser, page
   const problems = []
@@ -62,7 +63,7 @@ export async function withApp(args, test, { graphics = true, expected = graphics
     browser = await chromium.launch({
       channel: 'chrome', args: software ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--use-angle=default'],
     })
-    page = await (await browser.newContext({ viewport: { width: 1400, height: 850 } })).newPage()
+    page = await (await browser.newContext({ viewport: { width: 1400, height: 850 }, ...screen })).newPage()
     page.setDefaultTimeout(8_000)
     // Allow a single WebGL drawing, since browsers discard the oldest once there are too many.
     await page.addInitScript((allowed) => {
