@@ -73,13 +73,17 @@ Checks:
 
 ```sh
 cd backend && uv run ruff check && uv run mypy && uv run pytest
-npm --prefix frontend run lint
+npm --prefix frontend run lint && npm --prefix frontend test
 node frontend/e2e/workflow.mjs             # import, gate, analyse, save and reopen in Chrome
 node frontend/e2e/explore.mjs              # every part of the plot
 node frontend/e2e/truth.mjs                # plots show what the data says, and work is not lost
+node frontend/e2e/known-answers.mjs        # the main calculations through the page, against answers worked out separately
 node frontend/e2e/plot.mjs                 # speed with 1,000,000 cells
-node frontend/e2e/analyses.mjs WORKSPACE   # run every analysis from its form
+node frontend/e2e/analyses.mjs             # run every analysis from its form
 ```
+
+`pytest` also compares the results with answers that the original CytoMAP gave in MATLAB for made-up tissue. See
+[matlab-check](matlab-check/README.md).
 
 To remake the screenshots above after changing the interface, run `node frontend/e2e/pictures.mjs`.
 

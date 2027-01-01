@@ -1,10 +1,11 @@
-// Run every analysis from its form: node e2e/analyses.mjs WORKSPACE [SCREENSHOT_FOLDER]
-// The workspace needs at least two samples with cell types and channels.
+// Run every analysis from its form: node e2e/analyses.mjs [WORKSPACE] [SCREENSHOT_FOLDER]
+// Uses made-up tissue, unless given a workspace with at least two samples with cell types and channels.
 import assert from 'node:assert/strict'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { withApp } from './app.mjs'
+import { importTissue, makeTissue } from './tissue.mjs'
 
 const [workspace, screenshots] = process.argv.slice(2)
 const temporary = await realpath(await mkdtemp(join(tmpdir(), 'cytomap-e2e-')))
@@ -23,8 +24,12 @@ const TYPED = {
 const place = (title) => (FIRST.includes(title) ? FIRST.indexOf(title) : 10 + LAST.indexOf(title))
 
 try {
-  await withApp([workspace], async (page) => {
+  await withApp(workspace ? [workspace] : [], async (page) => {
     page.on('dialog', (dialog) => dialog.accept())
+    if (!workspace) {
+      await makeTissue(join(temporary, 'data'))
+      await importTissue(page, join(temporary, 'data'))
+    }
     await page.evaluate((path) => localStorage.setItem('cytomap:last-folder', path), temporary)
     const menus = page.locator('.menus select')
     await menus.first().waitFor()

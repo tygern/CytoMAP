@@ -33,3 +33,13 @@ missing from either program. They also check that every sample, map and surface 
 
 `updated_copy.m` changes one expression that newer versions of MATLAB refuse, in a temporary copy, and
 `stand-ins` replaces a function that is only used for colours, and the window for choosing a file. Nothing in `legacy/` is changed.
+
+## Without MATLAB
+
+`made-up.tar.xz` holds made-up tissue and what MATLAB answered for it, so that `backend/tests/test_matlab.py` can
+compare every time without MATLAB. To refresh it, run the commands above without `../sample-data...`, and pack the four
+folders. Never pack real data, since the repository is public:
+
+```sh
+tar --uid 0 --gid 0 --uname "" --gname "" -C /tmp/check -cJf made-up.tar.xz one one-out several several-out
+```

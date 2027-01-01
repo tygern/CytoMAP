@@ -47,11 +47,14 @@ jobs:
         if: runner.os == 'Linux'
         run: npm --prefix frontend run types && git diff --exit-code frontend/src/schema.ts
       - run: npm --prefix frontend run lint
+      - run: npm --prefix frontend test
       - run: npm --prefix frontend run build
       - run: node frontend/e2e/graphics.mjs
       - run: node frontend/e2e/workflow.mjs
       - run: node frontend/e2e/explore.mjs
       - run: node frontend/e2e/truth.mjs
+      - run: node frontend/e2e/known-answers.mjs
+      - run: node frontend/e2e/analyses.mjs
       - run: node frontend/e2e/changes.mjs
       - run: node frontend/e2e/fast-work.mjs
       - run: node frontend/e2e/out-of-date.mjs

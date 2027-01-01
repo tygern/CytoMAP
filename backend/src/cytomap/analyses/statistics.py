@@ -1,6 +1,7 @@
 """Compare cell types, channels and samples."""
 
 import re
+import warnings
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
@@ -625,13 +626,26 @@ def _two_peaks(x: np.ndarray, y: np.ndarray) -> tuple[list[float], float] | None
         rise = p[1] * x * np.exp(-(((x - p[0]) / p[2]) ** 2))
         return rise + p[3] * np.exp(-(((x - p[4]) / p[5]) ** 2))
 
-    top, at = y.max(), x[y.argmax()]
-    try:
-        with np.errstate(all="ignore"):
-            start = [0.8 * at, top, 5, 0.9 * top, 1.5 * at, 50]
-            found = curve_fit(curve, x, y, start, maxfev=10_000)[0]
-            left = ((y - curve(x, *found)) ** 2).sum()
-    except (RuntimeError, OptimizeWarning, ValueError):
+    top, at, width = y.max(), x[y.argmax()], float(np.ptp(x)) / 10
+    # The tallest could be either peak. The first start is MATLAB's only one, which takes it to be
+    # the first peak, and usually goes wrong if it is the second.
+    starts = [
+        [0.8 * at, top, 5, 0.9 * top, 1.5 * at, 50],
+        [0.8 * at, top / max(abs(at), 1e-9), width, 0.5 * top, 2 * at, width],
+        [at / 3, top / max(abs(at), 1e-9), width, top, at, width],
+    ]
+    found, left = None, np.inf
+    for start in starts:
+        try:
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", OptimizeWarning)
+                fitted = curve_fit(curve, x, y, start, maxfev=10_000)[0]
+                off = float(((y - curve(x, *fitted)) ** 2).sum())
+        except (RuntimeError, ValueError):
+            continue
+        if off < left:
+            found, left = fitted, off
+    if found is None:
         return None
     spread = ((y - y.mean()) ** 2).sum()
     return found.tolist(), float(1 - left / spread) if spread else 1.0

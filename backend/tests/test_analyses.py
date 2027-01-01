@@ -229,8 +229,12 @@ def test_annotate_and_make_cell_types(app: App) -> None:
     old, new = sample.labels["Regions"], sample.labels["Named"]
     np.testing.assert_array_equal(new == 1, old == 2)
     assert app.project.models["Named"].names == ["Right", "Left"]
-    app.ok("neighbourhoods.cell_types_from_clusters", samples=None, model="Regions", groups=groups)
+    found = app.ok(
+        "neighbourhoods.cell_types_from_clusters", samples=None, model="Regions", groups=groups
+    )
     np.testing.assert_array_equal(sample.gates[("Left",)], old == 1)
+    [counts] = [t for t in found["tables"] if t["title"] == "Cell types"]
+    assert [sample.name, "Left", int((old == 1).sum())] in counts["rows"]
     values = [{"name": "High", "values": "5 to 20"}, {"name": "Low", "values": "0 to 4.99"}]
     app.ok("neighbourhoods.cell_types_from_values", samples=[0], channel="CD3", groups=values)
     np.testing.assert_array_equal(sample.gates[("High",)], sample.gates[("T",)])
